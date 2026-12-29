@@ -232,8 +232,15 @@ export const input = (f) => {
               ? html`<input type="hidden" name="${f.name}" value="${v}"><span class="chips" data-files="${f.name}">${v.split(', ').filter(Boolean).map((id) => chip(id, f.files?.get(id)))}</span><input type="file" multiple data-up="${f.name}" aria-label="Upload to ${f.label}">`
               : html`<span class="in"><input name="${f.name}" type="${f.type || 'text'}" value="${v}" placeholder="${f.ph}" autocomplete="${f.auto || 'off'}" ${f.to ? html`data-to="${f.to}" list="to-${f.name}"` : ''} ${f.step ? html`step="${f.step}"` : ''}></span>${f.to && html`<datalist id="to-${f.name}"></datalist><span class="faint about">${f.about}</span>`}`;
     const tagName = ['many', 'files'].includes(f.type) ? 'div' : 'label';
-    return html`<${html([tagName])} class="field"><span>${f.label}</span>${box}<span class="bad" data-bad="${f.name}"></span></${html([tagName])}>`;
+    return html`<${html([tagName])} class="field" ${f.when ? html`data-when="${f.when}"` : ''}><span>${f.label}</span>${box}<span class="bad" data-bad="${f.name}"></span></${html([tagName])}>`;
 };
+/** Shows a field with `when: 'name=value'` only next to that choice. A disabled input is not sent. */
+const fit = (form) =>
+    form.querySelectorAll('[data-when]').forEach((x) => {
+        const [name, want] = x.dataset.when.split('=');
+        x.hidden = !want.split('|').includes(form.elements[name].value);
+        x.querySelectorAll('input,select,textarea').forEach((i) => (i.disabled = x.hidden));
+    });
 export const read = (form) => {
     const o = Object.fromEntries(new FormData(form));
     form.querySelectorAll('.sw[data-name]').forEach((s) => s.dataset.name && (o[s.dataset.name] = s.getAttribute('aria-checked') === 'true'));
@@ -263,6 +270,8 @@ export function ask(title, fields, ok, send, o = {}) {
         d.innerHTML = out(html`${sec(title, ib('x', 'Close', { do: 'shut' }))}${form(fields, ok, o)}`);
         document.body.append(d);
         let result;
+        fit(d.querySelector('form'));
+        d.addEventListener('change', (e) => fit(e.target.form));
         d.addEventListener('submit', async (e) => {
             e.preventDefault();
             e.stopPropagation();

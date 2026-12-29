@@ -1,4 +1,4 @@
-use crate::app::{App, Config, Settings};
+use crate::app::{App, Settings};
 use crate::auth::{self, Client, Entry};
 use crate::crypto::{self, b64, unb64};
 use crate::db::Who;
@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::http::{Body2, Caller, St, redirect, set_cookie};
 use crate::jobs;
 use crate::value::{Row, iso, now_ms};
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -14,125 +14,162 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path as File, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 type Out = Result<Json<Value>>;
 const FIRST_PORT: i64 = 18_100;
 const TOKEN_MS: i64 = 60_000;
 
-/// Where instances run. A call must not wait for the instance to be ready.
-pub trait Host: Send + Sync {
-    fn name(&self) -> &'static str;
-    /// `Err` means it is not known, which must never be read as "no".
-    fn running(&self, dir: &File) -> anyhow::Result<bool>;
-    fn start(&self, dir: &File, port: i64, url: &str, database: Option<&str>) -> anyhow::Result<()>;
-    fn stop(&self, dir: &File) -> anyhow::Result<()>;
+const FILE: &str = "compose.yaml";
+const POSTGRES: &str = "postgres:18-alpine";
+/// Pulling an image for the first time takes minutes.
+const PATIENCE: Duration = Duration::from_secs(15 * 60);
+
+/// Where an instance runs: Docker Compose on this machine or an Uncloud cluster, named by its context.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Host {
+    Docker,
+    Uncloud(String),
 }
 
-/// Processes on this machine. They outlive the panel, and a new panel finds them by their pid files.
-pub struct Processes;
-
-impl Processes {
-    fn pid(dir: &File) -> anyhow::Result<Option<String>> {
-        let pid = match std::fs::read_to_string(dir.join("pid")) {
-            Ok(p) => p.trim().to_string(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).context("cannot read the pid file"),
-        };
-        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
-            return Ok(None);
+impl std::str::FromStr for Host {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Host, String> {
+        match s {
+            "docker" => Ok(Host::Docker),
+            s if plain(s) => Ok(Host::Uncloud(s.into())),
+            _ => Err("is docker or the name of an Uncloud context".into()),
         }
-        // Slim containers have no `ps`, other systems have no `/proc`.
-        let args = if File::new("/proc/self/cmdline").exists() {
-            std::fs::read(format!("/proc/{pid}/cmdline"))
-                .unwrap_or_default()
-                .iter()
-                .map(|b| if *b == 0 { b' ' } else { *b })
-                .collect()
-        } else {
-            std::process::Command::new("ps")
-                .args(["-ww", "-o", "args=", "-p", &pid])
-                .output()
-                .context("cannot run ps")?
-                .stdout
-        };
-        // The system gives old numbers to new processes, so the command line must name this folder.
-        let mine = String::from_utf8_lossy(&args).contains(&format!(" --data {} --listen ", dir.display()));
-        Ok(mine.then_some(pid))
-    }
-
-    /// `kill` is part of every shell, but not a program of its own everywhere.
-    fn signal(name: &str, pid: &str) -> anyhow::Result<()> {
-        std::process::Command::new("sh")
-            .args(["-c", "kill -\"$1\" \"$2\"", "sh", name, pid])
-            .status()
-            .context("cannot run sh")?;
-        Ok(())
     }
 }
 
-impl Host for Processes {
-    fn name(&self) -> &'static str {
-        "processes"
+impl std::fmt::Display for Host {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Host::Docker => "docker",
+            Host::Uncloud(context) => context,
+        })
     }
-    fn running(&self, dir: &File) -> anyhow::Result<bool> {
-        Ok(Self::pid(dir)?.is_some())
+}
+
+/// A name that no program takes for a flag.
+fn plain(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+impl Host {
+    fn command(&self, base: &str) -> (&'static str, Vec<String>) {
+        let (program, args) = match self {
+            Host::Docker => ("docker", vec!["compose", "--ansi", "never", "-p", base, "-f", FILE]),
+            Host::Uncloud(context) => ("uc", vec!["-c", context.as_str()]),
+        };
+        (program, args.into_iter().map(str::to_string).collect())
     }
-    fn start(&self, dir: &File, port: i64, url: &str, database: Option<&str>) -> anyhow::Result<()> {
-        use std::os::unix::process::CommandExt;
-        if self.running(dir)? {
-            return Ok(());
-        }
-        let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("server.log"))?;
-        let mut c = std::process::Command::new(std::env::current_exe()?);
-        for (k, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("VELESDB_")) {
-            c.env_remove(k);
-        }
-        if let Some(d) = database {
-            c.env("VELESDB_DATABASE", d);
-        }
-        let mut child = c
-            .arg("serve")
-            .arg("--data")
-            .arg(dir)
-            .args(["--listen", &format!("127.0.0.1:{port}"), "--url", url, "--trust-proxy"])
+
+    async fn run(&self, dir: &File, base: &str, args: &[&str]) -> anyhow::Result<String> {
+        let (program, before) = self.command(base);
+        let child = tokio::process::Command::new(program)
+            .args(before)
+            .args(args)
             .current_dir(dir)
-            .process_group(0)
             .stdin(std::process::Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log)
-            .spawn()?;
-        std::fs::write(dir.join("pid"), child.id().to_string())?;
-        std::thread::spawn(move || child.wait());
+            .kill_on_drop(true)
+            .output();
+        let out = tokio::time::timeout(PATIENCE, child).await.with_context(|| format!("{program} takes too long"))?;
+        let out = out.with_context(|| format!("cannot run {program}"))?;
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        ensure!(out.status.success(), "{program}: {}", tail(&text));
+        Ok(text)
+    }
+
+    async fn up(&self, dir: &File, base: &str, again: bool) -> anyhow::Result<()> {
+        let args: &[&str] = match self {
+            Host::Docker if again => &["up", "-d", "--force-recreate"],
+            Host::Docker => &["up", "-d"],
+            // Without it a stopped service counts as deployed.
+            Host::Uncloud(_) => &["deploy", "-y", "--no-build", "--recreate", "-f", FILE],
+        };
+        self.run(dir, base, args).await.map(drop)
+    }
+
+    async fn stop(&self, dir: &File, base: &str, services: &[String]) -> anyhow::Result<()> {
+        if *self == Host::Docker {
+            return self.run(dir, base, &["stop"]).await.map(drop);
+        }
+        for s in services {
+            self.run(dir, base, &["stop", s]).await?;
+        }
         Ok(())
     }
-    fn stop(&self, dir: &File) -> anyhow::Result<()> {
-        let Some(pid) = Self::pid(dir)? else { return Ok(()) };
-        Self::signal("TERM", &pid)?;
-        for _ in 0..150 {
-            if !self.running(dir)? {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(100));
+
+    /// Volumes stay on both kinds of hosts.
+    async fn remove(&self, dir: &File, base: &str, services: &[String]) -> anyhow::Result<()> {
+        if *self == Host::Docker {
+            return self.run(dir, base, &["down"]).await.map(drop);
         }
-        Self::signal("KILL", &pid)
+        for s in services {
+            match self.run(dir, base, &["rm", s]).await {
+                // A deploy that failed half way left only some of them.
+                Err(e) if e.to_string().contains("not found") => {}
+                r => drop(r?),
+            }
+        }
+        Ok(())
     }
+
+    async fn logs(&self, dir: &File, base: &str) -> String {
+        let args: &[&str] = match self {
+            Host::Docker => &["logs", "--no-color", "--no-log-prefix", "--tail", "12", base],
+            Host::Uncloud(_) => &["logs", "-n", "12", base],
+        };
+        self.run(dir, base, args).await.map_or_else(|e| e.to_string(), |t| tail(&t))
+    }
+}
+
+/// `uc` colours its output even without a terminal, and `NO_COLOR` does not stop it.
+fn bare(text: &str) -> String {
+    let mut parts = text.split('\u{1b}');
+    let first = parts.next().unwrap_or_default().to_string();
+    parts.fold(first, |t, p| t + p.trim_start_matches(|c: char| !c.is_ascii_alphabetic()).get(1..).unwrap_or(""))
+}
+
+fn tail(text: &str) -> String {
+    let text = bare(text);
+    let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect();
+    lines[lines.len().saturating_sub(12)..].join("\n")
+}
+
+/// How the panel was started.
+#[derive(Debug, Clone)]
+pub struct Setup {
+    /// Address of an instance, with `{name}` or `{port}`.
+    pub address: String,
+    pub hosts: Vec<Host>,
+    pub image: String,
+}
+
+enum Work {
+    Busy(&'static str),
+    Failed(String),
 }
 
 pub struct Panel {
-    /// Address of an instance, with `{name}` and `{port}`.
-    pub address: String,
-    pub folder: PathBuf,
-    pub host: Arc<dyn Host>,
+    setup: Setup,
+    folder: PathBuf,
+    work: Mutex<HashMap<String, Work>>,
     http: reqwest::Client,
 }
 
 impl Panel {
-    pub fn new(address: String, data: &File) -> anyhow::Result<Panel> {
+    pub fn new(setup: Setup, data: &File) -> anyhow::Result<Panel> {
         ensure!(
-            address.contains("{name}") || address.contains("{port}"),
+            setup.address.contains("{name}") || setup.address.contains("{port}"),
             "the address of instances needs {{name}} or {{port}}"
         );
         let http = reqwest::Client::builder()
@@ -140,7 +177,7 @@ impl Panel {
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let folder = std::path::absolute(data)?.join("instances");
-        Ok(Panel { address, folder, host: Arc::new(Processes), http })
+        Ok(Panel { setup, folder, work: Mutex::default(), http })
     }
 }
 
@@ -199,6 +236,21 @@ pub async fn code(app: &App) -> Result<String> {
         }
     };
     Ok(format!("{}.{}", l.id, l.key))
+}
+
+/// Takes the code and the first settings that the panel wrote into the compose file. Only a new project does:
+/// the file stays, and an instance that left its panel must not come back to it at the next start.
+pub async fn adopt(app: &App, code: &str, settings: Option<&str>) -> anyhow::Result<()> {
+    if app.state("panel").await?.is_some() || crate::admin::setup_token(app).await?.is_none() {
+        return Ok(());
+    }
+    let (id, key) = code.split_once('.').context("VELESDB_PANEL_CODE is not a code of a panel")?;
+    if let Some(s) = settings {
+        app.set_settings(serde_json::from_str::<Settings>(s).context("VELESDB_SETTINGS")?).await?;
+    }
+    let l = Link { id: id.into(), key: key.into() };
+    app.put_state("panel", &seal(app, &serde_json::to_string(&l)?)).await?;
+    Ok(())
 }
 
 /// Forgets the panel and everybody who came through it, unless nobody else could enter then.
@@ -361,12 +413,15 @@ pub fn router() -> Router<Arc<App>> {
         .route("/panel/instances/{id}/{act}", post(act))
 }
 
+#[derive(Clone)]
 struct Instance {
     id: String,
     name: String,
     url: String,
+    /// `None` for a server that somebody else runs.
+    host: Option<Host>,
     port: Option<i64>,
-    database: Option<String>,
+    database: String,
     key: String,
     wanted: bool,
     created_at: i64,
@@ -388,6 +443,21 @@ impl Instance {
         };
         sign(&self.key, &o)
     }
+    /// Names of services belong to a whole Uncloud cluster, and a volume outlives its instance: a new instance
+    /// under an old name must not find the old data.
+    fn base(&self) -> String {
+        format!("velesdb-{}-{}", self.name, &self.id[self.id.len() - 6..])
+    }
+    fn services(&self) -> Vec<String> {
+        let mut all = vec![self.base()];
+        if self.database == "Postgres" {
+            all.push(format!("{}-db", self.base()));
+        }
+        all
+    }
+    fn volumes(&self) -> Vec<String> {
+        ["data", "db"][..self.services().len()].iter().map(|v| format!("{}-{v}", self.base())).collect()
+    }
     /// The panel talks to its own instances directly, past the proxy.
     fn near(&self) -> String {
         self.port.map_or_else(|| self.url.clone(), |p| format!("http://127.0.0.1:{p}"))
@@ -407,7 +477,7 @@ fn unseal(app: &App, text: &str) -> Result<String> {
 }
 
 async fn all(app: &App) -> Result<Vec<Instance>> {
-    let sql = "select id, name, url, port, database, key, wanted, created_at from _instances order by name";
+    let sql = "select id, name, url, host, port, database, key, wanted, created_at from _instances order by name";
     app.db
         .admin_read(sql, &[])
         .await?
@@ -417,11 +487,12 @@ async fn all(app: &App) -> Result<Vec<Instance>> {
                 id: r[0].text(),
                 name: r[1].text(),
                 url: r[2].text(),
-                port: r[3].opt().map(|_| r[3].int()),
-                database: r[4].opt().map(|d| unseal(app, &d)).transpose()?,
-                key: unseal(app, &r[5].text())?,
-                wanted: r[6].int() != 0,
-                created_at: r[7].int(),
+                host: r[3].opt().map(|h| h.parse::<Host>().map_err(Error::internal)).transpose()?,
+                port: r[4].opt().map(|_| r[4].int()),
+                database: r[5].text(),
+                key: unseal(app, &r[6].text())?,
+                wanted: r[7].int() != 0,
+                created_at: r[8].int(),
             })
         })
         .collect()
@@ -438,51 +509,58 @@ async fn send(app: &App, i: &Instance, token: String) -> anyhow::Result<Value> {
     Ok(r.json().await?)
 }
 
-/// Gives a started instance five seconds to answer, so the list does not show it as broken.
-async fn ready(app: &App, i: &Instance) {
-    let wait = async {
-        while send(app, i, i.ask("state", "")).await.is_err() {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    };
-    let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
-}
-
 async fn list(State(app): St, c: Caller) -> Out {
     crate::admin::admin(&c, "viewer")?;
     let p = panel(&app)?;
+    // The log of a server is not for everybody who may look at the list.
+    let trusted = crate::admin::admin(&c, "developer").is_ok();
     let rows = all(&app).await?.into_iter().map(|i| {
         let app = app.clone();
         async move {
-            let (seen, why) =
-                match if i.wanted { send(&app, &i, i.ask("state", "")).await } else { Err(anyhow::anyhow!("stopped")) }
-                {
-                    Ok(v) => (v, None),
-                    Err(e) => (Value::Null, Some(e.to_string())),
-                };
+            let (busy, failed) = match p.work.lock().expect("not poisoned").get(&i.id) {
+                Some(Work::Busy(what)) => (Some(*what), None),
+                Some(Work::Failed(why)) => (None, Some(why.clone())),
+                None => (None, None),
+            };
+            let seen = if i.wanted && busy.is_none() { Some(send(&app, &i, i.ask("state", "")).await) } else { None };
+            let (state, silent) = match seen {
+                Some(Ok(v)) => (v, None),
+                Some(Err(e)) => (Value::Null, Some(e.to_string())),
+                None => (Value::Null, None),
+            };
             json!({
-                "id": i.id, "name": i.name, "url": i.url, "port": i.port, "own": i.port.is_some(), "wanted": i.wanted,
-                "database": if i.port.is_none() { "" } else if i.database.is_some() { "Postgres" } else { "SQLite" },
-                "created_at": iso(i.created_at), "state": seen, "error": why,
+                "id": i.id, "name": i.name, "url": i.url, "port": i.port, "host": i.host.as_ref().map(Host::to_string),
+                "wanted": i.wanted, "database": i.database, "created_at": iso(i.created_at), "state": state,
+                "busy": busy, "error": if trusted { failed.or(silent) } else { silent },
             })
         }
     });
     let data = futures_util::future::join_all(rows).await;
-    Ok(Json(json!({ "data": data, "host": p.host.name(), "version": env!("CARGO_PKG_VERSION") })))
+    let hosts: Vec<String> = p.setup.hosts.iter().map(Host::to_string).collect();
+    Ok(Json(json!({
+        "data": data, "hosts": hosts, "image": p.setup.image, "address": p.setup.address, "version": env!("CARGO_PKG_VERSION"),
+    })))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
 struct New {
     name: String,
-    /// A Postgres address. Without it the instance gets a SQLite file.
-    #[serde(default)]
-    database: String,
     /// For a server that already runs: its address and the code from `velesdb panel code`.
-    #[serde(default)]
     url: String,
-    #[serde(default)]
     code: String,
+    /// `docker` or an Uncloud context.
+    host: String,
+    /// The only machine of the cluster to run on.
+    machine: String,
+    address: String,
+    /// `sqlite`, `postgres` for a new server next to the instance, or `existing` with `database_url`.
+    database: String,
+    database_url: String,
+    image: String,
+    memory_mb: Option<u64>,
+    cpus: Option<f64>,
+    settings: Row,
 }
 
 async fn add(State(app): St, c: Caller, Body2(n): Body2<New>) -> Out {
@@ -500,98 +578,283 @@ async fn add(State(app): St, c: Caller, Body2(n): Body2<New>) -> Out {
     if known.iter().any(|i| i.name == n.name) {
         return Err(Error::field("name", "is already taken"));
     }
-    let i = if n.url.is_empty() {
-        let mut port = known.iter().filter_map(|i| i.port).max().map_or(FIRST_PORT, |p| p + 1);
-        while std::net::TcpListener::bind(("127.0.0.1", port as u16)).is_err() {
-            port += 1;
-            if port > 60_000 {
-                return Err(Error::internal("no free port"));
-            }
-        }
-        let url = p.address.replace("{name}", &n.name).replace("{port}", &port.to_string());
-        let dir = p.folder.join(&n.name);
-        if dir.exists() {
-            return Err(Error::field("name", "has a folder already"));
-        }
-        let database = Some(n.database.trim().to_string()).filter(|d| !d.is_empty());
-        if database.as_ref().is_some_and(|d| !d.starts_with("postgres://") && !d.starts_with("postgresql://")) {
-            return Err(Error::field("database", "must start with postgres://"));
-        }
-        let made = prepare(&dir, &n.name, &url, database.as_deref()).await;
-        let code = made.map_err(|e| {
-            let _ = std::fs::remove_dir_all(&dir);
-            Error::field(if n.database.is_empty() { "name" } else { "database" }, e.root_cause().to_string())
-        })?;
-        let (id, key) = code.split_once('.').expect("made above");
-        p.host.start(&dir, port, &url, database.as_deref())?;
-        Instance {
-            id: id.into(),
-            key: key.into(),
-            name: n.name,
-            url,
-            port: Some(port),
-            database,
-            wanted: true,
-            created_at: now_ms(),
-        }
-    } else {
-        let url = n.url.trim().trim_end_matches('/').to_string();
-        if !crate::http::safe_address(&url) {
-            return Err(Error::field("url", "must start with https://"));
-        }
-        let (id, key) =
-            n.code.trim().split_once('.').ok_or_else(|| Error::field("code", "is what `velesdb panel code` prints"))?;
-        let i = Instance {
-            id: id.into(),
-            key: key.into(),
-            name: n.name,
-            url,
-            port: None,
-            database: None,
-            wanted: true,
-            created_at: now_ms(),
-        };
-        send(&app, &i, i.ask("state", "")).await.map_err(|e| Error::field("url", format!("{e:#}")))?;
-        i
-    };
+    let i = if n.url.is_empty() { make(p, &known, &n)? } else { join(&app, &n).await? };
     app.db
         .admin(
-            "insert into _instances (id, name, url, port, database, key, wanted, created_at) values ($1, $2, $3, $4, $5, $6, 1, $7)",
+            "insert into _instances (id, name, url, host, port, database, key, wanted, created_at) values ($1, $2, $3, $4, $5, $6, $7, 1, $8)",
             &[
                 i.id.clone().into(),
                 i.name.clone().into(),
                 i.url.clone().into(),
+                i.host.as_ref().map(Host::to_string).into(),
                 i.port.into(),
-                i.database.as_ref().map(|d| seal(&app, d)).into(),
+                i.database.clone().into(),
                 seal(&app, &i.key).into(),
                 i.created_at.into(),
             ],
         )
         .await?;
-    app.audit(&who.user, "instance.add", &i.name, json!({ "url": i.url })).await?;
-    ready(&app, &i).await;
+    let host = i.host.as_ref().map(Host::to_string);
+    app.audit(&who.user, "instance.add", &i.name, json!({ "url": i.url, "host": host, "database": i.database }))
+        .await?;
+    if i.host.is_some() {
+        begin(&app, &i, "start")?;
+    }
     Ok(Json(json!({ "id": i.id, "url": i.url })))
 }
 
-/// Makes the database and tells it its name and the key of the panel, before the first start.
-async fn prepare(dir: &File, name: &str, url: &str, database: Option<&str>) -> anyhow::Result<String> {
-    crate::app::private_dir(dir)?;
-    let config = Config {
-        database: database.map_or_else(|| dir.join("velesdb.db").to_string_lossy().into_owned(), str::to_string),
-        data: dir.into(),
-        public_url: url.into(),
-        test_services: false,
-        trust_proxy: true,
-        panel: None,
+async fn join(app: &App, n: &New) -> Result<Instance> {
+    let url = n.url.trim().trim_end_matches('/').to_string();
+    if !crate::http::safe_address(&url) {
+        return Err(Error::field("url", "must start with https://"));
+    }
+    let (id, key) =
+        n.code.trim().split_once('.').ok_or_else(|| Error::field("code", "is what `velesdb panel code` prints"))?;
+    let i = Instance {
+        id: id.into(),
+        key: key.into(),
+        name: n.name.clone(),
+        url,
+        host: None,
+        port: None,
+        database: String::new(),
+        wanted: true,
+        created_at: now_ms(),
     };
-    let app = App::open(config).await?;
-    let old = app.state("panel").await?;
-    ensure!(
-        old.is_none() && app.db.admin_read("select 1 from _admins limit 1", &[]).await?.is_empty(),
-        "this database already holds a project"
-    );
-    app.set_settings(Settings { name: name.into(), ..Settings::default() }).await?;
-    Ok(code(&app).await?)
+    send(app, &i, i.ask("state", "")).await.map_err(|e| Error::field("url", format!("{e:#}")))?;
+    Ok(i)
+}
+
+/// Writes the compose file of a new instance.
+fn make(p: &Panel, known: &[Instance], n: &New) -> Result<Instance> {
+    let host = p.setup.hosts.iter().find(|h| h.to_string() == n.host);
+    let host = host.ok_or_else(|| Error::field("host", "is not one of this panel"))?;
+    let port = (*host == Host::Docker).then(|| free_port(known)).transpose()?;
+
+    let typed = n.address.trim().trim_end_matches('/');
+    let url = match port {
+        _ if !typed.is_empty() => typed.to_string(),
+        None if p.setup.address.contains("{port}") => {
+            return Err(Error::field("address", "is needed, like https://shop.example.com"));
+        }
+        _ => p.setup.address.replace("{name}", &n.name).replace("{port}", &port.unwrap_or_default().to_string()),
+    };
+    let at = reqwest::Url::parse(&url).ok().filter(|u| crate::http::safe_address(&url) && u.path() == "/");
+    let at = at.filter(|u| u.query().is_none() && u.fragment().is_none());
+    let at = at.ok_or_else(|| Error::field("address", "is like https://shop.example.com"))?;
+    if port.is_none() && (at.scheme() != "https" || at.port().is_some() || at.domain().is_none()) {
+        return Err(Error::field("address", "is https:// and a domain, without a port"));
+    }
+    if known.iter().any(|i| i.url == url) {
+        return Err(Error::field("address", "is already taken"));
+    }
+
+    let image = if n.image.trim().is_empty() { p.setup.image.as_str() } else { n.image.trim() };
+    // Uncloud fills templates in `{{ }}` here.
+    if !image.chars().all(|c| c.is_ascii_alphanumeric() || "./:@_-".contains(c)) {
+        return Err(Error::field("image", "is like ghcr.io/name/image:tag"));
+    }
+    if !n.machine.is_empty() && (port.is_some() || !plain(&n.machine)) {
+        return Err(Error::field("machine", "is the name of a machine of the cluster"));
+    }
+    if n.memory_mb.is_some_and(|m| !(64..=1_048_576).contains(&m)) {
+        return Err(Error::field("memory_mb", "is from 64 to 1048576"));
+    }
+    if n.cpus.is_some_and(|c| !(0.1..=256.0).contains(&c)) {
+        return Err(Error::field("cpus", "is from 0.1 to 256"));
+    }
+    crate::admin::changed(&Settings::default(), &n.settings)?;
+    let mut settings = n.settings.clone();
+    settings.entry("name").or_insert_with(|| n.name.clone().into());
+
+    let database = match n.database.as_str() {
+        "sqlite" => "SQLite",
+        "postgres" => "Postgres",
+        "existing" => {
+            check_database(&n.database_url)?;
+            "Existing Postgres"
+        }
+        _ => return Err(Error::field("database", "is sqlite, postgres or existing")),
+    };
+    let i = Instance {
+        id: uuid::Uuid::now_v7().to_string(),
+        name: n.name.clone(),
+        url,
+        host: Some(host.clone()),
+        port,
+        database: database.into(),
+        key: crypto::token("vp"),
+        wanted: true,
+        created_at: now_ms(),
+    };
+    let text = compose(&i, at.host_str().unwrap_or(""), image, &Value::Object(settings).to_string(), n);
+    let dir = p.folder.join(&i.name);
+    if dir.exists() {
+        return Err(Error::field("name", "has a folder already"));
+    }
+    save(&dir, &text).with_context(|| format!("cannot write {}", dir.display()))?;
+    Ok(i)
+}
+
+/// Passwords and the key of the instance are in the file.
+fn save(dir: &File, text: &str) -> std::io::Result<()> {
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.join(FILE))?;
+    f.write_all(text.as_bytes())
+}
+
+fn free_port(known: &[Instance]) -> Result<i64> {
+    let from = known.iter().filter_map(|i| i.port).max().map_or(FIRST_PORT, |p| p + 1);
+    (from..=60_000)
+        .find(|p| std::net::TcpListener::bind(("127.0.0.1", *p as u16)).is_ok())
+        .ok_or_else(|| Error::internal("no free port"))
+}
+
+fn check_database(url: &str) -> Result<()> {
+    let known = url.starts_with("postgres://") || url.starts_with("postgresql://");
+    let c: tokio_postgres::Config = url
+        .parse()
+        .ok()
+        .filter(|_| known)
+        .ok_or_else(|| Error::field("database_url", "is like postgres://user:password@host/name"))?;
+    let near = |h: &tokio_postgres::config::Host| match h {
+        tokio_postgres::config::Host::Tcp(h) => {
+            h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
+        }
+        tokio_postgres::config::Host::Unix(_) => true,
+    };
+    if c.get_hosts().is_empty() || c.get_hosts().iter().any(near) {
+        return Err(Error::field(
+            "database_url",
+            "must not be localhost, that is the container itself. This machine is host.docker.internal",
+        ));
+    }
+    Ok(())
+}
+
+/// JSON strings are YAML strings. Compose reads a single `$` as a variable.
+fn quoted(s: &str) -> String {
+    json!(s).to_string().replace('$', "$$")
+}
+
+fn compose(i: &Instance, domain: &str, image: &str, settings: &str, n: &New) -> String {
+    let (base, docker) = (i.base(), i.port.is_some());
+    let password = crypto::hex(&crypto::random::<24>());
+    let mut env = vec![
+        ("VELESDB_URL", i.url.clone()),
+        ("VELESDB_TRUST_PROXY", "true".into()),
+        ("VELESDB_PANEL_CODE", format!("{}.{}", i.id, i.key)),
+        ("VELESDB_SETTINGS", settings.into()),
+    ];
+    match i.database.as_str() {
+        // The network between the two is private: one project on Docker, WireGuard on Uncloud.
+        "Postgres" => env.push((
+            "VELESDB_DATABASE",
+            format!("postgres://velesdb:{password}@{base}-db:5432/velesdb?sslmode=disable"),
+        )),
+        "Existing Postgres" => env.push(("VELESDB_DATABASE", n.database_url.trim().into())),
+        _ => {}
+    }
+
+    let mut same = String::from("    init: true\n");
+    if docker {
+        same += "    restart: unless-stopped\n    security_opt: [\"no-new-privileges:true\"]\n    logging: { driver: local }\n";
+    }
+    if let Some(m) = n.memory_mb {
+        same += &format!("    mem_limit: {m}m\n");
+    }
+    if let Some(c) = n.cpus {
+        same += &format!("    cpus: {c}\n");
+    }
+    if !n.machine.is_empty() {
+        same += &format!("    x-machines: [{}]\n", quoted(&n.machine));
+    }
+
+    let mut t = format!("services:\n  {base}:\n    image: {}\n    environment:\n", quoted(image));
+    for (k, v) in env {
+        t += &format!("      {k}: {}\n", quoted(&v));
+    }
+    t += "    volumes: [\"data:/data\"]\n    cap_drop: [ALL]\n";
+    t += &match i.port {
+        Some(p) => {
+            format!("    ports: [\"127.0.0.1:{p}:8090\"]\n    extra_hosts: [\"host.docker.internal:host-gateway\"]\n")
+        }
+        None => format!("    x-ports: [{}]\n", quoted(&format!("{domain}:8090/https"))),
+    };
+    let own = i.database == "Postgres";
+    if own {
+        t += &format!("    depends_on:\n      {base}-db: {{ condition: service_healthy }}\n");
+    }
+    t += &same;
+    if own {
+        t += &format!(
+            "  {base}-db:\n    image: {POSTGRES}\n    environment:\n      POSTGRES_USER: velesdb\n      POSTGRES_DB: velesdb\n      POSTGRES_PASSWORD: {password}\n    volumes: [\"db:/var/lib/postgresql\"]\n    healthcheck:\n      test: [CMD, pg_isready, -h, 127.0.0.1, -U, velesdb]\n      interval: 3s\n      retries: 20\n{same}"
+        );
+    }
+    t += "volumes:\n";
+    for (key, name) in ["data", "db"].into_iter().zip(i.volumes()) {
+        t += &format!("  {key}: {{ name: {name} }}\n");
+    }
+    t
+}
+
+/// Works behind the answer: a proxy would not wait for an image to be pulled.
+fn begin(app: &Arc<App>, i: &Instance, act: &'static str) -> Result<()> {
+    {
+        let mut work = panel(app)?.work.lock().expect("not poisoned");
+        if matches!(work.get(&i.id), Some(Work::Busy(_))) {
+            return Err(Error::conflict("busy", format!("{} is still working, wait until it is done", i.name)));
+        }
+        work.insert(i.id.clone(), Work::Busy(act));
+    }
+    let (app, i) = (app.clone(), i.clone());
+    tokio::spawn(async move {
+        let done = carry_out(&app, &i, act).await;
+        let Some(p) = &app.panel else { return };
+        let mut work = p.work.lock().expect("not poisoned");
+        match done {
+            Ok(()) => drop(work.remove(&i.id)),
+            Err(e) => {
+                tracing::error!("instance {}, {act}: {e:#}", i.name);
+                work.insert(i.id, Work::Failed(format!("{e:#}")));
+            }
+        }
+    });
+    Ok(())
+}
+
+async fn carry_out(app: &App, i: &Instance, act: &str) -> anyhow::Result<()> {
+    let (Some(p), Some(host)) = (&app.panel, &i.host) else { bail!("this instance runs on its own") };
+    let (dir, base, services) = (p.folder.join(&i.name), i.base(), i.services());
+    // The row says it before the work: a panel that dies in the middle must not call it running.
+    let wanted = i64::from(act == "start" || act == "restart");
+    app.db.admin("update _instances set wanted = $1 where id = $2", &[wanted.into(), i.id.clone().into()]).await?;
+    match act {
+        "stop" => host.stop(&dir, &base, &services).await,
+        "remove" => {
+            host.remove(&dir, &base, &services).await?;
+            std::fs::rename(&dir, p.folder.join(kept(i))).with_context(|| format!("cannot move {}", dir.display()))?;
+            app.db.admin("delete from _instances where id = $1", &[i.id.clone().into()]).await?;
+            Ok(())
+        }
+        _ => {
+            host.up(&dir, &base, act == "restart").await?;
+            let mut last = None;
+            for _ in 0..60 {
+                match send(app, i, i.ask("state", "")).await {
+                    Ok(_) => return Ok(()),
+                    Err(e) => last = Some(e),
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            let log = host.logs(&dir, &base).await;
+            bail!("{}\n{log}", last.map(|e| format!("{e:#}")).unwrap_or_default())
+        }
+    }
+}
+
+fn kept(i: &Instance) -> String {
+    format!("removed-{}", i.base())
 }
 
 async fn open(State(app): St, c: Caller, Path(id): Path<String>) -> Out {
@@ -609,51 +872,29 @@ async fn act(State(app): St, c: Caller, Path((id, act)): Path<(String, String)>)
     let who = crate::admin::careful(&c, "developer")?;
     panel(&app)?;
     let i = find(&app, &id).await?;
-    let Some(port) = i.port else { return Err(Error::bad("this instance runs on its own")) };
-    if !["start", "stop", "restart"].contains(&act.as_str()) {
-        return Err(Error::not_found());
+    if i.host.is_none() {
+        return Err(Error::bad("this instance runs on its own"));
     }
-    let wanted = i64::from(act != "stop");
-    app.db.admin("update _instances set wanted = $1 where id = $2", &[wanted.into(), id.clone().into()]).await?;
-    let (host, dir) = (panel(&app)?.host.clone(), panel(&app)?.folder.join(&i.name));
-    let what = act.clone();
-    tokio::task::spawn_blocking(move || {
-        if what != "start" {
-            host.stop(&dir)?;
-        }
-        if what != "stop" { host.start(&dir, port, &i.url, i.database.as_deref()) } else { Ok(()) }
-    })
-    .await
-    .map_err(Error::internal)??;
-    if act != "stop" {
-        ready(&app, &find(&app, &id).await?).await;
-    }
+    let act = ["start", "stop", "restart"].into_iter().find(|a| *a == act).ok_or_else(Error::not_found)?;
+    begin(&app, &i, act)?;
     app.audit(&who.user, &format!("instance.{act}"), &i.name, json!({})).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Data is never deleted here: the folder moves aside and a person clears it by hand.
+/// Data is never deleted here: the volumes stay, the folder moves aside, and a person clears them by hand.
 async fn remove(State(app): St, c: Caller, Path(id): Path<String>) -> Out {
     let who = crate::admin::careful(&c, "owner")?;
-    let p = panel(&app)?;
+    panel(&app)?;
     let i = find(&app, &id).await?;
-    // Not wanted first, or the watch would start it again. The row goes last: without it nobody would find what is left.
-    app.db.admin("update _instances set wanted = 0 where id = $1", &[id.clone().into()]).await?;
-    let mut kept = None;
-    if i.port.is_some() {
-        let (host, dir) = (p.host.clone(), p.folder.join(&i.name));
-        let to = p.folder.join(format!("removed-{}-{}", i.name, now_ms()));
-        kept = Some(to.to_string_lossy().into_owned());
-        tokio::task::spawn_blocking(move || {
-            host.stop(&dir)?;
-            std::fs::rename(&dir, &to).with_context(|| format!("cannot move {}", dir.display()))
-        })
-        .await
-        .map_err(Error::internal)??;
+    let mut left = json!({ "folder": null, "volumes": [] });
+    if i.host.is_some() {
+        begin(&app, &i, "remove")?;
+        left = json!({ "folder": panel(&app)?.folder.join(kept(&i)), "volumes": i.volumes() });
+    } else {
+        app.db.admin("delete from _instances where id = $1", &[id.into()]).await?;
     }
-    app.db.admin("delete from _instances where id = $1", &[id.into()]).await?;
-    app.audit(&who.user, "instance.remove", &i.name, json!({ "kept": kept })).await?;
-    Ok(Json(json!({ "kept": kept })))
+    app.audit(&who.user, "instance.remove", &i.name, left.clone()).await?;
+    Ok(Json(left))
 }
 
 /// What instances know a person by, when this server is a panel.
@@ -687,52 +928,75 @@ pub async fn dismiss_job(app: &App, p: &Value) -> anyhow::Result<()> {
 }
 
 pub const TABLE: &str = "create table if not exists _instances (
-   id text primary key, name text not null unique, url text not null, port bigint, database text,
+   id text primary key, name text not null unique, url text not null, host text, port bigint, database text not null,
    key text not null, wanted bigint not null, created_at bigint not null)";
 
-pub async fn start(app: &Arc<App>) -> anyhow::Result<()> {
-    if app.panel.is_none() {
-        return Ok(());
+pub async fn start(app: &App) -> anyhow::Result<()> {
+    if app.panel.is_some() {
+        app.db.admin(TABLE, &[]).await?;
     }
-    app.db.admin(TABLE, &[]).await?;
-    let app = app.clone();
-    tokio::spawn(async move {
-        loop {
-            if let Err(e) = keep(&app).await {
-                tracing::error!("instances: {e:#}");
-            }
-            tokio::time::sleep(Duration::from_secs(10)).await;
-        }
-    });
-    Ok(())
-}
-
-/// Starts again what should run and does not.
-async fn keep(app: &App) -> anyhow::Result<()> {
-    let list: Vec<Instance> = all(app).await?.into_iter().filter(|i| i.wanted && i.port.is_some()).collect();
-    let (host, folder) = (panel(app)?.host.clone(), panel(app)?.folder.clone());
-    tokio::task::spawn_blocking(move || {
-        for i in list {
-            let dir = folder.join(&i.name);
-            let up = host.running(&dir).and_then(|up| {
-                if up {
-                    return Ok(());
-                }
-                tracing::warn!("starting {}", i.name);
-                host.start(&dir, i.port.unwrap_or_default(), &i.url, i.database.as_deref())
-            });
-            if let Err(e) = up {
-                tracing::error!("instance {}: {e:#}", i.name);
-            }
-        }
-    })
-    .await?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn instance(port: Option<i64>, database: &str) -> Instance {
+        Instance {
+            id: "01a2c10e-0587-775d-a464-97e8b0abcdef".into(),
+            name: "shop".into(),
+            url: "https://shop.example.com".into(),
+            host: Some(if port.is_some() { Host::Docker } else { Host::Uncloud("prod".into()) }),
+            port,
+            database: database.into(),
+            key: "k".into(),
+            wanted: true,
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn a_compose_file_fits_its_host() {
+        let n = New { memory_mb: Some(512), cpus: Some(0.5), machine: "one".into(), ..New::default() };
+        let cloud = compose(&instance(None, "Postgres"), "shop.example.com", "velesdb:1", "{}", &n);
+        for part in [
+            "x-ports: [\"shop.example.com:8090/https\"]",
+            "x-machines: [\"one\"]",
+            "mem_limit: 512m",
+            "cpus: 0.5",
+            "  velesdb-shop-abcdef-db:\n    image: postgres:18-alpine",
+            "@velesdb-shop-abcdef-db:5432/velesdb?sslmode=disable",
+            "  db: { name: velesdb-shop-abcdef-db }",
+        ] {
+            assert!(cloud.contains(part), "{part}\n{cloud}");
+        }
+        for part in ["\n    ports:", "security_opt", "restart", "extra_hosts"] {
+            assert!(!cloud.contains(part), "{part}\n{cloud}");
+        }
+        let near = compose(&instance(Some(18_100), "SQLite"), "", "velesdb:1", "{}", &New::default());
+        assert!(near.contains("ports: [\"127.0.0.1:18100:8090\"]"), "{near}");
+        assert!(!near.contains("postgres") && !near.contains("x-ports"), "{near}");
+    }
+
+    #[test]
+    fn a_value_cannot_leave_its_place_in_the_file() {
+        let n = New { database_url: "postgres://a:p$x\"\n  evil: 1@db/x".into(), ..New::default() };
+        let t = compose(&instance(Some(1), "Existing Postgres"), "", "velesdb:1", "{}", &n);
+        assert!(t.contains(r#"VELESDB_DATABASE: "postgres://a:p$$x\"\n  evil: 1@db/x""#), "{t}");
+    }
+
+    #[test]
+    fn an_error_has_no_colours() {
+        assert_eq!(tail("\u{1b}[2mContainer \u{1b}[ma-1\u{1b}[1;38;5;152m on b\u{1b}[m\n\n"), "Container a-1 on b");
+    }
+
+    #[test]
+    fn a_host_is_never_a_flag() {
+        assert_eq!("docker".parse::<Host>(), Ok(Host::Docker));
+        assert_eq!("prod-1".parse::<Host>(), Ok(Host::Uncloud("prod-1".into())));
+        assert!("--connect=x".parse::<Host>().is_err() && "".parse::<Host>().is_err());
+    }
 
     #[test]
     fn an_order_works_only_for_its_instance_and_in_time() {

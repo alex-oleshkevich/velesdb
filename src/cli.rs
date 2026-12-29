@@ -57,6 +57,8 @@ enum Cmd {
     Dev(Run),
     /// Run the server
     Serve(Run),
+    /// Exit with 0 when the server on this machine answers, for a container
+    Health(Run),
     #[command(subcommand)]
     Panel(PanelCmd),
     /// Make the first owner without the studio. Reads the password from stdin
@@ -105,17 +107,9 @@ enum Cmd {
     Skill(SkillCmd),
 }
 
-/// One place for the team to make and open instances
+/// The link of this instance to a panel
 #[derive(Subcommand)]
 enum PanelCmd {
-    /// Run the panel
-    Serve {
-        #[command(flatten)]
-        s: Run,
-        /// Address of an instance behind your proxy, like https://{name}.example.com
-        #[arg(long, env = "VELESDB_INSTANCES", default_value = "http://localhost:{port}")]
-        instances: String,
-    },
     /// Print the code by which a panel takes this instance in
     Code {
         #[command(flatten)]
@@ -270,6 +264,40 @@ enum SkillCmd {
     Update,
 }
 
+/// One place for the team to make instances of velesdb and to open them.
+#[derive(Parser)]
+#[command(name = "velesdb-panel", version, arg_required_else_help = true)]
+struct PanelCli {
+    #[command(subcommand)]
+    cmd: PanelOnly,
+}
+
+#[derive(Subcommand)]
+enum PanelOnly {
+    /// Run the panel
+    #[command(mut_arg("data", |a| a.default_value("panel")), mut_arg("listen", |a| a.default_value("127.0.0.1:8091")))]
+    Serve {
+        #[command(flatten)]
+        s: Run,
+        /// Where instances may run: docker for Compose on this machine, or names of Uncloud contexts
+        #[arg(long, env = "VELESDB_HOSTS", value_delimiter = ',', default_value = "docker")]
+        hosts: Vec<crate::panel::Host>,
+        /// Address of an instance when nobody types another, like https://{name}.example.com
+        #[arg(long, env = "VELESDB_INSTANCES", default_value = "http://localhost:{port}")]
+        instances: String,
+        /// Image of an instance when nobody types another
+        #[arg(long, env = "VELESDB_IMAGE", default_value = concat!("ghcr.io/alex-oleshkevich/velesdb:", env!("CARGO_PKG_VERSION")))]
+        image: String,
+    },
+    /// Make the first owner without the studio. Reads the password from stdin
+    #[command(mut_arg("data", |a| a.default_value("panel")))]
+    Owner {
+        email: String,
+        #[command(flatten)]
+        s: Run,
+    },
+}
+
 /// The files or the schema differ.
 const DIFFERENT: u8 = 3;
 /// A person has to do something: prove who they are or give a reason.
@@ -279,9 +307,22 @@ const PERSON: u8 = 4;
 #[error("{0}")]
 struct Stop(String, u8);
 
-pub async fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match run(cli).await {
+pub async fn server_main() -> ExitCode {
+    finish(run(Cli::parse()).await)
+}
+
+pub async fn panel_main() -> ExitCode {
+    let done = match PanelCli::parse().cmd {
+        PanelOnly::Serve { s, hosts, instances, image } => {
+            serve(s, Some(crate::panel::Setup { address: instances, hosts, image })).await
+        }
+        PanelOnly::Owner { email, s } => owner(&email, &s, false).await.map(|id| println!("{id}")),
+    };
+    finish(done)
+}
+
+fn finish(done: Result<()>) -> ExitCode {
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e:#}");
@@ -296,16 +337,18 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Init => init(),
         Cmd::Dev(s) => serve(Run { test_services: true, ..s }, None).await,
         Cmd::Serve(s) => serve(s, None).await,
-        Cmd::Panel(PanelCmd::Serve { s, instances }) => serve(s, Some(instances)).await,
+        Cmd::Health(s) => {
+            let r = reqwest::get(format!("http://127.0.0.1:{}/health", s.listen.port())).await?;
+            ensure!(r.status().is_success(), "the server answers {}", r.status());
+            Ok(())
+        }
         Cmd::Panel(PanelCmd::Code { s }) => {
             let code = crate::panel::code(&*App::open(config(&s, None)).await?).await?;
             out.show(&json!({ "code": code }), || code.clone())
         }
         Cmd::Panel(PanelCmd::Leave { s }) => Ok(crate::panel::leave(&*App::open(config(&s, None)).await?).await?),
         Cmd::Owner { email, s } => {
-            let app = App::open(config(&s, None)).await?;
-            ensure!(admin::setup_token(&app).await?.is_some(), "this project already has an owner");
-            let id = admin::make_owner(&app, &email, secret("Password", cli.no_input)?).await?;
+            let id = owner(&email, &s, cli.no_input).await?;
             out.show(&json!({ "id": id }), || id.clone())
         }
         Cmd::Login { url, email } => login(&url, email, cli.no_input).await,
@@ -337,6 +380,12 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Mcp => crate::mcp::serve(Server::saved()?).await,
         Cmd::Skill(_) => skill(),
     }
+}
+
+async fn owner(email: &str, s: &Run, no_input: bool) -> Result<String> {
+    let app = App::open(config(s, None)).await?;
+    ensure!(admin::setup_token(&app).await?.is_some(), "there is an owner already");
+    Ok(admin::make_owner(&app, email, secret("Password", no_input)?).await?)
 }
 
 struct Output {
@@ -412,7 +461,7 @@ fn secret(what: &str, no_input: bool) -> Result<String> {
     Ok(s)
 }
 
-fn config(s: &Run, panel: Option<String>) -> Config {
+fn config(s: &Run, panel: Option<crate::panel::Setup>) -> Config {
     Config {
         database: s.db.clone().unwrap_or_else(|| s.data.join("velesdb.db").to_string_lossy().into_owned()),
         data: s.data.clone(),
@@ -428,15 +477,21 @@ fn config(s: &Run, panel: Option<String>) -> Config {
     }
 }
 
-async fn serve(s: Run, panel: Option<String>) -> Result<()> {
+async fn serve(s: Run, panel: Option<crate::panel::Setup>) -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     let color = std::io::stderr().is_terminal();
     tracing_subscriber::fmt().with_env_filter(filter).with_ansi(color).with_writer(std::io::stderr).init();
     let listener =
         tokio::net::TcpListener::bind(s.listen).await.with_context(|| format!("cannot listen on {}", s.listen))?;
     let app = App::open(config(&s, panel)).await?;
-    for m in admin::apply_folder(&app, &s.migrations, false).await? {
-        tracing::info!("applied {m}");
+    if app.panel.is_none() {
+        if let Ok(code) = std::env::var("VELESDB_PANEL_CODE") {
+            let settings = std::env::var("VELESDB_SETTINGS").ok();
+            crate::panel::adopt(&app, &code, settings.as_deref()).await?;
+        }
+        for m in admin::apply_folder(&app, &s.migrations, false).await? {
+            tracing::info!("applied {m}");
+        }
     }
     backup::clean(&app.config.data);
     crate::jobs::start(&app);
@@ -448,7 +503,8 @@ async fn serve(s: Run, panel: Option<String>) -> Result<()> {
             tracing::info!("no owner yet, open {}/studio#setup={t}", app.config.public_url);
         } else {
             // Whoever reads collected logs would become the owner.
-            tracing::info!("no owner yet, run `velesdb owner <email>` with the same flags");
+            let name = if app.panel.is_some() { "velesdb-panel" } else { "velesdb" };
+            tracing::info!("no owner yet, run `{name} owner <email>` with the same flags");
         }
     }
     if app.config.test_services {
@@ -1133,5 +1189,6 @@ mod unit {
     fn commands_are_well_formed() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+        PanelCli::command().debug_assert();
     }
 }

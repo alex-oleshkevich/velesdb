@@ -988,10 +988,9 @@ async fn settings(State(app): St, c: Caller) -> Out {
     })))
 }
 
-async fn settings_set(State(app): St, c: Caller, Body2(r): Body2<Row>) -> Out {
-    let who = careful(&c, "owner")?;
-    let mut v = json!(*app.settings());
-    for (k, x) in &r {
+pub fn changed(now: &Settings, r: &Row) -> Result<Settings> {
+    let mut v = json!(now);
+    for (k, x) in r {
         if v.get(k).is_none() {
             return Err(Error::field(k, "does not exist"));
         }
@@ -1026,7 +1025,13 @@ async fn settings_set(State(app): St, c: Caller, Body2(r): Body2<Row>) -> Out {
     if !s.app_url.is_empty() && !crate::http::safe_address(&s.app_url) {
         return Err(Error::field("app_url", "is an address like https://app.example.com"));
     }
-    app.set_settings(Settings { app_url: s.app_url.trim_end_matches('/').into(), ..s }).await?;
+    Ok(Settings { app_url: s.app_url.trim_end_matches('/').into(), ..s })
+}
+
+async fn settings_set(State(app): St, c: Caller, Body2(r): Body2<Row>) -> Out {
+    let who = careful(&c, "owner")?;
+    let s = changed(&app.settings(), &r)?;
+    app.set_settings(s).await?;
     app.audit(&who.user, "settings.set", "", json!({ "fields": r.keys().collect::<Vec<_>>() })).await?;
     settings(State(app), c).await
 }

@@ -21,8 +21,7 @@ pub struct Config {
     /// Sign-in as anybody and other stand-ins for outside services.
     pub test_services: bool,
     pub trust_proxy: bool,
-    /// This server is a panel: the address of its instances, with `{name}` or `{port}`.
-    pub panel: Option<String>,
+    pub panel: Option<crate::panel::Setup>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -214,7 +213,7 @@ impl App {
             buckets: Mutex::default(),
             logs,
             started: now_ms(),
-            panel: config.panel.clone().map(|a| crate::panel::Panel::new(a, &config.data)).transpose()?,
+            panel: config.panel.clone().map(|s| crate::panel::Panel::new(s, &config.data)).transpose()?,
             config,
         });
         Ok(app)

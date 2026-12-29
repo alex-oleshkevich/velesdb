@@ -76,7 +76,7 @@ impl Server {
         Server::start_as(database, None).await
     }
 
-    async fn start_as(database: Option<&str>, panel: Option<String>) -> Server {
+    async fn start_as(database: Option<&str>, panel: Option<crate::panel::Setup>) -> Server {
         let dir = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1078,10 +1078,84 @@ both!(imports, s, {
     assert_eq!(s.titles("true", As::Admin).await, ["a", "c"]);
 });
 
+fn setup() -> crate::panel::Setup {
+    crate::panel::Setup {
+        address: "http://localhost:{port}".into(),
+        hosts: vec!["docker".parse().unwrap(), "prod".parse().unwrap()],
+        image: "velesdb:test".into(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panel_refuses_bad_parameters() {
+    let p = Server::start_as(None, Some(setup())).await;
+    let good = json!({ "name": "shop", "host": "docker", "database": "sqlite" });
+    for (field, value) in [
+        ("name", json!("../x")),
+        ("host", json!("staging")),
+        ("host", json!("")),
+        ("address", json!("http://shop.example.com")),
+        ("address", json!("https://shop.example.com/a")),
+        ("image", json!("a{{b}}")),
+        ("machine", json!("one")),
+        ("memory_mb", json!(1)),
+        ("cpus", json!(0)),
+        ("database", json!("mysql")),
+        ("database_url", json!("postgres://a:b@localhost/x")),
+        ("database_url", json!("host=/tmp")),
+    ] {
+        let mut b = good.clone();
+        b[field] = value.clone();
+        if field == "database_url" {
+            b["database"] = json!("existing");
+        }
+        let (status, e) = p.send("POST", "/panel/instances", As::Admin, Some(b)).await;
+        assert_eq!(status, 422, "{field} {value}");
+        assert!(e["error"]["fields"][field].is_string(), "{field} {value}: {e}");
+    }
+    let (_, e) = p
+        .send(
+            "POST",
+            "/panel/instances",
+            As::Admin,
+            Some(json!({ "name": "shop", "host": "prod", "database": "sqlite" })),
+        )
+        .await;
+    assert!(e["error"]["fields"]["address"].is_string(), "a port of this machine means nothing in a cluster: {e}");
+    let mut b = good;
+    b["settings"] = json!({ "file_limit_mb": 0 });
+    let (_, e) = p.send("POST", "/panel/instances", As::Admin, Some(b)).await;
+    assert!(e["error"]["fields"]["file_limit_mb"].is_string(), "{e}");
+    assert_eq!(p.ok("GET", "/panel/instances", As::Admin, None).await["data"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_new_project_is_adopted() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        database: dir.path().join("t.db").to_str().unwrap().into(),
+        data: dir.path().into(),
+        public_url: "http://x".into(),
+        test_services: false,
+        trust_proxy: false,
+        panel: None,
+    };
+    let app = App::open(config).await.unwrap();
+    crate::panel::adopt(&app, "a.key", Some(r#"{"name":"Shop","sign_up":false}"#)).await.unwrap();
+    assert_eq!((app.settings().name.as_str(), app.settings().sign_up), ("Shop", false));
+    crate::panel::adopt(&app, "b.other", None).await.unwrap();
+    assert_eq!(crate::panel::code(&app).await.unwrap(), "a.key", "another code does not replace the first");
+
+    admin::make_owner(&app, "o@x.de", "long enough".into()).await.unwrap();
+    crate::panel::leave(&app).await.unwrap();
+    crate::panel::adopt(&app, "a.key", None).await.unwrap();
+    assert_ne!(crate::panel::code(&app).await.unwrap(), "a.key", "the file must not undo `panel leave`");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_panel_opens_its_instances() {
     let a = Server::start(None).await;
-    let p = Server::start_as(None, Some("http://localhost:{port}".into())).await;
+    let p = Server::start_as(None, Some(setup())).await;
     let code = crate::panel::code(&a.app).await.unwrap();
     let new = |code: &str| json!({ "name": "shop", "url": a.url, "code": code });
     assert_eq!(p.send("POST", "/panel/instances", As::Admin, Some(new("x.y"))).await.0, 422);
