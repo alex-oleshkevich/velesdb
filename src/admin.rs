@@ -696,7 +696,9 @@ async fn access_close(State(app): St, c: Caller, Body2(s): Body2<Shut>) -> Out {
     let t = new.tables.get_mut(&s.table).ok_or_else(|| Error::field("table", "does not exist"))?;
     // The words stay: fields of people that rules look at must not become theirs to change while the table is shut.
     for r in [&mut t.rules.read, &mut t.rules.create, &mut t.rules.update, &mut t.rules.delete].into_iter().flatten() {
-        if !r.ends_with(" && false") {
+        use crate::expr::{Expr, Op};
+        let shut = |e: &Expr| matches!(e, Expr::Bin(Op::And, _, b) if **b == Expr::Bool(false));
+        if !crate::expr::parse(r).is_ok_and(|e| shut(&e)) {
             *r = format!("({r}) && false");
         }
     }

@@ -2390,7 +2390,7 @@ both!(access_is_seen_tried_and_shut, s, {
     let mut n = (*s.app.schema()).clone();
     let rules = &mut n.tables.get_mut("visits").unwrap().rules;
     (rules.read, rules.create) = (Some("record.title == 'a'".into()), Some("true".into()));
-    (rules.update, rules.delete) = (Some("record.title == 'a'".into()), None);
+    (rules.update, rules.delete) = (Some("record.title == 'a' || false && false".into()), None);
     let step = json!({ "schema": n, "reason": "test" });
     let d = s.ok("POST", "/admin/schema/diff", As::Admin, Some(step.clone())).await;
     let has = |k: &str, action: &str, role: Value| {
@@ -2414,6 +2414,8 @@ both!(access_is_seen_tried_and_shut, s, {
     assert!(s.titles("id != null", As::Visitor).await.is_empty());
     assert_eq!(s.send("POST", "/api/visits", As::Visitor, Some(json!({ "title": "c" }))).await.0, 403);
     assert_eq!(s.titles("id != null", As::Admin).await, ["a", "b"]);
+    let rules = s.app.schema().tables["visits"].rules.clone();
+    assert_eq!(rules.update.unwrap(), "(record.title == 'a' || false && false) && false", "its end only looked shut");
     let customers = Some(json!({ "table": "customers", "reason": "x" }));
     s.ok("POST", "/admin/access/close", As::Admin, customers.clone()).await;
     assert_eq!(s.send("POST", "/admin/access/close", As::Admin, customers).await.0, 400, "it is shut already");
