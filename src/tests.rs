@@ -1129,7 +1129,7 @@ async fn a_panel_refuses_bad_parameters() {
     assert_eq!(p.ok("GET", "/panel/instances", As::Admin, None).await["data"], json!([]));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn only_a_new_project_is_adopted() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config {
