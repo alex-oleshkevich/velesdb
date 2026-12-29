@@ -26,9 +26,11 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Settings {
     pub name: String,
+    /// Where the app of the project lives. Letters to people outside the studio lead there.
+    pub app_url: String,
     pub sign_up: bool,
     pub password: bool,
     pub link: bool,
@@ -38,7 +40,6 @@ pub struct Settings {
     pub session_days: i64,
     pub idle_days: i64,
     pub origins: Vec<String>,
-    pub mail_from: String,
     pub log_days: i64,
     pub event_days: i64,
     pub track_days: i64,
@@ -47,16 +48,15 @@ pub struct Settings {
     pub closed: String,
     pub analytics: bool,
     pub ai: bool,
-    pub ai_budget: i64,
     pub backup_hour: Option<i64>,
     pub backup_keep: usize,
-    pub direct_schema: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             name: "velesdb".into(),
+            app_url: String::new(),
             sign_up: true,
             password: true,
             link: true,
@@ -66,7 +66,6 @@ impl Default for Settings {
             session_days: 30,
             idle_days: 14,
             origins: vec![],
-            mail_from: "app@localhost".into(),
             log_days: 14,
             event_days: 7,
             track_days: 90,
@@ -75,10 +74,8 @@ impl Default for Settings {
             closed: String::new(),
             analytics: false,
             ai: false,
-            ai_budget: 1000,
             backup_hour: Some(3),
             backup_keep: 14,
-            direct_schema: true,
         }
     }
 }
@@ -103,6 +100,8 @@ pub struct App {
     pub backing: tokio::sync::Mutex<()>,
     pub job_ready: Notify,
     pub written: Notify,
+    /// Somebody lost a session, a key or a place in the team: open streams ask again whether they may go on.
+    pub rights: tokio::sync::watch::Sender<()>,
     pub feed: broadcast::Sender<Arc<crate::events::Event>>,
     pub channels: broadcast::Sender<Arc<crate::events::Said>>,
     pub present: Mutex<HashMap<String, HashMap<String, Json>>>,
@@ -121,9 +120,16 @@ async fn write_logs(db: Db, mut lines: mpsc::Receiver<LogLine>) {
     while lines.recv_many(&mut some, 200).await > 0 {
         let done: Result<()> = async {
             let mut tx = db.write(Who::Admin).await?;
-            for l in &some {
+            for l in &mut some {
+                // This runs after the request: whoever deleted their account in it is gone by now.
+                let who = l[5].opt().unwrap_or_default();
+                for id in who.split(" as ").filter(|p| !p.is_empty() && !p.starts_with("key:") && *p != "visitor") {
+                    if tx.query("select 1 from \"users\" where \"id\" = $1", &[id.into()]).await?.is_empty() {
+                        l[5] = Val::Null;
+                    }
+                }
                 let sql = "insert into _logs (at, method, path, status, ms, user_id, detail) values ($1, $2, $3, $4, $5, $6, '')";
-                tx.query(sql, l).await?;
+                tx.query(sql, &l[..]).await?;
             }
             Ok(tx.commit().await?)
         }
@@ -133,6 +139,12 @@ async fn write_logs(db: Db, mut lines: mpsc::Receiver<LogLine>) {
         }
         some.clear();
     }
+}
+
+/// New folders of a project are closed to other users of the machine. One that exists keeps its rights.
+pub fn private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
 fn secret(dir: &Path) -> anyhow::Result<[u8; 32]> {
@@ -151,8 +163,7 @@ fn secret(dir: &Path) -> anyhow::Result<[u8; 32]> {
 
 impl App {
     pub async fn open(config: Config) -> anyhow::Result<Arc<App>> {
-        std::fs::create_dir_all(&config.data)
-            .with_context(|| format!("cannot make the folder {}", config.data.display()))?;
+        private_dir(&config.data).with_context(|| format!("cannot make the folder {}", config.data.display()))?;
         let secret = secret(&config.data)?;
         let db = Db::open(&config.database, &secret).await?;
         let schema = crate::migrate::prepare(&db).await?;
@@ -196,6 +207,7 @@ impl App {
             backing: tokio::sync::Mutex::new(()),
             job_ready: Notify::new(),
             written: Notify::new(),
+            rights: tokio::sync::watch::channel(()).0,
             feed: broadcast::channel(4096).0,
             channels: broadcast::channel(4096).0,
             present: Mutex::default(),
@@ -237,7 +249,7 @@ impl App {
     }
 
     pub fn scope<'a>(&'a self, schema: &'a Schema, person: Option<&'a Auth>) -> Scope<'a> {
-        Scope { schema, db: &self.db, person, staff: false, can: None }
+        Scope { schema, db: &self.db, person, staff: false, me: None, can: None }
     }
 
     /// The person as rules see them, or `None` when the account is gone.

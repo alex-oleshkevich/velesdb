@@ -1,0 +1,78 @@
+use crate::db::Tx;
+use crate::error::Result;
+use crate::jobs;
+use crate::sql::Dialect;
+use serde_json::{Value as Json, json};
+
+/// A person who is being deleted, as the service tables know them.
+pub struct Leaving {
+    id: String,
+    email: String,
+    since: i64,
+}
+
+/// Rows deleted by this transaction: the person and everything that went with them.
+fn gone(d: Dialect) -> &'static str {
+    match d {
+        Dialect::Sqlite => "select table_name, record_id from _events where action = 'delete' and seq > $1",
+        Dialect::Postgres => {
+            "select table_name, record_id from _events where action = 'delete' and seq > $1 and xid = pg_current_xact_id()"
+        }
+    }
+}
+
+impl Leaving {
+    pub async fn of(tx: &mut Tx, id: &str) -> Result<Leaving> {
+        let email = tx.query("select \"email\" from \"users\" where \"id\" = $1", &[id.into()]).await?;
+        let since = tx.query("select coalesce(max(seq), 0) from _events", &[]).await?[0][0].int();
+        Ok(Leaving { id: id.into(), email: email.first().map(|r| r[0].text()).unwrap_or_default(), since })
+    }
+
+    /// The audit keeps who did what to which id, without the details.
+    pub async fn forget(self, tx: &mut Tx) -> Result<()> {
+        let gone = gone(tx.dialect());
+        let (id, email, since) = (&self.id, &self.email, self.since);
+        tx.query(
+            &format!(
+                "update _events set body = '{{}}', before = null where seq <= $1 and (table_name, record_id) in ({gone})"
+            ),
+            &[since.into()],
+        )
+        .await?;
+        tx.query(
+            &format!(
+                "update _files set created_at = 0, owner = null where owner = $2 or (table_name, record_id) in ({gone})"
+            ),
+            &[since.into(), id.into()],
+        )
+        .await?;
+        tx.query("delete from _inbox where recipient = $1", &[email.into()]).await?;
+        tx.query("delete from _codes where user_id = $1 or email = $2", &[id.into(), email.into()]).await?;
+        tx.query("delete from _track where person = $1", &[id.into()]).await?;
+        tx.query("update _audit set detail = '{}' where target = $1", &[id.into()]).await?;
+        let own = "user_id = $1 or user_id like '% as ' || $1 or user_id like $1 || ' as %'";
+        tx.query(&format!("update _logs set user_id = null where {own}"), &[id.into()]).await?;
+        tx.query("delete from _idempotency where key like $1 || ':%'", &[id.into()]).await?;
+        // The last events stay for a minute: listeners must learn that the rows are gone, and that needs the rules.
+        let now = "select seq from _events where seq > $1 and action = 'delete'";
+        let list: Vec<i64> = tx.query(now, &[since.into()]).await?.iter().map(|r| r[0].int()).collect();
+        jobs::add_in(tx, "forget", &json!({ "events": list }), 60_000, None).await
+    }
+}
+
+pub async fn forget_events(tx: &mut Tx, p: &Json) -> Result<()> {
+    let pg = tx.dialect() == Dialect::Postgres;
+    let find = if pg { "strpos" } else { "instr" };
+    for seq in p["events"].as_array().into_iter().flatten().filter_map(Json::as_i64) {
+        tx.query(
+            &format!(
+                "delete from _jobs where kind in ('function', 'webhook') and status in ('done', 'failed')
+                 and exists (select 1 from _events e where e.seq = $1 and {find}(payload, e.record_id) > 0)"
+            ),
+            &[seq.into()],
+        )
+        .await?;
+        tx.query("update _events set body = '{}', before = null where seq = $1", &[seq.into()]).await?;
+    }
+    Ok(())
+}

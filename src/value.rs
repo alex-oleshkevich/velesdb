@@ -147,7 +147,7 @@ pub fn encode(f: &Field, v: &Json) -> Result<Vec<Val>, String> {
             if f.required && s.is_empty() {
                 return Err("is required".into());
             }
-            within(f, s.chars().count() as f64, " letters")?;
+            within(f, s.chars().count() as f64, " characters")?;
             one(s.into())
         }
         Kind::Email => {

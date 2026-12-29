@@ -1,4 +1,4 @@
-import { addPasskey, api, ask, av, bare, bars, btn, can, code, copy, day, draw, edit, forget, form, get, go, grid, html, ib, icon, input, kv, label, loadSchema, many, me, mono, none, num, pane, passkey, post, project, query, read, save, schema, sec, setChange, show, size, st, start, sure, sw, tag, titleOf, toast, turnTo, when } from '/studio/app.js';
+import { addPasskey, api, ask, av, bare, bars, btn, can, code, copy, day, draw, redrawWith, edit, forget, form, get, go, grid, html, ib, icon, input, kv, label, loadSchema, many, me, mono, none, num, pane, passkey, post, project, query, read, save, schema, sec, setChange, show, size, st, start, sure, sw, tag, titleOf, toast, turnTo, when } from '/studio/app.js';
 
 export const screens = {};
 const enc = encodeURIComponent;
@@ -53,9 +53,10 @@ export async function entry(v) {
     const kind = location.pathname.match(/^\/auth\/(link|verify|reset)$/)?.[1];
     const token = q.get('token');
     if (kind && token) {
-        const finished = () => bare(box('Done', html``), {});
-        if (kind === 'reset') return bare(box('New password', f('reset', [['password', 'New password', 'password', 'new-password']], 'Save')), { reset: async (x) => (await post('/auth/reset/confirm', { token, password: x.password, cookie: true }), finished()) });
-        const [title, ok] = kind === 'link' ? ['Sign in', 'Sign in'] : ['Confirm the address', 'Confirm'];
+        const project = (await get('/admin/setup').catch(() => ({}))).name || 'velesdb';
+        const finished = () => bare(box(kind === 'reset' ? 'New password saved' : 'Address confirmed', html`<span>${project}</span>`), {});
+        if (kind === 'reset') return bare(box(`New password for ${project}`, f('reset', [['password', 'New password', 'password', 'new-password']], 'Save')), { reset: async (x) => (await post('/auth/reset/confirm', { token, password: x.password, cookie: true }), finished()) });
+        const [title, ok] = kind === 'link' ? [`Sign in to ${project}`, 'Sign in'] : [`Confirm the address for ${project}`, 'Confirm'];
         return bare(box(title, f('use', kind === 'link' ? [] : [['password', 'Password', 'password', 'current-password']], ok)), { use: async (x) => (kind === 'link' ? done(await post('/auth/link/confirm', { token, cookie: true })) : (await post('/auth/verify', { token, password: x.password }), finished())) });
     }
     const s = await get('/admin/setup').catch(() => ({}));
@@ -65,7 +66,7 @@ export async function entry(v) {
             { setup: async (x) => (await post('/admin/setup', x), done()) },
         );
     }
-    if (v) return bare(box('You are not in the team of this project', btn('Sign out', { do: 'out' })), { out: async () => (await post('/auth/sign-out'), location.reload()) });
+    if (v) return bare(box(`Signed in to ${s.name || 'velesdb'}`, html`<span>${v.user.email || v.user.name}</span>${btn('Sign out', { do: 'out' })}`), { out: async () => (await post('/auth/sign-out'), location.reload()) });
     bare(
         box(
             s.name || 'Studio',
@@ -91,12 +92,20 @@ const findings = (l) =>
         l,
         { none: none('No findings'), href: (r) => (r.kind === 'open' || r.kind === 'personal_open' ? `#rules/${r.at.split('.')[0]}` : r.kind === 'no_backup' ? '#backups' : r.kind === 'no_mfa' ? '#team' : `#logs?search=${enc(r.at)}`) },
     );
+const HOUR = 36e5;
 screens.overview = async () => {
     const [o, a, log] = await Promise.all([get('/admin/overview'), get('/admin/advisor'), get('/admin/audit', { limit: 12 })]);
+    await withNames(log.data, 'actor');
+    const first = Math.floor(Date.now() / HOUR) - 23;
+    const hours = [...Array(24).keys()].map((k) => {
+        const at = (first + k) * HOUR;
+        return o.hours.find((h) => Date.parse(h.at) === at) || { at, requests: 0, errors: 0 };
+    });
+    const link = (to, n, what, c) => html`<a href="#${to}" class="${c}" aria-label="${what}: ${n}">${n}</a>`;
     project.counts = Object.fromEntries(o.tables.map((t) => [t.name, t.rows]));
     return {
         title: 'Today',
-        main: html`<div class="panes">${pane(8, 'Requests', html`<div class="pad">${o.hours.length ? bars(o.hours, [{ name: 'failed', c: 'bad', v: (r) => r.errors }, { name: 'ok', c: 'blue', v: (r) => r.requests - r.errors }], (r) => new Date(r.at).toTimeString().slice(0, 5)) : none('No requests yet')}</div>`, html`<span class="faint">${num(o.requests.count)}</span>`)}${pane(
+        main: html`<div class="panes">${pane(8, 'Requests', html`<div class="pad">${o.hours.length ? bars(hours, [{ name: 'failed', c: 'bad', v: (r) => r.errors }, { name: 'ok', c: 'blue', v: (r) => r.requests - r.errors }], (r) => new Date(r.at).toTimeString().slice(0, 5)) : none('No requests yet')}</div>`, html`<span class="faint">${num(o.requests.count)}</span>`)}${pane(
             4,
             'Server',
             kv([
@@ -104,11 +113,11 @@ screens.overview = async () => {
                 ['Version', o.version],
                 ['Running since', when(o.started_at)],
                 ['Average', `${Math.round(o.requests.ms * 10) / 10} ms`],
-                ['Failed', html`<a href="#logs?status=broken" class="${o.requests.errors ? 'bad' : ''}">${num(o.requests.errors)}</a>`],
-                ['Failed jobs', html`<a href="#jobs?status=failed" class="${o.failed_jobs ? 'bad' : ''}">${num(o.failed_jobs)}</a>`],
-                ['Backup', o.backup ? when(o.backup.at) : html`<a class="attn" href="#backups">None</a>`],
+                ['Failed', link('logs?status=broken', num(o.requests.errors), 'Failed requests', o.requests.errors ? 'bad' : '')],
+                ['Failed jobs', link('jobs?status=failed', num(o.failed_jobs), 'Failed jobs', o.failed_jobs ? 'bad' : '')],
+                ['Backup', o.backup ? when(o.backup.at) : link('backups', 'None', 'Backup', 'attn')],
             ]),
-        )}${pane(6, 'Needs you', findings(a.data.slice(0, 8)))}${pane(6, 'Latest', grid(auditCols.slice(0, 3), log.data))}</div>`,
+        )}${pane(6, 'Needs you', findings(a.data.slice(0, 8)))}${pane(6, 'Latest', grid([0, 1, 3, 2].map((k) => auditCols[k]), log.data))}</div>`,
     };
 };
 screens.advisor = async () => ({ title: 'Advisor', main: findings((await get('/admin/advisor')).data) });
@@ -147,11 +156,12 @@ screens.tables = async () => {
 const tabs = (t, at) => [['Records', `data/${enc(t)}`, 'data'], ['Fields', `fields/${enc(t)}`, 'fields'], ['Access', `rules/${enc(t)}`, 'rules'], ['API', `api/${enc(t)}`, 'api']].map((x) => [x[0], x[1], x[2] === at]);
 
 /* records */
+const yes = () => html`<span role="img" aria-label="Yes">${icon('check')}</span>`;
 const cell = (f, v, name, known) => {
     if (v === null || v === undefined) return html`<span class="faint">null</span>`;
     switch (f?.type) {
         case 'bool':
-            return v ? icon('check') : '';
+            return v ? yes() : '';
         case 'datetime':
             return when(v);
         case 'point':
@@ -186,13 +196,13 @@ const here = (t) => {
     const d = new Date(t);
     return new Date(d - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 19).replace(/:00$/, '');
 };
-const field = (n, f, v, known) => {
+const field = (n, f, v, known, files) => {
     const base = { name: n, label: n };
     if (f.type === 'bool') return f.required ? { ...base, type: 'bool', value: v } : { ...base, type: 'select', options: [['', ''], ['true', 'true'], ['false', 'false']], value: v ?? '' };
-    if (f.type === 'choice') return { ...base, type: 'select', options: [...(f.required ? [] : ['']), ...f.choices], value: v };
+    if (f.type === 'choice') return { ...base, type: 'select', options: [...new Set([...(f.required ? [] : ['']), ...f.choices, v ?? f.choices[0]])], value: v };
     if (f.type === 'json') return { ...base, type: 'area', value: v === null || v === undefined ? '' : JSON.stringify(v, null, 2) };
     if (f.type === 'choices' && f.choices?.length) return { ...base, type: 'many', options: f.choices, value: f.choices.filter((x) => v?.includes(x)).join(', ') };
-    if (f.type === 'choices' || f.type === 'files') return { ...base, value: (v || []).join(', '), up: f.type === 'files' };
+    if (f.type === 'choices' || f.type === 'files') return { ...base, value: (v || []).join(', '), type: f.type === 'files' ? 'files' : 'text', files };
     if (f.type === 'link') return { ...base, value: v, to: f.to, about: known?.[f.to]?.(v), ph: f.to };
     if (f.type === 'datetime') return { ...base, type: 'datetime-local', step: 1, value: Number.isNaN(Date.parse(v)) ? '' : here(v) };
     if (f.type === 'point') return { ...base, value: v ? v.coordinates.toReversed().join(', ') : '', ph: 'latitude, longitude' };
@@ -202,6 +212,7 @@ const field = (n, f, v, known) => {
 const parse = (f, v) => {
     if (typeof v === 'boolean') return v;
     if (v === '') return f.type === 'choices' || f.type === 'files' ? [] : null;
+    if (f.type === 'int' && /^-?\d+$/.test(v) && !Number.isSafeInteger(Number(v))) throw { message: '', fields: { [f.name]: 'is too large for a browser, set it through the API' } };
     if (f.type === 'int' || f.type === 'float') return Number.isNaN(Number(v)) ? v : Number(v);
     if (f.type === 'bool') return v === 'true';
     if (f.type === 'choices' || f.type === 'files') return v.split(',').map((x) => x.trim()).filter(Boolean);
@@ -218,29 +229,54 @@ const parse = (f, v) => {
 };
 const values = (t, form, old) => {
     const row = {};
+    const lf = (s) => String(s).replace(/\r\n?/g, '\n');
     for (const [n, f] of Object.entries(t.fields)) {
         if (!(n in form)) continue;
-        if (old && String(form[n]) === String(field(n, f, old[n]).value ?? '')) continue;
-        const v = parse({ ...f, name: n }, form[n]);
+        if (old && lf(form[n]) === lf(field(n, f, old[n]).value ?? '')) continue;
+        const v = parse({ ...f, name: n }, typeof form[n] === 'string' ? lf(form[n]) : form[n]);
         if (JSON.stringify(v) !== JSON.stringify(old ? (old[n] ?? null) : null) && !(v !== null && !old && Array.isArray(v) && !v.length)) row[n] = v;
     }
     return row;
 };
 const csvCell = (v) => {
-    const s = v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
-    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    let s = v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
+    // A spreadsheet runs such a text as a formula, and in Europe it also cuts cells at `;`, inside quotes too.
+    // The import takes the marks away again.
+    if (Number.isNaN(Number(s))) s = s.replace(/(^|[;\t\r\n])("*)(?='*[=+@-])/g, "$1$2'");
+    return /[",;\t\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 };
-function parseCsv(src) {
+/** Excel in most of Europe writes `;` between cells and a comma in numbers. */
+const separator = (src) => {
+    const head = src.split('\n', 1)[0].replace(/"[^"]*"/g, '');
+    return [',', ';', '\t'].map((s) => [head.split(s).length, s]).sort((a, b) => b[0] - a[0])[0][1];
+};
+const typedCell = (f, s, comma) => {
+    if (s === '') return null;
+    s = s.replace(/(^|[;\t\r\n])("*)'(?='*[=+@-])/g, '$1$2');
+    const t = f?.type;
+    if (RIGHT.includes(t)) {
+        const n = comma && /^-?[\d. ]*,\d+$/.test(s) ? s.replace(/[. ]/g, '').replace(',', '.') : s;
+        return t !== 'decimal' && n.trim() && !Number.isNaN(Number(n)) && (t === 'float' || Number.isSafeInteger(Number(n)) || !/^-?\d+$/.test(n)) ? Number(n) : n;
+    }
+    if (t === 'bool') return { true: true, false: false }[s.toLowerCase()] ?? s;
+    if (t === 'point' && /^\s*-?[\d.]+\s*,\s*-?[\d.]+\s*$/.test(s)) return s.split(',').map(Number).reverse();
+    if (!['json', 'choices', 'files', 'point'].includes(t)) return s;
+    try {
+        return JSON.parse(s);
+    } catch {
+        return t === 'choices' || t === 'files' ? s.split(/[,;]/).map((x) => x.trim()).filter(Boolean) : s;
+    }
+};
+function parseCsv(src, sep) {
     const rows = [];
     let row = [];
     let c = '';
     let q = false;
-    src = src.replace(/^\ufeff/, '');
     for (let k = 0; k < src.length; k++) {
         const x = src[k];
         if (q && x === '"' && src[k + 1] === '"') (c += '"'), k++;
         else if (x === '"') q = q ? false : c === '' ? true : ((c += x), false);
-        else if (x === ',' && !q) row.push(c), (c = '');
+        else if (x === sep && !q) row.push(c), (c = '');
         else if (x === '\n' && !q) row.push(c.replace(/\r$/, '')), rows.push(row), (row = []), (c = '');
         else c += x;
     }
@@ -269,7 +305,8 @@ screens.data = async ([t, id], q) => {
     }
     if (!wrong && !q.filter && !q.search && !q.as && page.count_exact !== false) project.counts[t] = page.count;
     const known = await linked(def, page.data, headers);
-    if (picked.get('table') !== t) picked.clear(), picked.set('table', t), picked.set('ids', new Set());
+    // A selection is what is on the screen: another page, filter or order starts a new one.
+    if (picked.get('at') !== t + keep) picked.clear(), picked.set('at', t + keep), picked.set('ids', new Set());
     const check = picked.get('ids');
     const sorted = q.sort || '-created_at';
     const top = titleOf(t) || 'id';
@@ -285,7 +322,7 @@ screens.data = async ([t, id], q) => {
         next: () => turnTo({ after: page.next, before: '' }),
         prev: () => turnTo({ before: page.prev, after: '' }),
         check: (el) => (check.has(el.dataset.v) ? check.delete(el.dataset.v) : check.add(el.dataset.v), draw()),
-        checkAll: () => (check.size === page.data.length ? check.clear() : page.data.forEach((r) => check.add(r.id)), draw()),
+        checkAll: () => (page.data.every((r) => check.has(r.id)) ? check.clear() : page.data.forEach((r) => check.add(r.id)), draw()),
         uncheck: () => (check.clear(), draw()),
         dropMany: () => sure(`Delete ${check.size} records`, 'Delete', () => post('/api/batch', [...check].map((x) => ({ do: 'delete', table: t, id: x })))).then((ok) => ok && (check.clear(), toast('Deleted'), draw())),
         changeMany: () =>
@@ -314,30 +351,42 @@ screens.data = async ([t, id], q) => {
         },
         import: () =>
             ask('Import', [html`<label class="field"><span>CSV or JSON file</span><input type="file" name="file" accept=".csv,.json" required></label>`, { name: 'skip', label: 'Skip bad rows', type: 'bool', value: false }], 'Import', async (v) => {
-                const text = await v.file.text();
+                const text = (await v.file.text()).replace(/^\ufeff/, '');
+                const bad = (m) => ({ message: m, fields: {} });
                 let rows;
-                if (v.file.name.endsWith('.json')) rows = JSON.parse(text);
-                else {
-                    const [head, ...body] = parseCsv(text);
-                    const typed = (n, s) => {
-                        if (s === '') return null;
-                        if (!['int', 'float', 'bool', 'json', 'choices', 'files', 'point'].includes(fields[n]?.type)) return s;
-                        try {
-                            return JSON.parse(s);
-                        } catch {
-                            return s;
-                        }
-                    };
-                    rows = body.map((r) => Object.fromEntries(head.map((n, k) => [n, typed(n, r[k] ?? '')])));
+                if (v.file.name.endsWith('.json')) {
+                    try {
+                        rows = JSON.parse(text);
+                    } catch {
+                        throw bad('The file is not JSON');
+                    }
+                    if (!Array.isArray(rows) || rows.some((r) => !r || typeof r !== 'object' || Array.isArray(r))) throw bad('The file must be a list of objects');
+                } else {
+                    const sep = separator(text);
+                    const [head = [], ...body] = parseCsv(text, sep);
+                    rows = body.map((r) => Object.fromEntries(head.map((n, k) => [n.trim(), typedCell(fields[n.trim()], r[k] ?? '', sep !== ',')])));
                 }
+                if (!rows.length) throw bad('The file has no rows');
                 rows.forEach((r) => (delete r.created_at, delete r.updated_at));
-                let saved = 0;
-                for (let k = 0; k < rows.length; k += 500) {
-                    const r = await post(`/admin/import/${enc(t)}`, { rows: rows.slice(k, k + 500), skip_bad: v.skip });
-                    saved += r.saved;
-                    if (r.errors.length && !v.skip) throw { message: `${saved} saved`, fields: Object.fromEntries(r.errors.slice(0, 5).map((e) => [`row ${k + e.row}`, `${e.message} ${Object.entries(e.fields).map((x) => x.join(' ')).join(', ')}`])) };
+                const why = (e) => Object.entries(e.fields).map((x) => x.join(' ')).join(', ') || e.message;
+                const run = async (o) => {
+                    let saved = 0;
+                    const errors = [];
+                    for (let k = 0; k < rows.length; k += 500) {
+                        const r = await post(`/admin/import/${enc(t)}`, { rows: rows.slice(k, k + 500), ...o });
+                        saved += r.saved;
+                        errors.push(...r.errors.map((e) => [k + e.row, why(e)]));
+                    }
+                    return { saved, errors };
+                };
+                // All rows are tried before the first is saved: a file is not left half in the table.
+                if (!v.skip) {
+                    const { errors } = await run({ check: true });
+                    if (errors.length) throw { message: 'Nothing is saved', fields: Object.fromEntries(errors.slice(0, 5).map(([k, w]) => [`Row ${k}:`, w])) };
                 }
-                toast(`${num(saved)} saved`);
+                const { saved, errors } = await run({ skip_bad: v.skip });
+                if (errors.length) show(`${num(saved)} saved, ${num(errors.length)} skipped`, grid([{ h: 'Row', m: 's', v: (e) => num(e[0]) }, { h: 'Error', m: 't', v: (e) => e[1] }], errors.slice(0, 100)));
+                else toast(`${num(saved)} saved`);
                 return true;
             }).then((ok) => ok && draw()),
     };
@@ -352,10 +401,12 @@ screens.data = async ([t, id], q) => {
         const r = await api('GET', `/api/${enc(t)}/${enc(id)}`, undefined, headers);
         const own = await linked(def, [r], headers);
         const known = r[titleOf(t)] || r.email;
+        const info = new Map();
+        if (Object.values(def.fields).some((f) => f.type === 'files')) for (const x of (await get('/admin/files', { record: id })).data) info.set(x.id, x);
         const files = Object.entries(def.fields).filter(([, f]) => f.type === 'files').flatMap(([n]) => (r[n] || []).map((x) => [n, x]));
         const view = q.view || 'fields';
         side = html`${sec(html`<span class="cut">${known || mono(id)}</span>`, ib('copy', 'Copy id', { do: 'copy', v: id }), ib('x', 'Close', { href: `#${base}${keep}` }))}<div class="tabs" style="padding:6px 6px 6px 0">${[['fields', 'Fields'], ['related', 'Related'], ['json', 'JSON']].map(([k, l]) => html`<a class="${view === k ? 'on' : ''}" href="#${base}/${enc(id)}${query({ ...q, view: k })}">${l}</a>`)}</div>
-${view === 'json' ? code(JSON.stringify(r, null, 2), 'json') : view === 'related' ? html`${files.length > 0 && sec('Files')}${files.map(([n, x]) => html`<a class="set" href="/files/${enc(x)}" target="_blank" rel="noopener"><span>${mono(x.slice(0, 13))}</span>${n}</a>`)}${from(t, id)}` : can('developer') && !q.as ? form(Object.entries(def.fields).map(([n, f]) => field(n, f, r[n], own)), 'Save', { extra: html`${btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>` }) : kv(Object.entries(fields).map(([n, f]) => [n, cell(f, r[n], n, own[f.to])]))}`;
+${view === 'json' ? code(JSON.stringify(r, null, 2), 'json') : view === 'related' ? html`${files.length > 0 && sec('Files')}${files.map(([n, x]) => html`<a class="set" href="/files/${enc(x)}" target="_blank" rel="noopener"><span>${info.get(x)?.name || mono(x.slice(0, 13))}</span><span class="faint">${n}</span></a>`)}${from(t, id)}` : can('developer') && !q.as ? form(Object.entries(def.fields).map(([n, f]) => field(n, f, r[n], own, info)), 'Save', { extra: html`${btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>` }) : kv(Object.entries(fields).map(([n, f]) => [n, cell(f, r[n], n, own[f.to])]))}`;
         on.save = async (v) => {
             const row = values(def, v, r);
             if (!Object.keys(row).length) return toast('No changes');
@@ -363,14 +414,14 @@ ${view === 'json' ? code(JSON.stringify(r, null, 2), 'json') : view === 'related
                 await api('PATCH', `/api/${enc(t)}/${enc(id)}`, row, { 'if-match': `"${r.updated_at}"` });
             } catch (e) {
                 if (e.code !== 'changed') throw e;
-                toast('Somebody changed this record, it is reloaded', true);
-                return draw();
+                toast('Somebody changed this record. Check it and save again', true);
+                return redrawWith(Object.keys(row));
             }
             toast('Saved');
             forget();
             draw();
         };
-        on.drop = () => sure('Delete this record', 'Delete', () => api('DELETE', `/api/${enc(t)}/${enc(id)}`)).then((ok) => ok && (toast('Deleted'), go(base + keep)));
+        on.drop = () => sure(`Delete ${known || id}`, 'Delete', () => api('DELETE', `/api/${enc(t)}/${enc(id)}`)).then((ok) => ok && (toast('Deleted'), go(base + keep)));
     }
     const asName = q.as && (q.as === 'visitor' ? 'visitor' : await person(q.as));
     return {
@@ -380,7 +431,7 @@ ${view === 'json' ? code(JSON.stringify(r, null, 2), 'json') : view === 'related
             ? html`<b>${check.size} selected</b>${can('developer') && html`${btn('Change', { i: 'pencil', do: 'changeMany' })}${btn('Delete', { i: 'trash-2', k: 'd', do: 'dropMany' })}`}${btn('Cancel', { k: 'g', do: 'uncheck' })}`
             : html`<form data-form="filter" class="expr ${wrong ? 'wrong' : ''}">${icon('list-filter')}<input name="filter" aria-label="Filter" value="${q.filter}" placeholder='status == "open"' spellcheck="false"></form><form data-form="filter" class="in" style="width:170px;flex:none">${icon('search')}<input name="search" aria-label="Search" placeholder="Search" value="${q.search}"></form>${btn(q.as ? `As ${asName}` : 'As admin', { i: 'eye', k: q.as ? 'a' : '', do: q.as ? 'unas' : 'as' })}`,
         note: wrong && html`<div class="note bad page">${icon('circle-alert')}<span>${wrong}</span></div>`,
-        main: grid(cols, page.data, { cells: true, check, id: (r) => r.id, at: id, href: (r) => `#${base}/${enc(r.id)}${keep}`, none: wrong ? html`` : none(q.filter || q.search ? 'No records match' : q.as ? `${asName} sees no records` : 'No records yet', can('developer') && !q.as && t !== 'users' && !q.filter && btn('New', { i: 'plus', href: `#${base}/new` })) }),
+        main: grid(cols, page.data, { cells: true, check: can('developer') && check, id: (r) => r.id, at: id, href: (r) => `#${base}/${enc(r.id)}${keep}`, none: wrong ? html`` : none(q.filter || q.search ? 'No records match' : q.as ? `${asName} sees no records` : 'No records yet', can('developer') && !q.as && t !== 'users' && !q.filter && btn('New', { i: 'plus', href: `#${base}/new` })) }),
         foot: html`<span>${page.count_exact === false ? 'over ' : ''}${many(page.count, 'record')}</span><span class="sp"></span>${page.prev && btn('Previous', { do: 'prev' })}${page.next && btn('Next', { do: 'next' })}`,
     };
 };
@@ -431,7 +482,7 @@ screens.fields = async ([t, n]) => {
                     if (n !== 'new' && name !== n) for (const i of s.tables[t].indexes || []) i.fields = i.fields.map((x) => (x === n ? name : x));
                 },
                 n !== 'new' && name !== n ? { table: t, from: n, to: name } : null,
-                { [`${t}.${name}`]: /^[a-z][a-z0-9_]{0,27}$/.test(name) ? 'type' : 'name', [`${t}.${name}.read`]: 'read', [`${t}.${name}.write`]: 'write' },
+                { [`${t}.${name}.default`]: 'default', [`${t}.${name}`]: /^[a-z][a-z0-9_]{0,27}$/.test(name) ? 'type' : 'name', [`${t}.${name}.read`]: 'read', [`${t}.${name}.write`]: 'write' },
             );
             go(base);
         },
@@ -501,7 +552,7 @@ screens.fields = async ([t, n]) => {
 /* rules */
 const ACTS = ['read', 'create', 'update', 'delete'];
 const roleCols = ACTS.map((a, k) => ({ h: a[0].toUpperCase() + a.slice(1), m: k ? '' : 's', v: (r) => cellWord(r[a]), small: (r) => ACTS.filter((x) => r[x] !== 'never').map((x) => (r[x] === 'some' ? `${x} by rule` : x)).join(', ') || 'No access' }));
-const cellWord = (v) => (v === 'always' ? icon('check') : v === 'some' ? 'By rule' : html`<span class="faint">No</span>`);
+const cellWord = (v) => (v === 'always' ? yes() : v === 'some' ? 'By rule' : html`<span class="faint">No</span>`);
 screens.rules = async ([t]) => {
     const def = schema().tables[t];
     if (!def) return { title: t, sec: 'data', main: none('No such table') };
@@ -544,7 +595,7 @@ screens.access = async () => {
     const m = await get('/admin/access');
     return {
         title: 'Access',
-        main: m.tables.map((t) => html`${sec(html`<a href="#rules/${enc(t.table)}">${t.table}</a>`)}${grid([{ h: 'Role', m: 't', v: (r) => r.role || 'visitor' }, ...roleCols], t.roles)}`),
+        main: html`<div class="even">${m.tables.map((t) => html`${sec(html`<a href="#rules/${enc(t.table)}">${t.table}</a>`)}${grid([{ h: 'Role', m: 't', v: (r) => r.role || 'visitor' }, ...roleCols], t.roles)}`)}</div>`,
     };
 };
 screens.roles = async ([n]) => {
@@ -596,7 +647,7 @@ screens.changes = async ([n]) => {
         return {
             title: 'Changes',
             acts: [can('developer') && m.data.length > 0 && btn('Undo last', { i: 'undo-2', do: 'undo' })],
-            on: { undo: () => ask(`Undo ${m.data[0].name}`, [code(m.data[0].body, 'toml')], 'Undo', () => post('/admin/migrations/undo'), { danger: true }).then(async (r) => r && (toast(kept('Undone', r)), await loadSchema(), draw())) },
+            on: { undo: () => ask(`Undo ${m.data[0].name}`, [code(m.data[0].body, 'toml')], 'Undo', () => post('/admin/migrations/undo', { name: m.data[0].name }), { danger: true }).then(async (r) => r && (toast(kept('Undone', r)), await loadSchema(), draw())) },
             main: html`${sec('Open')}${grid([{ h: 'Name', m: 't', v: (c) => c.name }, { h: 'Description', m: 's', v: (c) => c.title }, { h: 'Updated', m: 'e', r: true, v: (c) => when(c.updated_at) }], open, { href: (c) => `#changes/${c.name}` })}${sec('Applied')}${grid(
                 [{ h: 'Migration', m: 't', v: (x) => mono(x.name) }, { h: 'Applied', m: 's', v: (x) => when(x.at) }, { h: 'Took', r: true, m: 'e', v: (x) => `${num(x.took_ms)} ms` }],
                 m.data,
@@ -619,7 +670,7 @@ screens.changes = async ([n]) => {
                 show('Check', html`${r.error ? html`<div class="note bad"><span>${r.error}</span></div>` : kv([['Took', `${num(r.took_ms)} ms`]])}${code((r.sql || []).join('\n'), 'sql')}`);
             },
             apply: () =>
-                ask(`Apply ${n}`, opens ? [{ name: 'reason', label: 'Why is it open to everyone' }] : [], 'Apply', (v) => post(`/admin/changes/${enc(n)}/apply`, { reason: v.reason || '' })).then(
+                ask(`Apply ${n}`, opens ? [{ name: 'reason', label: 'Why is it open to everyone' }] : [], 'Apply', (v) => post(`/admin/changes/${enc(n)}/apply`, { reason: v.reason || '', hash: c.hash })).then(
                     async (r) => r && (mine && setChange(''), await loadSchema(), toast(kept(`Applied in ${num(r.took_ms)} ms`, r)), go('changes')),
                 ),
         },
@@ -644,7 +695,7 @@ screens.sql = async () => ({
     acts: [can('owner') && btn('Run and change data', { i: 'pencil', do: 'write' }), btn('Run', { i: 'play', k: 'p', do: 'run' })],
     on: {
         run: () => runSql(false),
-        write: () => sure('Run with changes', 'Run', () => runSql(true)),
+        write: () => ask('Run and change data', [code(document.querySelector('.sqlbox textarea').value, 'sql')], 'Run', () => runSql(true), { danger: true }),
     },
     main: html`<div class="sqlbox"><textarea aria-label="SQL" spellcheck="false" placeholder="select * from users limit 20">${sql.text}</textarea></div>${sql.error ? html`<div class="note bad"><span>${sql.error}</span></div>` : sql.result && sheet(sql.result)}`,
     foot: sql.result && html`<span>${num(sql.result.rows.length)}${sql.result.more ? '+' : ''} rows</span><span>${Math.round(sql.result.ms * 10) / 10} ms</span>`,
@@ -691,7 +742,7 @@ const list = (s) => s.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
 screens.queries = book('queries', {
     title: 'Queries', new: 'New query', path: '/admin/queries', id: 'name', w: 460,
     cols: [{ h: 'Name', m: 't', v: (r) => r.name }, { h: 'Address', v: (r) => mono(`/q/${r.name}`) }, { h: 'Who', m: 's', v: (r) => r.who }, { h: 'Description', m: 's', v: (r) => r.note }, { h: 'Updated', r: true, m: 'e', v: (r) => when(r.updated_at) }],
-    fields: (r, fresh) => [...(fresh ? [{ name: 'name', label: 'Name', ph: 'nearby_visits' }] : []), { name: 'sql', label: 'SQL', type: 'area', rows: 10, value: r.sql }, { name: 'params', label: 'Parameters in the order of $1, $2', value: JSON.parse(r.params || '[]').join(', '), ph: 'auth.id, day' }, { name: 'who', label: 'Who can call it', type: 'select', options: ['key', 'user', 'anyone', ...Object.keys(schema().roles)], value: r.who }, { name: 'note', label: 'Description', value: r.note }],
+    fields: (r, fresh) => [...(fresh ? [{ name: 'name', label: 'Name', ph: 'nearby_visits' }] : []), { name: 'sql', label: 'SQL', type: 'area', rows: 10, value: r.sql }, { name: 'params', label: 'Parameters in the order of $1, $2', value: JSON.parse(r.params || '[]').join(', '), ph: 'auth.id, day' }, { name: 'who', label: 'Who can call it', type: 'select', options: [...new Set(['key', 'user', 'anyone', ...Object.keys(schema().roles)])], value: r.who }, { name: 'note', label: 'Description', value: r.note }],
     save: (v, it) => api('PUT', `/admin/queries/${enc(it.name || v.name)}`, { sql: v.sql, params: list(v.params), who: v.who, note: v.note }),
 });
 
@@ -706,7 +757,7 @@ screens.people = async ([id], q) => {
         next: () => turnTo({ after: l.next, before: '' }),
         prev: () => turnTo({ before: l.prev, after: '' }),
     };
-    const fields = (u, fresh) => [{ name: 'email', label: 'Email', type: 'email', value: u.email }, { name: 'name', label: 'Name', value: u.name }, { name: 'role', label: 'Role', type: 'select', options: roles, value: u.role || 'user' }, ...(fresh ? [{ name: 'password', label: 'Password', type: 'password', auto: 'new-password' }, { name: 'invite', label: 'Send an invitation', type: 'bool', value: true }] : [{ name: 'verified', label: 'Address confirmed', type: 'bool', value: u.verified }]), ...extra.map(([n, f]) => field(n, f, u[n]))];
+    const fields = (u, fresh) => [{ name: 'email', label: 'Email', type: 'email', value: u.email }, { name: 'name', label: 'Name', value: u.name }, { name: 'role', label: 'Role', type: 'select', options: [...new Set([...roles, u.role || 'user'])], value: u.role || 'user' }, ...(fresh ? [{ name: 'password', label: 'Password', type: 'password', auto: 'new-password' }, { name: 'invite', label: 'Send an invitation', type: 'bool', value: true }] : [{ name: 'verified', label: 'Address confirmed', type: 'bool', value: u.verified }]), ...extra.map(([n, f]) => field(n, f, u[n]))];
     const row = (v) => ({ ...values(project.schema.tables.users, v), role: v.role });
     let side;
     if (id === 'new') {
@@ -717,7 +768,7 @@ screens.people = async ([id], q) => {
         const view = q.view || 'profile';
         const banned = p.account?.banned_until && new Date(p.account.banned_until) > new Date();
         side = html`${sec(p.user.name || p.user.email || id, ib('x', 'Close', { href: `#people${keep}` }))}<div class="tabs" style="padding:6px 6px 6px 0">${[['profile', 'Profile'], ['sessions', 'Sessions'], ['related', 'Related']].map(([k, l]) => html`<a class="${view === k ? 'on' : ''}" href="#people/${enc(id)}${query({ ...q, view: k })}">${l}</a>`)}</div>${view === 'profile' && html`${kv([['Id', mono(id.slice(0, 13))], ['Created', when(p.user.created_at)], ['Last seen', when(p.account?.last_seen)], ['Two-factor', [p.account?.totp ? tag('App') : '', p.passkeys.length ? tag('Passkey') : '']], ...(p.identities.length ? [['Accounts', p.identities.map((x) => tag(x.provider))]] : []), ...(banned ? [['Blocked until', html`<span class="bad">${when(p.account.banned_until)}</span>`]] : [])])}`}
-${view === 'profile' && html`${can('developer') && html`<div class="row wrap" style="padding:8px 14px">${btn(banned ? 'Unblock' : 'Block', { i: 'ban', do: 'ban' })}${btn('Sign out', { i: 'log-out', do: 'out' })}${can('owner') && btn('Enter as', { i: 'log-in', do: 'enter' })}</div>${form(fields(p.user), 'Save', { extra: html`${btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>` })}`}`}
+${view === 'profile' && html`${can('developer') && html`<div class="row wrap" style="padding:8px 14px">${btn(banned ? 'Unblock' : 'Block', { i: 'ban', do: 'ban' })}${btn('Sign out', { i: 'log-out', do: 'out' })}${can('owner') && btn('Enter as', { i: 'log-in', do: 'enter' })}${can('owner') && p.user.email && btn('Password link', { i: 'link', do: 'link' })}</div>${form(fields(p.user), 'Save', { extra: html`${btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>` })}`}`}
 ${view === 'related' && from('users', id)}
 ${view === 'sessions' && grid([{ h: 'Device', m: 't', v: (s) => device(s.agent) }, { h: 'Address', m: 's', v: (s) => s.ip }, { h: 'Seen', r: true, m: 'e', v: (s) => when(s.seen_at) }], p.sessions, { none: none('No sessions') })}`;
         const at = `/admin/people/${enc(id)}`;
@@ -727,7 +778,12 @@ ${view === 'sessions' && grid([{ h: 'Device', m: 't', v: (s) => device(s.agent) 
             toast('Saved');
             draw();
         };
-        on.ban = async () => (await api('PATCH', at, { banned_until: banned ? null : new Date(Date.now() + 100 * 365 * 864e5).toISOString() }), draw());
+        const ban = (t) => api('PATCH', at, { banned_until: t });
+        on.ban = () => (banned ? ban(null) : sure(`Block ${p.user.email || id}`, 'Block', () => ban(new Date(Date.now() + 100 * 365 * 864e5).toISOString()))).then(() => draw());
+        on.link = async () => {
+            const r = await post(`${at}/link`);
+            show('Link to set a password, for one day', html`<div class="keycard">${r.url}</div><div class="end">${btn('Copy', { i: 'copy', do: 'copy', v: r.url })}</div>`);
+        };
         on.out = async () => (await post(`${at}/sign-out`), toast('Signed out everywhere'), draw());
         on.enter = () =>
             ask('Enter as this person', [{ name: 'reason', label: 'Reason' }], 'Enter', (v) => post(`${at}/enter`, v)).then((r) => r && show('Token for one hour', html`<div class="keycard">${r.token}</div><div class="end">${btn('Copy', { i: 'copy', do: 'copy', v: r.token })}</div>`));
@@ -754,8 +810,8 @@ ${view === 'sessions' && grid([{ h: 'Device', m: 't', v: (s) => device(s.agent) 
 };
 
 /* files */
-screens.files = async () => {
-    const f = await get('/admin/files');
+screens.files = async (_, q) => {
+    const f = await get('/admin/files', { search: q.search, before: q.before });
     return {
         title: 'Files',
         acts: [can('developer') && btn('Upload', { i: 'upload', k: 'p', do: 'up' })],
@@ -766,6 +822,10 @@ screens.files = async () => {
                     d.append('file', v.file);
                     return api('POST', '/files', d);
                 }).then((ok) => ok && draw()),
+            seek: (v) => turnTo({ search: v.search, before: '' }),
+            newest: () => turnTo({ before: '' }),
+            older: () => turnTo({ before: f.next }),
+            drop: (el) => sure(`Delete ${f.data.find((r) => r.id === el.dataset.v).name}`, 'Delete', () => api('DELETE', `/files/${el.dataset.v}`)).then((ok) => ok && draw()),
             link: async (el) => copy((await post(`/files/${el.dataset.v}/link`, { minutes: 60 })).url),
         },
         main: grid(
@@ -775,11 +835,13 @@ screens.files = async () => {
                 { h: 'Record', v: (r) => r.record_id && html`<a class="link" href="#data/${enc(r.table_name)}/${enc(r.record_id)}">${r.table_name}.${r.field}</a>` },
                 { h: 'Size', r: true, m: 's', v: (r) => size(r.size) },
                 { h: 'Added', r: true, v: (r) => when(r.created_at) },
-                { h: '', r: true, m: 'e', v: (r) => can('developer') && ib('link', 'Copy a link for one hour', { do: 'link', v: r.id }) },
+                { h: '', r: true, m: 'e', v: (r) => can('developer') && html`${ib('link', 'Copy a link for one hour', { do: 'link', v: r.id })}${!r.record_id && ib('trash-2', `Delete ${r.name}`, { do: 'drop', v: r.id })}` },
             ],
             f.data,
+            { none: none(q.search ? 'No files match' : 'No files yet') },
         ),
-        foot: html`<span>${many(f.count, 'file')}</span><span>${size(f.size)}</span>`,
+        bar: html`<form data-form="seek" class="expr">${icon('search')}<input name="search" aria-label="Search" placeholder="Name" value="${q.search}"></form>`,
+        foot: html`<span>${many(f.count, 'file')}</span><span>${size(f.size)}</span><span class="sp"></span>${q.before && btn('Newest', { do: 'newest' })}${f.next && btn('Older', { do: 'older' })}`,
     };
 };
 
@@ -789,16 +851,23 @@ const span = (q) => html`<div class="tabs" style="margin:0">${DAYS.map((d) => ht
 const days = { days: (el) => turnTo({ days: el.dataset.v }) };
 const rank = (l, by) => {
     const max = Math.max(1, ...l.map((x) => x[by]));
-    return l.length ? html`<div class="rank">${l.slice(0, 12).map((x) => html`<div><i style="width:${(x[by] / max) * 100}%"></i><span>${x.key}</span><b>${num(x[by])}</b></div>`)}</div>` : none('No data yet');
+    return l.length ? html`<div class="rank">${l.slice(0, 12).map((x) => html`<div><i style="width:${(x[by] / max) * 100}%"></i><span title="${x.key}">${x.key}</span><b>${num(x[by])}</b></div>`)}</div>` : none('No data yet');
 };
+const off = async () => !(await get('/admin/settings')).settings.analytics && none('Analytics is off', can('owner') && btn('Settings', { href: '#settings' }));
 screens.traffic = async (_, q) => {
     const a = await get('/admin/analytics', { days: q.days || 30 });
+    const shut = !a.days.length && (await off());
+    if (shut) return { title: 'Traffic', main: shut };
+    const every = [...Array(+q.days || 30).keys()].map((k) => new Date(Date.now() - ((+q.days || 30) - 1 - k) * 864e5).toISOString().slice(0, 10));
+    if (a.days.length) a.days = every.map((key) => a.days.find((d) => d.key === key) || { key, visitors: 0 });
     return {
         title: 'Traffic', on: days, bar: span(q),
         main: html`<div class="panes">${pane(12, 'Visitors', html`<div class="pad">${a.days.length ? bars(a.days, [{ name: 'visitors', c: 'blue', v: (r) => r.visitors }], (r) => day(r.key)) : none('No data yet')}</div>`, html`<span class="faint">${num(a.days.reduce((s, d) => s + d.visitors, 0))}</span>`)}${pane(4, 'Pages', rank(a.paths, 'visitors'))}${pane(4, 'Sources', rank(a.referrers, 'visitors'))}${pane(4, 'Events', rank(a.events, 'events'))}</div>`,
     };
 };
 screens.funnel = async (_, q) => {
+    const shut = await off();
+    if (shut) return { title: 'Funnels', main: shut };
     const steps = q.steps ? q.steps.split(',') : [];
     const f = steps.length > 1 ? await post('/admin/analytics/funnel', { steps, days: +q.days || 30, within: 24 * 7 }) : { data: [] };
     const top = f.data[0]?.people || 1;
@@ -811,6 +880,8 @@ screens.funnel = async (_, q) => {
 screens.retention = async () => {
     const r = (await get('/admin/analytics/retention', { days: 56 })).data;
     const weeks = [...new Set(r.map((x) => x.week))];
+    const shut = !weeks.length && (await off());
+    if (shut) return { title: 'Retention', main: shut };
     const span = [...Array(Math.max(0, ...r.map((x) => x.after)) + 1).keys()];
     const age = (w) => Math.floor((Date.now() - new Date(w)) / 6048e5);
     const at = (w, k) => r.find((x) => x.week === w && x.after === k)?.people || 0;
@@ -830,7 +901,7 @@ screens.templates = async ([n]) => {
         acts: [can('developer') && btn('New template', { i: 'plus', k: 'p', href: '#templates/new' })],
         on: {
             save: async (v) => (n === 'new' && named(v), await api('PUT', `/admin/templates/${enc(n === 'new' ? v.name : n)}`, v), toast('Saved'), go('templates')),
-            drop: async () => (await api('DELETE', `/admin/templates/${enc(n)}`), go('templates')),
+            drop: () => sure(`Delete ${n}`, 'Delete', () => api('DELETE', `/admin/templates/${enc(n)}`)).then((ok) => ok && go('templates')),
             preview: async (el) => {
                 const v = read(el.closest('form'));
                 const m = await post(`/admin/templates/x/preview`, { ...v, params: JSON.parse(v.params || '{}') });
@@ -853,10 +924,11 @@ screens.templates = async ([n]) => {
 /** Letters with a link that signs their reader in. */
 const KEYED = ['link', 'verify', 'reset', 'invite'];
 const MAILST = { sent: 'blue', queued: 'off', failed: 'bad', suppressed: 'attn' };
+const withNames = (rows, k) => label('users', rows.flatMap((r) => [r[k], r.target]).filter(Boolean)).then((f) => rows.forEach((r) => Object.assign(r, { who: f(r[k]), about: f(r.target) })));
 /** A page of a log with search, a state and older rows. */
 const log = (key, o) => async ([id], q) => {
     const l = await get(o.path, { search: q.search, status: q.status, before: q.before });
-    if (o.who) await label('users', l.data.map((r) => r[o.who]).filter(Boolean)).then((f) => l.data.forEach((r) => (r.who = f(r[o.who]))));
+    if (o.who) await withNames(l.data, o.who);
     const it = id && l.data.find((x) => String(x.id) === id);
     const keep = query(q);
     return {
@@ -873,6 +945,12 @@ screens.inbox = log('inbox', {
     cols: [{ h: 'To', m: 't', v: (r) => r.recipient }, { h: 'Subject', m: 's', v: (r) => r.subject }, { h: 'Channel', v: (r) => r.channel }, { h: 'State', m: 'e', v: (r) => st(r.status, MAILST[r.status]) }, { h: 'When', r: true, v: (r) => when(r.at) }],
     head: (r) => r.subject || r.recipient,
     view: (r) => html`${kv([['To', r.recipient], ['State', st(r.status, MAILST[r.status])], ['Template', r.template], ['Tries', r.tries], ...(r.error ? [['Error', html`<span class="bad">${r.error}</span>`]] : [])])}${r.body && html`<div class="pre">${r.body}</div>`}`,
+});
+
+screens.stops = async () => ({
+    title: 'Blocked',
+    on: { drop: (el) => sure(`Allow ${el.dataset.v}`, 'Allow', () => api('DELETE', `/admin/stops/${enc(el.dataset.v)}`)).then((ok) => ok && draw()) },
+    main: grid([{ h: 'Address', m: 't', v: (r) => r.recipient }, { h: 'Reason', m: 's', v: (r) => r.reason }, { h: 'When', r: true, v: (r) => when(r.at) }, { h: '', r: true, m: 'e', v: (r) => btn('Allow', { do: 'drop', v: r.recipient }) }], (await get('/admin/stops')).data, { none: none('No blocked addresses') }),
 });
 
 /* functions */
@@ -936,7 +1014,7 @@ screens.ask = async () => ({
 });
 
 /* logs */
-const auditCols = [{ h: 'What', m: 't', v: (r) => r.action }, { h: 'Target', m: 's', v: (r) => mono(r.target.slice(0, 40)) }, { h: 'When', r: true, m: 'e', v: (r) => when(r.at) }, { h: 'Who', v: (r) => r.who || mono(r.actor.slice(0, 13)) }];
+const auditCols = [{ h: 'What', m: 't', v: (r) => r.action }, { h: 'Target', m: 's', v: (r) => r.about || mono(r.target.slice(0, 40)) }, { h: 'When', r: true, m: 'e', v: (r) => when(r.at) }, { h: 'Who', v: (r) => r.who || mono(r.actor.slice(0, 13)) }];
 screens.logs = log('logs', {
     title: 'Requests', path: '/admin/logs', who: 'user_id', states: [['errors', 'Refused'], ['broken', 'Failed'], ['functions', 'Functions']],
     cols: [{ h: 'Status', m: 'e', v: (r) => (r.status ? st(r.status, r.status >= 500 ? 'bad' : r.status >= 400 ? 'attn' : 'blue') : '') }, { h: 'Method', m: 's', v: (r) => mono(r.method) }, { h: 'Path', m: 't', v: (r) => mono(r.path) }, { h: 'Who', v: (r) => r.who || (r.user_id && mono(r.user_id.slice(0, 13))) }, { h: 'Time', r: true, m: 's', v: (r) => (r.method === 'LOG' ? r.detail : `${Math.round(r.ms * 10) / 10} ms`) }, { h: 'When', r: true, v: (r) => when(r.at) }],
@@ -946,7 +1024,7 @@ screens.logs = log('logs', {
 screens.audit = log('audit', {
     title: 'Audit', path: '/admin/audit', who: 'actor', cols: [0, 1, 3, 2].map((k) => auditCols[k]),
     head: (r) => r.action,
-    view: (r) => html`${kv([['Target', mono(r.target)], ['Who', html`<a class="link" href="#people/${enc(r.actor)}">${r.who || mono(r.actor)}</a>`], ['When', new Date(r.at).toLocaleString()]])}${code(JSON.stringify(JSON.parse(r.detail), null, 2), 'json')}`,
+    view: (r) => html`${kv([['Target', r.about ? html`<a class="link" href="#people/${enc(r.target)}">${r.about}</a>` : mono(r.target)], ['Who', html`<a class="link" href="#people/${enc(r.actor)}">${r.who || mono(r.actor)}</a>`], ['When', new Date(r.at).toLocaleString()]])}${r.detail && r.detail !== '{}' && code(JSON.stringify(JSON.parse(r.detail), null, 2), 'json')}`,
 });
 const live = { rows: [], stop: null, tables: '' };
 screens.live = async () => {
@@ -1013,6 +1091,9 @@ screens.instances = async ([id]) => {
             join: () => ask('Add a server', [{ name: 'name', label: 'Name' }, { name: 'url', label: 'Address', ph: 'https://' }, { name: 'code', label: 'Code from velesdb panel code', type: 'password' }], 'Add', (v) => post('/panel/instances', v)).then((r) => r && go(`instances/${r.id}`)),
             open: async (el) => {
                 const tab = open('', '_blank');
+                if (!tab) throw { message: 'The browser blocked the new tab', fields: {} };
+                // The opened server must not reach back into this page.
+                tab.opener = null;
                 try {
                     tab.location = (await post(`/panel/instances/${el.dataset.v}/open`)).url;
                 } catch (e) {
@@ -1060,6 +1141,7 @@ screens.settings = async () => {
     const s = v.settings;
     const all = [
         { name: 'name', label: 'Name', value: s.name },
+        { name: 'app_url', label: 'App address, for links in letters', value: s.app_url, ph: 'https://app.example.com' },
         { name: 'origins', label: 'Allowed origins', value: s.origins.join(', '), ph: 'https://app.example.com' },
         { name: 'sign_up', label: 'Sign-up', type: 'bool', value: s.sign_up },
         { name: 'password', label: 'Password', type: 'bool', value: s.password },
@@ -1073,19 +1155,22 @@ screens.settings = async () => {
         { name: 'log_days', label: 'Keep request logs, days', type: 'number', value: s.log_days },
         { name: 'event_days', label: 'Keep changes for reconnecting, days', type: 'number', value: s.event_days },
         { name: 'track_days', label: 'Keep analytics, days', type: 'number', value: s.track_days },
+        { name: 'backup_hour', label: 'Daily backup at, UTC', type: 'select', options: [['', 'Off'], ...[...Array(24).keys()].map((h) => [h, `${String(h).padStart(2, '0')}:00`])], value: s.backup_hour ?? '' },
+        { name: 'backup_keep', label: 'Keep backups', type: 'number', value: s.backup_keep },
         { name: 'analytics', label: 'Analytics', type: 'bool', value: s.analytics },
         { name: 'ai', label: 'AI', type: 'bool', value: s.ai },
         { name: 'read_only', label: 'Read only', type: 'bool', value: s.read_only },
         { name: 'closed', label: 'Closed for maintenance, message', value: s.closed },
     ];
-    const f = all.filter((x) => !project.panel || !['origins', 'mail_domains', 'file_limit_mb', 'event_days', 'track_days', 'analytics', 'ai', 'read_only'].includes(x.name));
+    const HEAD = { sign_up: 'Sign-in', session_days: 'Sessions', file_limit_mb: 'Limits', backup_hour: 'Backups', analytics: 'Services', read_only: 'Maintenance' };
+    const f = all.filter((x) => !project.panel || !['app_url', 'origins', 'mail_domains', 'file_limit_mb', 'event_days', 'track_days', 'analytics', 'ai', 'read_only'].includes(x.name)).flatMap((x) => (HEAD[x.name] ? [sec(HEAD[x.name]), x] : [x]));
     return {
         title: project.panel ? 'Panel' : 'Project',
         on: {
             save: async (x) => {
                 const b = {};
                 for (const [k, y] of Object.entries(x)) {
-                    const n = Array.isArray(s[k]) ? list(y) : typeof s[k] === 'number' ? Number(y) : y;
+                    const n = k === 'backup_hour' ? (y === '' ? null : Number(y)) : Array.isArray(s[k]) ? list(y) : typeof s[k] === 'number' ? Number(y) : y;
                     if (JSON.stringify(n) !== JSON.stringify(s[k])) b[k] = n;
                 }
                 if (Object.keys(b).length) await api('PATCH', '/admin/settings', b);
@@ -1129,7 +1214,7 @@ screens.backups = async () => {
         ),
     };
 };
-const LANGS = [['ts', 'TypeScript types', 'types.ts'], ['client', 'TypeScript client', 'client.ts'], ['zod', 'Zod', 'zod.ts'], ['openapi', 'OpenAPI', 'openapi.json'], ['schema', 'Schema', 'schema.toml'], ['rust', 'Rust', 'types.rs'], ['go', 'Go', 'types.go'], ['python', 'Python', 'types.py'], ['kotlin', 'Kotlin', 'Types.kt'], ['swift', 'Swift', 'Types.swift'], ['dart', 'Dart', 'types.dart']];
+const LANGS = [['ts', 'TypeScript types', 'types.ts'], ['client', 'TypeScript client', 'client.ts'], ['zod', 'Zod', 'zod.ts'], ['openapi', 'OpenAPI', 'openapi.json'], ['schema', 'Schema', 'schema.toml'], ['rust', 'Rust', 'types.rs'], ['go', 'Go', 'types.go'], ['python', 'Python', 'types.py'], ['kotlin', 'Kotlin', 'Types.kt'], ['swift', 'Swift', 'Types.swift'], ['dart', 'Dart', 'types.dart'], ['function', 'Function in Rust', 'lib.rs']];
 const SHELL = `velesdb login ${location.origin}\nvelesdb status\nvelesdb migration pull\nvelesdb migration diff name\nvelesdb gen ts --out types.ts\nvelesdb skill add\nclaude mcp add velesdb -- velesdb mcp`;
 screens.tools = async ([w = 'ts']) => {
     const text = await get(`/admin/codegen/${enc(w)}`);
@@ -1158,7 +1243,7 @@ screens.team = async () => {
                     await api('PUT', `/admin/team/${id}`, { role: v.role });
                 }).then((ok) => ok && draw()),
             role: (el) => api('PUT', `/admin/team/${el.dataset.v}`, { role: el.value }).then(() => toast('Saved')).finally(draw),
-            drop: (el) => sure('Remove from the team', 'Remove', () => api('DELETE', `/admin/team/${el.dataset.v}`)).then((ok) => ok && draw()),
+            drop: (el) => sure(`Remove ${l.find((r) => r.id === el.dataset.v).email} from the team`, 'Remove', () => api('DELETE', `/admin/team/${el.dataset.v}`)).then((ok) => ok && draw()),
         },
         main: grid(
             [
@@ -1184,11 +1269,12 @@ screens.account = async () => {
             all: () => sure('Sign out everywhere', 'Sign out', () => post('/auth/sign-out', { everywhere: true })).then((ok) => ok && location.replace('/studio')),
             password: () => ask('Change password', [{ name: 'old', label: 'Current password', type: 'password', auto: 'current-password' }, { name: 'new', label: 'New password', type: 'password', auto: 'new-password' }], 'Save', (v) => post('/auth/password', v)).then((ok) => ok && toast('Saved')),
             key: () => ask('New passkey', [{ name: 'name', label: 'Name', value: 'This device' }], 'Continue', (v) => addPasskey(v.name)).then((ok) => ok && draw()),
-            unkey: (el) => sure('Delete this passkey', 'Delete', () => api('DELETE', `/auth/passkeys/${at(el)}`)).then((ok) => ok && draw()),
+            unkey: (el) => sure(`Delete ${k.data.find((r) => r.id === at(el)).name}`, 'Delete', () => api('DELETE', `/auth/passkeys/${at(el)}`)).then((ok) => ok && draw()),
+            verify: async () => (await post('/auth/verify'), toast('Sent')),
             totp: async () => (await totp()) && draw(),
             untotp: () => sure('Turn off the authenticator app', 'Turn off', () => api('DELETE', '/auth/totp')).then((ok) => ok && draw()),
         },
-        main: html`${kv([['Email', m.user.email], ['Studio role', m.admin]])}<div class="row wrap" style="padding:10px 14px">${btn('Change password', { do: 'password' })}${m.totp ? btn('Turn off the authenticator app', { do: 'untotp' }) : btn('Authenticator app', { do: 'totp' })}</div>
+        main: html`${kv([['Email', m.user.email], ['Studio role', m.admin]])}<div class="row wrap" style="padding:10px 14px">${m.user.email && !m.user.verified && btn('Confirm the address', { do: 'verify' })}${btn('Change password', { do: 'password' })}${m.totp ? btn('Turn off the authenticator app', { do: 'untotp' }) : btn('Authenticator app', { do: 'totp' })}</div>
 ${sec('Passkeys', btn('Add', { i: 'plus', k: 'g', do: 'key' }))}${grid([{ h: 'Name', m: 't', v: (r) => r.name }, { h: 'Added', m: 's', v: (r) => when(r.created_at) }, { h: 'Last used', v: (r) => when(r.used_at) }, { h: '', r: true, m: 'e', v: (r) => ib('trash-2', 'Delete', { do: 'unkey', v: r.id }) }], k.data, { none: none('No passkeys') })}
 ${sec('Sessions', btn('Sign out everywhere', { k: 'g', do: 'all' }))}${grid([{ h: 'Device', m: 't', v: (r) => html`${device(r.agent)} ${r.current && tag('This one', 'b')} ${r.admin && tag('Administrator', 'a')}` }, { h: 'Address', m: 's', v: (r) => r.ip }, { h: 'Signed in', v: (r) => when(r.created_at) }, { h: 'Seen', m: 's', v: (r) => when(r.seen_at) }, { h: '', r: true, m: 'e', v: (r) => !r.current && ib('x', 'Sign out', { do: 'end', v: r.id }) }], s.data)}`,
     };

@@ -128,6 +128,11 @@ async fn perform(app: &Arc<App>, kind: &str, p: &Json) -> anyhow::Result<()> {
         "webhook" => crate::hooks::deliver(app, p).await,
         "backup" => crate::backup::scheduled(app).await,
         "sweep" => sweep(app).await,
+        "forget" => {
+            let mut tx = app.db.write(Who::Admin).await?;
+            crate::privacy::forget_events(&mut tx, p).await?;
+            Ok(tx.commit().await?)
+        }
         "dismiss" => crate::panel::dismiss_job(app, p).await,
         "function" => crate::functions::run_job(app, p).await,
         _ => anyhow::bail!("unknown job {kind}"),
@@ -163,10 +168,13 @@ async fn sweep(app: &App) -> anyhow::Result<()> {
         ("delete from _codes where expires_at < $1", now),
         ("delete from _idempotency where at < $1", now - day),
         ("delete from _jobs where status = 'done' and done_at < $1", now - 7 * day),
+        ("delete from _jobs where status = 'failed' and created_at < $1", now - 30 * day),
         ("delete from _inbox where at < $1", now - 90 * day),
         ("delete from _logs where at < $1", now - s.log_days * day),
         ("delete from _events where at < $1", now - s.event_days * day),
         ("delete from _track where at < $1", now - s.track_days * day),
+        ("delete from _audit where at < $1", now - 730 * day),
+        ("delete from _suppressed where at < $1", now - 730 * day),
     ] {
         app.db.admin(sql, &[before.into()]).await?;
     }

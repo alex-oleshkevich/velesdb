@@ -26,8 +26,8 @@ fn tools() -> Value {
         ),
         tool(
             "docs_read",
-            "A page of the documentation: rules, migrations or api.",
-            json!({ "page": { "type": "string", "enum": ["rules", "migrations", "api"] } }),
+            "A page of the documentation: rules, migrations, api or functions.",
+            json!({ "page": { "type": "string", "enum": ["rules", "migrations", "api", "functions"] } }),
             &["page"],
             true
         ),

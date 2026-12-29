@@ -5,14 +5,31 @@
 | `GET /api/{table}` | list: `filter`, `search`, `sort=-created_at,title`, `select=id,customer.name,photos.url`, `limit`, `after`, `before`, `page`, `offset`, `count=none\|about\|exact` |
 | `GET /api/{table}/{id}` | one row |
 | `POST /api/{table}` | a row, or a list of rows in one transaction |
-| `PATCH /api/{table}/{id}` | change; `If-Match: "<updated_at>"` refuses when somebody was first |
+| `PATCH /api/{table}/{id}` | change. `If-Match: "<updated_at>"` here, in `PUT` and in `DELETE` answers 412 when the row is changed or gone |
 | `PUT /api/{table}/{id}` | create or change |
 | `DELETE /api/{table}/{id}` | delete |
 | `PATCH`, `DELETE /api/{table}?filter=` | up to 1000 rows |
 | `GET /api/{table}/group?by=status&show=count,sum(price)` | totals; `day(x)`, `week(x)`, `month(x)` |
 | `POST /api/batch` | `[{"do":"create","table":"visits","row":{}}]`, all or nothing |
-| `GET /events?sub=[{"table":"visits"}]` | changes as they happen |
+| `GET /events?sub=[{"table":"visits"}]` | changes as they happen; the stream ends when the caller loses the right to it |
 
 A server key does only what its `can` list says: `visits:read`, `visits:write`, `visits:*`, `{function}:call`, `{saved query}:query`, `channels:read`, `channels:write`, `files:write`. A linked table in `select` or `filter` needs its own `:read`.
 
-`Idempotency-Key` makes a repeat safe. Errors: `{"error":{"code","message","fields"}}`. `403` means the rule refuses, `404` means the row is not there or not visible.
+`Idempotency-Key` makes a repeat safe. Errors: `{"error":{"code","message","fields"}}`. `403` means the rule refuses, `404` means the row is not there or not visible. A link to a row the caller cannot read is refused like a link to no row; links to `users` are not checked.
+
+The rights of the studio team need the header `x-velesdb-admin: 1`. Without it an owner is an ordinary person and the rules apply.
+
+## Accounts
+
+| Request | Does |
+|---|---|
+| `POST /auth/sign-up`, `/auth/sign-in` | `{"email","password"}` gives `{"token","user"}`, or `{"mfa","methods"}` when a second factor is on |
+| `POST /auth/mfa` | `{"mfa","code"}` |
+| `POST /auth/link`, `/auth/link/confirm` | a letter; then `{"token"}` or `{"email","code"}` |
+| `POST /auth/reset`, `/auth/reset/confirm` | a letter; then the same with `password` |
+| `POST /auth/verify` | `{"token"}` confirms the address; without a token sends the letter again |
+| `GET`, `PATCH`, `DELETE /auth/me` | the own account; the rules of `users` say what a person may change, deleting needs a fresh proof from `POST /auth/sudo` |
+
+A new address set by an administrator ends every way into the account: password, passkeys, authenticator, linked providers and sessions. The person comes in by a letter to that address. It stays as it was with `"verified": true` in the same request, and for an owner who changes their own address.
+
+Letters to people outside the studio team lead to `{app_url}/auth/{link,verify,reset}?token=…`: the app needs these three pages, each sends the token on. `app_url` is in the settings; while it is empty the server shows its own pages. An authenticator app or a passkey can be added only when the address is confirmed.
