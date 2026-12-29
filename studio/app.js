@@ -81,7 +81,8 @@ export function setChange(name) {
 let editing = Promise.resolve();
 export const edit = (...a) => (editing = editing.catch(() => {}).then(() => editNow(...a)));
 async function editNow(fn, rename, spots = {}) {
-    if (!project.change) {
+    const opened = !project.change;
+    if (opened) {
         const name = `change-${Math.random().toString(36).slice(2, 6)}`;
         await post('/admin/changes', { name });
         setChange(name);
@@ -115,7 +116,8 @@ async function editNow(fn, rename, spots = {}) {
     const c = await put(next, renames);
     const fields = Object.fromEntries(c.problems.filter((p) => spots[p.at]).map((p) => [spots[p.at], p.problem]));
     if (Object.keys(fields).length) {
-        await put(...old);
+        if (opened) await api('DELETE', `/admin/changes/${project.change}`).then(() => setChange(''));
+        else await put(...old);
         throw { message: '', fields };
     }
     if (c.problems.length) toast(`${c.problems[0].at}: ${c.problems[0].problem}`, true);
