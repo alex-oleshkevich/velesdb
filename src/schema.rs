@@ -1,0 +1,373 @@
+use crate::expr::{self, Expr};
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const SYSTEM_FIELDS: [&str; 3] = ["id", "created_at", "updated_at"];
+pub const USERS: &str = "users";
+pub const USER_FIELDS: [&str; 4] = ["email", "name", "role", "verified"];
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Schema {
+    #[serde(default)]
+    pub roles: BTreeMap<String, Role>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub channels: BTreeMap<String, Channel>,
+    #[serde(default)]
+    pub tables: BTreeMap<String, Table>,
+}
+
+/// Live messages without a table. The rules see only `auth`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Channel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub say: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Role {
+    #[serde(default)]
+    pub can: Vec<String>,
+    #[serde(default)]
+    pub mfa: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Table {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(default, skip_serializing_if = "Rules::is_empty")]
+    pub rules: Rules,
+    #[serde(default)]
+    pub fields: IndexMap<String, Field>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indexes: Vec<Index>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rules {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete: Option<String>,
+}
+
+impl Rules {
+    pub fn is_empty(&self) -> bool {
+        *self == Rules::default()
+    }
+    pub fn get(&self, a: Action) -> Option<&str> {
+        match a {
+            Action::Read => &self.read,
+            Action::Create => &self.create,
+            Action::Update => &self.update,
+            Action::Delete => &self.delete,
+        }
+        .as_deref()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    Read,
+    Create,
+    Update,
+    Delete,
+}
+
+impl Action {
+    pub const ALL: [Action; 4] = [Action::Read, Action::Create, Action::Update, Action::Delete];
+    pub fn name(self) -> &'static str {
+        match self {
+            Action::Read => "read",
+            Action::Create => "create",
+            Action::Update => "update",
+            Action::Delete => "delete",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Index {
+    pub fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unique: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    #[default]
+    Text,
+    Email,
+    Url,
+    Int,
+    Float,
+    Decimal,
+    Bool,
+    Datetime,
+    Date,
+    Json,
+    Choice,
+    Choices,
+    Link,
+    Point,
+    Files,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum OnDelete {
+    #[default]
+    Block,
+    Clear,
+    Cascade,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+fn is_block(o: &OnDelete) -> bool {
+    *o == OnDelete::Block
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Field {
+    #[serde(rename = "type")]
+    pub kind: Kind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unique: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "is_block")]
+    pub on_delete: OnDelete,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub personal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<String>,
+}
+
+impl Field {
+    pub fn of(kind: Kind) -> Field {
+        Field { kind, ..Field::default() }
+    }
+    pub fn scale(&self) -> u32 {
+        self.scale.unwrap_or(2)
+    }
+}
+
+pub fn system_field(name: &str) -> Option<Field> {
+    match name {
+        "id" => Some(Field { required: true, ..Field::of(Kind::Text) }),
+        "created_at" | "updated_at" => Some(Field { required: true, ..Field::of(Kind::Datetime) }),
+        _ => None,
+    }
+}
+
+impl Table {
+    pub fn field(&self, name: &str) -> Option<Field> {
+        system_field(name).or_else(|| self.fields.get(name).cloned())
+    }
+    pub fn all_fields(&self) -> impl Iterator<Item = (String, Field)> + '_ {
+        SYSTEM_FIELDS
+            .iter()
+            .map(|n| (n.to_string(), system_field(n).expect("system field")))
+            .chain(self.fields.iter().map(|(n, f)| (n.clone(), f.clone())))
+    }
+}
+
+// Postgres cuts names at 63 bytes, and "table.column" must fit.
+pub const MAX_NAME: usize = 28;
+
+pub fn valid_name(n: &str) -> bool {
+    n.len() <= MAX_NAME
+        && n.starts_with(|c: char| c.is_ascii_lowercase())
+        && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Problem {
+    pub at: String,
+    pub problem: String,
+}
+
+impl Schema {
+    /// A schema with the `users` table every project has.
+    pub fn base() -> Schema {
+        let mut s = Schema::default();
+        s.add_users();
+        for r in ["admin", "user"] {
+            s.roles.insert(r.into(), Role::default());
+        }
+        s
+    }
+
+    fn add_users(&mut self) {
+        let t = self.tables.entry(USERS.into()).or_insert_with(|| Table {
+            rules: Rules { read: Some("record.id == auth.id".into()), ..Rules::default() },
+            ..Table::default()
+        });
+        let own = [
+            ("email", Field { unique: true, personal: true, ..Field::of(Kind::Email) }),
+            ("name", Field { personal: true, ..Field::of(Kind::Text) }),
+            ("role", Field { required: true, default: Some("user".into()), ..Field::of(Kind::Text) }),
+            ("verified", Field { required: true, default: Some(false.into()), ..Field::of(Kind::Bool) }),
+        ];
+        for (k, (n, f)) in own.into_iter().enumerate() {
+            if !t.fields.contains_key(n) {
+                t.fields.shift_insert(k.min(t.fields.len()), n.into(), f);
+            }
+        }
+    }
+
+    pub fn from_toml(src: &str) -> anyhow::Result<Schema> {
+        let mut s: Schema = toml::from_str(src)?;
+        s.add_users();
+        Ok(s)
+    }
+
+    pub fn to_toml(&self) -> String {
+        toml::to_string_pretty(self).expect("a schema is always valid TOML")
+    }
+
+    /// User fields that rules read through `auth.*`; a person may not change them on their own row.
+    pub fn trusted_user_fields(&self) -> Vec<String> {
+        let mut out: Vec<String> = vec!["role".into(), "verified".into(), "email".into()];
+        let mut scan = |src: &str| {
+            if let Ok(e) = expr::parse(src) {
+                e.walk(&mut |e| {
+                    if let Expr::Path(p) = e
+                        && p[0] == "auth"
+                        && p.len() > 1
+                        && !out.contains(&p[1])
+                    {
+                        out.push(p[1].clone());
+                    }
+                });
+            }
+        };
+        for t in self.tables.values() {
+            Action::ALL.iter().filter_map(|a| t.rules.get(*a)).for_each(&mut scan);
+            t.fields.values().flat_map(|f| [&f.read, &f.write]).flatten().for_each(|r| scan(r));
+        }
+        self.channels.values().flat_map(|c| [&c.listen, &c.say]).flatten().for_each(|r| scan(r));
+        out
+    }
+
+    pub fn problems(&self) -> Vec<Problem> {
+        let mut out = Vec::new();
+        let mut bad = |at: String, p: &str| out.push(Problem { at, problem: p.into() });
+        for r in self.roles.keys() {
+            if !valid_name(r) {
+                bad(format!("roles.{r}"), "names are up to 28 lowercase letters, digits and _");
+            }
+        }
+        for c in self.channels.keys() {
+            if !valid_name(c) {
+                bad(format!("channels.{c}"), "names are up to 28 lowercase letters, digits and _");
+            }
+        }
+        for (tn, t) in &self.tables {
+            if !valid_name(tn) {
+                bad(tn.clone(), "names are up to 28 lowercase letters, digits and _");
+            }
+            for (n, f) in &t.fields {
+                let at = format!("{tn}.{n}");
+                if !valid_name(n) {
+                    bad(at.clone(), "names are up to 28 lowercase letters, digits and _");
+                }
+                if SYSTEM_FIELDS.contains(&n.as_str()) {
+                    bad(at.clone(), "this field always exists, do not define it");
+                }
+                if f.kind == Kind::Point && ["_lon", "_lat"].iter().any(|s| t.fields.contains_key(&format!("{n}{s}"))) {
+                    bad(at.clone(), "a point keeps its columns in _lon and _lat, those names are taken");
+                }
+                match (f.kind, &f.to) {
+                    (Kind::Link, None) => bad(at.clone(), "a link needs `to`"),
+                    (Kind::Link, Some(to)) if !self.tables.contains_key(to) => {
+                        bad(at.clone(), &format!("no table {to}"));
+                    }
+                    (k, Some(_)) if k != Kind::Link => bad(at.clone(), "only a link has `to`"),
+                    _ => {}
+                }
+                if f.kind == Kind::Link && f.required && f.on_delete == OnDelete::Clear {
+                    bad(at.clone(), "a required link cannot be cleared on delete");
+                }
+                if matches!(f.kind, Kind::Choice) && f.choices.is_empty() {
+                    bad(at.clone(), "a choice needs `choices`");
+                }
+                if f.scale.is_some() && f.kind != Kind::Decimal {
+                    bad(at.clone(), "only a decimal has `scale`");
+                }
+                if f.scale() > 9 {
+                    bad(at.clone(), "scale is at most 9");
+                }
+                if f.unique && matches!(f.kind, Kind::Json | Kind::Choices | Kind::Point | Kind::Files) {
+                    bad(at.clone(), "this type cannot be unique");
+                }
+                if let Some(d) = &f.default
+                    && let Err(e) = crate::value::check(f, d)
+                {
+                    bad(at.clone(), &format!("default {e}"));
+                }
+            }
+            for ix in &t.indexes {
+                for n in &ix.fields {
+                    match t.field(n) {
+                        None => bad(tn.clone(), &format!("index on an unknown field {n}")),
+                        Some(f) if matches!(f.kind, Kind::Json | Kind::Choices | Kind::Files) => {
+                            bad(tn.clone(), &format!("{n} cannot be indexed"));
+                        }
+                        _ => {}
+                    }
+                }
+                if ix.fields.is_empty() {
+                    bad(tn.clone(), "an index without fields");
+                }
+            }
+        }
+        if let Some(u) = self.tables.get(USERS) {
+            for n in USER_FIELDS {
+                if !u.fields.contains_key(n) {
+                    bad(format!("users.{n}"), "this field is needed for signing in");
+                }
+            }
+        }
+        if out.is_empty() {
+            out.extend(crate::sql::rule_problems(self));
+        }
+        out
+    }
+}

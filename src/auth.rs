@@ -1,0 +1,704 @@
+use crate::app::App;
+use crate::crypto;
+use crate::db::Who;
+use crate::error::{Error, Result};
+use crate::records::Scope;
+use crate::schema::USERS;
+use crate::services::Identity;
+use crate::sql::Auth;
+use crate::value::{Row, Val, iso, now_ms};
+use serde::Serialize;
+use serde_json::{Value as Json, json};
+
+pub const SUDO_MS: i64 = 10 * 60_000;
+const MINUTE: i64 = 60_000;
+const DAY: i64 = 86_400_000;
+
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub id: String,
+    pub user: String,
+    pub sudo_at: i64,
+    pub mfa: bool,
+    /// Role in the studio, when this session may enter it.
+    pub admin: Option<String>,
+    pub by_panel: bool,
+    /// Who really sits there when an administrator signed in as this person.
+    pub via: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Client {
+    pub ip: String,
+    pub agent: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum Entry {
+    In {
+        token: String,
+        user: Row,
+    },
+    /// The password was right, a second factor is needed.
+    More {
+        mfa: String,
+        methods: Vec<&'static str>,
+    },
+}
+
+fn wrong() -> Error {
+    Error::new(axum::http::StatusCode::UNAUTHORIZED, "wrong", "the address or the password is wrong")
+}
+
+pub fn good_password(p: &str) -> Result<()> {
+    const COMMON: [&str; 12] = [
+        "password",
+        "12345678",
+        "123456789",
+        "1234567890",
+        "qwertyuiop",
+        "password1",
+        "password123",
+        "iloveyou",
+        "11111111",
+        "00000000",
+        "qwerty123",
+        "letmein123",
+    ];
+    let n = p.chars().count();
+    if n < 8 {
+        return Err(Error::field("password", "must be at least 8 letters"));
+    }
+    if n > 256 {
+        return Err(Error::field("password", "must be at most 256 letters"));
+    }
+    if COMMON.contains(&p.to_lowercase().as_str()) {
+        return Err(Error::field("password", "is on every list of stolen passwords"));
+    }
+    Ok(())
+}
+
+pub fn good_email(e: &str) -> Result<String> {
+    let f = crate::schema::Field { required: true, ..crate::schema::Field::of(crate::schema::Kind::Email) };
+    crate::value::encode(&f, &e.into()).map(|v| v[0].text()).map_err(|p| Error::field("email", p))
+}
+
+pub async fn user_by_email(app: &App, email: &str) -> Result<Option<String>> {
+    let r = app.db.admin_read("select \"id\" from \"users\" where \"email\" = $1", &[email.into()]).await?;
+    Ok(r.first().map(|r| r[0].text()))
+}
+
+async fn account(app: &App, id: &str) -> Result<Option<Vec<Val>>> {
+    let sql = "select password, totp, totp_step, recovery, banned_until from _accounts where user_id = $1";
+    Ok(app.db.admin_read(sql, &[id.into()]).await?.pop())
+}
+
+pub fn may_join(app: &App, email: &str) -> Result<()> {
+    let s = app.settings();
+    if !s.sign_up {
+        return Err(Error::forbidden("new accounts are closed"));
+    }
+    let domain = email.rsplit('@').next().unwrap_or("");
+    if !s.mail_domains.is_empty() && !s.mail_domains.iter().any(|d| d.eq_ignore_ascii_case(domain)) {
+        return Err(Error::forbidden("this mail domain cannot sign up"));
+    }
+    Ok(())
+}
+
+/// Adds a person. `fields` may hold own fields of `users`, but none that rules trust.
+pub async fn add_user(app: &App, mut fields: Row, password: Option<String>, trusted: bool) -> Result<String> {
+    let schema = app.schema();
+    if !trusted {
+        for f in schema.trusted_user_fields().iter().filter(|f| *f != "email") {
+            if fields.contains_key(f) {
+                return Err(Error::field(f, "only an administrator can set this"));
+            }
+        }
+        let hidden = |n: &String| schema.tables[USERS].field(n).is_none_or(|f| f.hidden);
+        if let Some(n) = fields.keys().find(|n| hidden(n)) {
+            return Err(Error::field(n, "does not exist"));
+        }
+        let guarded = |n: &String| schema.tables[USERS].field(n).is_some_and(|f| f.write.is_some());
+        if let Some(n) = fields.keys().find(|n| guarded(n)) {
+            return Err(Error::field(n, "is set after signing up, by its own rule"));
+        }
+    }
+    if let Some(p) = &password {
+        good_password(p)?;
+    }
+    if let Some(role) = fields.get("role").and_then(Json::as_str)
+        && !schema.roles.contains_key(role)
+    {
+        return Err(Error::field("role", "is not a role of this project"));
+    }
+    fields.remove("id");
+    let hash = match password {
+        Some(p) => Some(crypto::hash_password(p).await?),
+        None => None,
+    };
+    let mut tx = app.db.write(Who::Admin).await?;
+    let scope = Scope { schema: &schema, db: &app.db, person: None, staff: false, can: None };
+    let row = scope.create_in(&mut tx, USERS, &fields).await?;
+    let id = row["id"].as_str().unwrap_or_default().to_string();
+    tx.query("update _accounts set password = $1 where user_id = $2", &[hash.into(), id.clone().into()]).await?;
+    tx.commit().await?;
+    app.written.notify_waiters();
+    Ok(id)
+}
+
+pub async fn sign_up(app: &App, mut fields: Row, c: &Client) -> Result<Entry> {
+    app.limit(format!("sign-up {}", c.ip), 10.0, 3_600_000.0)?;
+    if !app.settings().password {
+        return Err(Error::forbidden("signing in by password is off"));
+    }
+    let password = fields.shift_remove("password").and_then(|p| p.as_str().map(str::to_string));
+    let password = password.ok_or_else(|| Error::field("password", "is required"))?;
+    let email = good_email(fields.get("email").and_then(Json::as_str).unwrap_or(""))?;
+    may_join(app, &email)?;
+    good_password(&password)?;
+    fields.insert("email".into(), email.clone().into());
+    let id = add_user(app, fields, Some(password), false).await?;
+    send_code(app, "verify", Some(&id), &email, "", DAY).await?;
+    if app.settings().verify_email {
+        return Err(Error::new(axum::http::StatusCode::ACCEPTED, "verify", "a letter to confirm the address is sent"));
+    }
+    enter(app, &id, c, "password", false).await
+}
+
+pub async fn sign_in(app: &App, email: &str, password: String, c: &Client) -> Result<Entry> {
+    let email = email.trim().to_lowercase();
+    app.limit(format!("sign-in {}", c.ip), 30.0, 600_000.0)?;
+    app.limit(format!("sign-in {email}"), 10.0, 600_000.0)?;
+    if !app.settings().password {
+        return Err(Error::forbidden("signing in by password is off"));
+    }
+    let id = user_by_email(app, &email).await?;
+    let acc = match &id {
+        Some(id) => account(app, id).await?,
+        None => None,
+    };
+    let hash = acc.and_then(|a| a[0].opt());
+    let ok = crypto::check_password(password, hash).await;
+    let Some(id) = id.filter(|_| ok) else { return Err(wrong()) };
+    if app.settings().verify_email && !is_verified(app, &id).await? {
+        send_code(app, "verify", Some(&id), &email, "", DAY).await?;
+        return Err(Error::new(
+            axum::http::StatusCode::FORBIDDEN,
+            "verify",
+            "confirm the address first, a letter is sent",
+        ));
+    }
+    enter(app, &id, c, "password", false).await
+}
+
+async fn is_verified(app: &App, id: &str) -> Result<bool> {
+    let r = app.db.admin_read("select \"verified\" from \"users\" where \"id\" = $1", &[id.into()]).await?;
+    Ok(r.first().is_some_and(|r| r[0].truthy()))
+}
+
+async fn factors(app: &App, id: &str, acc: &[Val]) -> Result<Vec<&'static str>> {
+    let keys = app.db.admin_read("select id from _passkeys where user_id = $1 limit 1", &[id.into()]).await?;
+    let mut methods = Vec::new();
+    if acc[1] != Val::Null {
+        methods.extend(["totp", "recovery"]);
+    }
+    if !keys.is_empty() {
+        methods.push("passkey");
+    }
+    Ok(methods)
+}
+
+/// Lets a proven person in, or asks for the second factor. A passkey counts as two.
+pub async fn enter(app: &App, id: &str, c: &Client, method: &str, strong: bool) -> Result<Entry> {
+    let acc = account(app, id).await?.ok_or_else(wrong)?;
+    if acc[4].int() > now_ms() {
+        return Err(Error::forbidden("this account is blocked"));
+    }
+    let methods = factors(app, id, &acc).await?;
+    // A role that needs a second factor and has none yet is held back in `http::who`.
+    if !strong && !methods.is_empty() {
+        let ticket = put_code(app, "mfa", Some(id), None, method, 5 * MINUTE).await?.0;
+        return Ok(Entry::More { mfa: ticket, methods });
+    }
+    open_session(app, id, c, method, strong, None).await
+}
+
+pub async fn open_session(
+    app: &App,
+    id: &str,
+    c: &Client,
+    method: &str,
+    mfa: bool,
+    via: Option<String>,
+) -> Result<Entry> {
+    let token = crypto::token("vs");
+    let now = now_ms();
+    let me = app.auth_of(id, now).await?.ok_or_else(wrong)?;
+    let user = app.scope(&app.schema(), Some(&me)).own().await?;
+    // Somebody else's session never counts as proof of being that person.
+    let sudo = if via.is_some() || method == "panel" { 0 } else { now };
+    let live = if via.is_some() { 60 * MINUTE } else { app.settings().session_days * DAY };
+    app.db
+        .admin(
+            "insert into _sessions (id, hash, user_id, created_at, seen_at, expires_at, sudo_at, mfa, method, ip, agent, via)
+             values ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9, $10, $11)",
+            &[
+                uuid::Uuid::now_v7().to_string().into(),
+                crypto::sha(&token).into(),
+                id.into(),
+                now.into(),
+                (now + live).into(),
+                sudo.into(),
+                i64::from(mfa).into(),
+                method.into(),
+                c.ip.clone().into(),
+                c.agent.chars().take(300).collect::<String>().into(),
+                via.into(),
+            ],
+        )
+        .await?;
+    app.db.admin("update _accounts set last_seen = $1 where user_id = $2", &[now.into(), id.into()]).await?;
+    Ok(Entry::In { token, user })
+}
+
+pub async fn session(app: &App, token: &str) -> Result<Option<Session>> {
+    let now = now_ms();
+    let r = app
+        .db
+        .admin_read(
+            "select s.id, s.user_id, s.sudo_at, s.mfa, a.role, s.via, s.seen_at, c.banned_until, s.expires_at, s.method
+             from _sessions s join _accounts c on c.user_id = s.user_id left join _admins a on a.user_id = s.user_id
+             where s.hash = $1",
+            &[crypto::sha(token).into()],
+        )
+        .await?
+        .pop();
+    let Some(r) = r else { return Ok(None) };
+    let idle = app.settings().idle_days * DAY;
+    if r[8].int() < now || r[6].int() + idle < now || r[7].int() > now {
+        return Ok(None);
+    }
+    if r[6].int() < now - MINUTE {
+        app.db.admin("update _sessions set seen_at = $1 where id = $2", &[now.into(), r[0].clone()]).await?;
+    }
+    let via = r[5].opt();
+    Ok(Some(Session {
+        id: r[0].text(),
+        user: r[1].text(),
+        sudo_at: r[2].int(),
+        mfa: r[3].int() != 0,
+        by_panel: r[9].text().starts_with("panel"),
+        admin: r[4].opt().filter(|_| via.is_none()),
+        via,
+    }))
+}
+
+/// Six digits are guessed in a moment from a plain hash, so whoever reads the table needs the secret too.
+fn short_hash(app: &App, kind: &str, email: &str, code: &str) -> String {
+    crypto::hex(&crypto::hmac(&crypto::derive(&app.secret, "short-code"), format!("{kind} {email} {code}").as_bytes()))
+}
+
+/// A long token for links and a short code for typing. Both lead to the same record.
+pub async fn put_code(
+    app: &App,
+    kind: &str,
+    user: Option<&str>,
+    email: Option<&str>,
+    data: &str,
+    live_ms: i64,
+) -> Result<(String, String)> {
+    let token = crypto::token("vc");
+    let n = u32::from_le_bytes(crypto::random::<4>()) % 1_000_000;
+    let code = format!("{n:06}");
+    let now = now_ms();
+    let mut tx = app.db.write(Who::Admin).await?;
+    tx.query("delete from _codes where expires_at < $1", &[now.into()]).await?;
+    if let Some(e) = email {
+        tx.query("delete from _codes where kind = $1 and email = $2", &[kind.into(), e.into()]).await?;
+    }
+    let short = email.map(|e| short_hash(app, kind, e, &code));
+    let data = json!({ "data": data, "short": short }).to_string();
+    tx.query(
+        "insert into _codes (hash, kind, user_id, email, data, created_at, expires_at) values ($1, $2, $3, $4, $5, $6, $7)",
+        &[
+            crypto::sha(&token).into(),
+            kind.into(),
+            user.map(str::to_string).into(),
+            email.map(str::to_string).into(),
+            data.into(),
+            now.into(),
+            (now + live_ms).into(),
+        ],
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((token, code))
+}
+
+pub struct Code {
+    pub user: Option<String>,
+    pub email: Option<String>,
+    pub data: String,
+}
+
+/// Uses up a token. It works once, also when two requests bring it together.
+pub async fn take_code(app: &App, kind: &str, token: &str) -> Result<Code> {
+    let r = app
+        .db
+        .admin(
+            "delete from _codes where hash = $1 and kind = $2 returning user_id, email, data, expires_at",
+            &[crypto::sha(token).into(), kind.into()],
+        )
+        .await?
+        .pop();
+    code_of(r)
+}
+
+fn code_of(r: Option<Vec<Val>>) -> Result<Code> {
+    let r = r.filter(|r| r[3].int() > now_ms());
+    let r = r.ok_or_else(|| {
+        Error::new(axum::http::StatusCode::GONE, "expired", "this link or code does not work any more")
+    })?;
+    let data: Json = serde_json::from_str(&r[2].text()).unwrap_or(Json::Null);
+    Ok(Code { user: r[0].opt(), email: r[1].opt(), data: data["data"].as_str().unwrap_or("").into() })
+}
+
+/// The six digits typed by hand. Five wrong tries burn the code.
+async fn take_short(app: &App, kind: &str, email: &str, code: &str) -> Result<Code> {
+    let mut tx = app.db.write(Who::Admin).await?;
+    let r = tx
+        .query(
+            "update _codes set tries = tries + 1 where kind = $1 and email = $2 returning user_id, email, data, expires_at, tries, hash",
+            &[kind.into(), email.into()],
+        )
+        .await?
+        .pop();
+    let want = short_hash(app, kind, email, code);
+    let hit = r.as_ref().is_some_and(|r| {
+        let d: Json = serde_json::from_str(&r[2].text()).unwrap_or(Json::Null);
+        r[4].int() <= 5 && d["short"].as_str().is_some_and(|s| crypto::same(s.as_bytes(), want.as_bytes()))
+    });
+    if let Some(r) = r.as_ref().filter(|r| hit || r[4].int() >= 5) {
+        tx.query("delete from _codes where hash = $1", &[r[5].clone()]).await?;
+    }
+    tx.commit().await?;
+    code_of(r.filter(|_| hit))
+}
+
+/// Writes the letter `kind` with a link and a code in it.
+pub async fn send_code(app: &App, kind: &str, user: Option<&str>, email: &str, data: &str, live_ms: i64) -> Result<()> {
+    let (token, code) = put_code(app, kind, user, Some(email), data, live_ms).await?;
+    let link = format!("{}/auth/{kind}?token={token}", app.config.public_url);
+    crate::mail::queue(app, "mail", email, kind, &json!({ "link": link, "code": code, "minutes": live_ms / MINUTE }))
+        .await
+}
+
+/// Answers the same whether the address is known or not.
+pub async fn ask_link(app: &App, email: &str, c: &Client) -> Result<()> {
+    let email = good_email(email)?;
+    app.limit(format!("letter {}", c.ip), 20.0, 3_600_000.0)?;
+    app.limit(format!("letter {email}"), 5.0, 900_000.0)?;
+    if !app.settings().link {
+        return Err(Error::forbidden("signing in by a letter is off"));
+    }
+    let id = user_by_email(app, &email).await?;
+    if id.is_none() && may_join(app, &email).is_err() {
+        return Ok(());
+    }
+    send_code(app, "link", id.as_deref(), &email, "", 15 * MINUTE).await
+}
+
+pub enum Proof<'a> {
+    Token(&'a str),
+    Code { email: &'a str, code: &'a str },
+}
+
+async fn take(app: &App, kind: &str, p: Proof<'_>, c: &Client) -> Result<Code> {
+    match p {
+        Proof::Token(t) => take_code(app, kind, t).await,
+        Proof::Code { email, code } => {
+            app.limit(format!("code {}", c.ip), 30.0, 600_000.0)?;
+            take_short(app, kind, &email.trim().to_lowercase(), code.trim()).await
+        }
+    }
+}
+
+pub async fn use_link(app: &App, p: Proof<'_>, c: &Client) -> Result<Entry> {
+    let code = take(app, "link", p, c).await?;
+    let email = code.email.ok_or_else(wrong)?;
+    let id = match user_by_email(app, &email).await? {
+        Some(id) => id,
+        None => {
+            may_join(app, &email)?;
+            add_user(app, Row::from_iter([("email".to_string(), email.clone().into())]), None, false).await?
+        }
+    };
+    prove_email(app, &id).await?;
+    enter(app, &id, c, "link", false).await
+}
+
+/// The first proof of an address drops every way in made before it: somebody else could have signed up with it.
+pub async fn prove_email(app: &App, id: &str) -> Result<()> {
+    if is_verified(app, id).await? { Ok(()) } else { drop_ways_in(app, id).await }
+}
+
+/// Leaves an account its owner enters only by proving the address again.
+pub async fn drop_ways_in(app: &App, id: &str) -> Result<()> {
+    let mut tx = app.db.write(Who::Admin).await?;
+    tx.query("update \"users\" set \"verified\" = $1 where \"id\" = $2", &[true.into(), id.into()]).await?;
+    tx.query("update _accounts set password = null, totp = null, recovery = '[]' where user_id = $1", &[id.into()])
+        .await?;
+    for t in ["_sessions", "_passkeys", "_identities"] {
+        tx.query(&format!("delete from {t} where user_id = $1"), &[id.into()]).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The letter alone proves nothing about who set the password, so the account itself must confirm too.
+pub async fn use_verify(app: &App, p: Proof<'_>, me: Option<&str>, password: String, c: &Client) -> Result<()> {
+    let owner = match &p {
+        Proof::Token(t) => {
+            let sql = "select user_id, email, data, expires_at from _codes where hash = $1 and kind = 'verify'";
+            code_of(app.db.admin_read(sql, &[crypto::sha(t).into()]).await?.pop())?.user
+        }
+        Proof::Code { email, .. } => user_by_email(app, &email.trim().to_lowercase()).await?,
+    };
+    if me.is_none() || me != owner.as_deref() {
+        if password.is_empty() {
+            return Err(Error::field("password", "is required"));
+        }
+        app.limit(format!("sign-in {}", c.ip), 30.0, 600_000.0)?;
+        app.limit(format!("verify {}", owner.as_deref().unwrap_or("")), 10.0, 600_000.0)?;
+        let hash = match &owner {
+            Some(id) => account(app, id).await?.and_then(|a| a[0].opt()),
+            None => None,
+        };
+        if !crypto::check_password(password, hash).await {
+            return Err(wrong());
+        }
+    }
+    let code = take(app, "verify", p, c).await?;
+    let (Some(id), Some(email)) = (code.user, code.email) else { return Err(wrong()) };
+    app.db
+        .admin(
+            "update \"users\" set \"verified\" = $1 where \"id\" = $2 and \"email\" = $3",
+            &[true.into(), id.into(), email.into()],
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn ask_reset(app: &App, email: &str, c: &Client) -> Result<()> {
+    let email = good_email(email)?;
+    app.limit(format!("letter {}", c.ip), 20.0, 3_600_000.0)?;
+    app.limit(format!("letter {email}"), 5.0, 900_000.0)?;
+    match user_by_email(app, &email).await? {
+        Some(id) => send_code(app, "reset", Some(&id), &email, "", 30 * MINUTE).await,
+        None => Ok(()),
+    }
+}
+
+/// Sets a new password and ends every session: the old password may be in other hands.
+pub async fn reset(app: &App, p: Proof<'_>, password: String, c: &Client) -> Result<Entry> {
+    good_password(&password)?;
+    let code = take(app, "reset", p, c).await?;
+    let id = code.user.ok_or_else(wrong)?;
+    prove_email(app, &id).await?;
+    set_password(app, &id, password, None).await?;
+    enter(app, &id, c, "reset", false).await
+}
+
+pub async fn set_password(app: &App, id: &str, password: String, keep: Option<&str>) -> Result<()> {
+    good_password(&password)?;
+    let hash = crypto::hash_password(password).await?;
+    let mut tx = app.db.write(Who::Admin).await?;
+    tx.query("update _accounts set password = $1 where user_id = $2", &[hash.into(), id.into()]).await?;
+    tx.query("delete from _sessions where user_id = $1 and id <> $2", &[id.into(), keep.unwrap_or("").into()]).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The old password is always asked for, a recent proof does not replace it. Who has none needs the proof.
+pub async fn change_password(app: &App, s: &Session, old: String, new: String) -> Result<()> {
+    good_password(&new).map_err(|e| Error::field("new", e.fields["password"].clone()))?;
+    let acc = account(app, &s.user).await?.ok_or_else(wrong)?;
+    if s.via.is_some() || acc[0] == Val::Null || acc[1] != Val::Null {
+        need_sudo(s)?;
+    }
+    if acc[0] != Val::Null {
+        app.limit(format!("sudo {}", s.user), 5.0, 300_000.0)?;
+        if !crypto::check_password(old, acc[0].opt()).await {
+            return Err(Error::field("old", "is wrong"));
+        }
+    }
+    set_password(app, &s.user, new, Some(&s.id)).await
+}
+
+/// A code from the authenticator app or a recovery code. Either works once.
+pub async fn second_factor(app: &App, id: &str, code: &str) -> Result<bool> {
+    app.limit(format!("mfa {id}"), 5.0, 300_000.0)?;
+    let code = code.trim().replace([' ', '-'], "").to_lowercase();
+    let mut tx = app.db.write(Who::Admin).await?;
+    let sql = "select totp, totp_step, recovery from _accounts where user_id = $1";
+    let Some(a) = tx.query(sql, &[id.into()]).await?.pop() else { return Ok(false) };
+    let Some(secret) = a[0].opt().and_then(|s| crypto::open(&totp_key(app), &crypto::unb64(&s)?)) else {
+        return Ok(false);
+    };
+    if let Some(step) = crypto::totp(&secret, &code, now_ms()).filter(|s| *s > a[1].int()) {
+        // The condition keeps two requests with one code apart on Postgres too.
+        let done = tx
+            .query(
+                "update _accounts set totp_step = $1 where user_id = $2 and totp_step < $1 returning user_id",
+                &[step.into(), id.into()],
+            )
+            .await?;
+        tx.commit().await?;
+        return Ok(!done.is_empty());
+    }
+    let mut left: Vec<String> = serde_json::from_str(&a[2].text()).unwrap_or_default();
+    let hash = crypto::sha(format!("{id} {code}"));
+    let Some(k) = left.iter().position(|h| *h == hash) else { return Ok(false) };
+    left.remove(k);
+    let done = tx
+        .query(
+            "update _accounts set recovery = $1 where user_id = $2 and recovery = $3 returning user_id",
+            &[json!(left).to_string().into(), id.into(), a[2].clone()],
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(!done.is_empty())
+}
+
+fn totp_key(app: &App) -> [u8; 32] {
+    crypto::derive(&app.secret, "totp")
+}
+
+pub async fn use_mfa(app: &App, ticket: &str, code: &str, c: &Client) -> Result<Entry> {
+    let sql = "select user_id, email, data, expires_at from _codes where hash = $1 and kind = 'mfa'";
+    let r = app.db.admin_read(sql, &[crypto::sha(ticket).into()]).await?.pop();
+    let id = code_of(r)?.user.ok_or_else(wrong)?;
+    if !second_factor(app, &id, code).await? {
+        return Err(Error::new(axum::http::StatusCode::UNAUTHORIZED, "wrong", "the code is wrong"));
+    }
+    take_code(app, "mfa", ticket).await?;
+    open_session(app, &id, c, "totp", true, None).await
+}
+
+/// Starts an authenticator app. It works only after the first right code.
+pub async fn totp_start(app: &App, me: &Auth) -> Result<Json> {
+    let id = me.id.as_deref().ok_or_else(Error::sign_in)?;
+    let secret = crypto::random::<20>();
+    let sealed = crypto::b64(&crypto::seal(&totp_key(app), &secret));
+    let ticket = put_code(app, "totp", Some(id), None, &sealed, 15 * MINUTE).await?.0;
+    let name = crate::services::urlencode(&app.settings().name);
+    let who = crate::services::urlencode(me.user.get("email").and_then(Json::as_str).unwrap_or(id));
+    let secret = crypto::base32(&secret);
+    Ok(
+        json!({ "ticket": ticket, "secret": secret, "uri": format!("otpauth://totp/{name}:{who}?secret={secret}&issuer={name}") }),
+    )
+}
+
+pub async fn totp_finish(app: &App, id: &str, session: &str, ticket: &str, code: &str) -> Result<Vec<String>> {
+    app.limit(format!("mfa {id}"), 5.0, 300_000.0)?;
+    let sql = "select user_id, email, data, expires_at from _codes where hash = $1 and kind = 'totp' and user_id = $2";
+    let r = app.db.admin_read(sql, &[crypto::sha(ticket).into(), id.into()]).await?.pop();
+    let sealed = code_of(r)?.data;
+    let secret = crypto::unb64(&sealed).and_then(|s| crypto::open(&totp_key(app), &s)).ok_or_else(wrong)?;
+    let step = crypto::totp(&secret, code.trim(), now_ms()).ok_or_else(|| Error::field("code", "is wrong"))?;
+    take_code(app, "totp", ticket).await?;
+    let codes: Vec<String> = (0..10).map(|_| crypto::base32(&crypto::random::<10>()).to_lowercase()).collect();
+    let hashes: Vec<String> = codes.iter().map(|c| crypto::sha(format!("{id} {c}"))).collect();
+    let mut tx = app.db.write(Who::Admin).await?;
+    tx.query(
+        "update _accounts set totp = $1, totp_step = $2, recovery = $3 where user_id = $4",
+        &[sealed.into(), step.into(), json!(hashes).to_string().into(), id.into()],
+    )
+    .await?;
+    tx.query("update _sessions set mfa = 1 where id = $1", &[session.into()]).await?;
+    tx.commit().await?;
+    Ok(codes)
+}
+
+/// Finds or makes the person behind an identity of a provider.
+pub async fn use_identity(app: &App, provider: &str, who: Identity) -> Result<String> {
+    let sql = "select user_id from _identities where provider = $1 and subject = $2";
+    if let Some(r) = app.db.admin_read(sql, &[provider.into(), who.subject.clone().into()]).await?.pop() {
+        return Ok(r[0].text());
+    }
+    // Only a proven address may lead to an account that exists.
+    let email = who.email.as_deref().filter(|_| who.verified).map(good_email).transpose()?;
+    let known = match &email {
+        Some(e) => user_by_email(app, e).await?,
+        None => None,
+    };
+    let id = match known {
+        Some(id) => {
+            prove_email(app, &id).await?;
+            id
+        }
+        None => {
+            may_join(app, email.as_deref().unwrap_or(""))?;
+            let mut f = Row::new();
+            if let Some(e) = &email {
+                f.insert("email".into(), e.clone().into());
+                f.insert("verified".into(), true.into());
+            }
+            if let Some(n) = who.name {
+                f.insert("name".into(), n.into());
+            }
+            add_user(app, f, None, true).await?
+        }
+    };
+    app.db
+        .admin(
+            "insert into _identities (provider, subject, user_id, email, created_at) values ($1, $2, $3, $4, $5)",
+            &[provider.into(), who.subject.into(), id.clone().into(), email.into(), now_ms().into()],
+        )
+        .await?;
+    Ok(id)
+}
+
+pub async fn sudo(app: &App, s: &Session, password: Option<String>, code: Option<&str>) -> Result<()> {
+    if s.via.is_some() {
+        return Err(Error::forbidden("you are signed in as somebody else"));
+    }
+    app.limit(format!("sudo {}", s.user), 5.0, 300_000.0)?;
+    let acc = account(app, &s.user).await?.ok_or_else(wrong)?;
+    let has_totp = acc[1] != Val::Null;
+    let ok = match (password, code) {
+        (_, Some(c)) if has_totp => second_factor(app, &s.user, c).await?,
+        // With a second factor the password alone is not enough.
+        (Some(p), None) if !has_totp => crypto::check_password(p, acc[0].opt()).await,
+        _ => false,
+    };
+    if !ok {
+        return Err(Error::new(axum::http::StatusCode::UNAUTHORIZED, "wrong", "this does not prove it is you"));
+    }
+    app.db.admin("update _sessions set sudo_at = $1 where id = $2", &[now_ms().into(), s.id.clone().into()]).await?;
+    Ok(())
+}
+
+pub fn need_sudo(s: &Session) -> Result<()> {
+    if s.via.is_none() && s.sudo_at > now_ms() - SUDO_MS {
+        return Ok(());
+    }
+    Err(Error::new(axum::http::StatusCode::FORBIDDEN, "sudo", "prove it is you first"))
+}
+
+pub async fn sessions(app: &App, s: &Session) -> Result<Json> {
+    let sql = "select id, created_at, seen_at, method, ip, agent, mfa, via from _sessions where user_id = $1 and expires_at > $2 order by seen_at desc";
+    let rows = app.db.admin_read(sql, &[s.user.clone().into(), now_ms().into()]).await?;
+    let list: Vec<Json> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r[0].text(), "created_at": iso(r[1].int()), "seen_at": iso(r[2].int()), "method": r[3].text(),
+                "ip": r[4].text(), "agent": r[5].text(), "mfa": r[6].int() != 0, "current": r[0].text() == s.id,
+                "admin": r[7] != Val::Null,
+            })
+        })
+        .collect();
+    Ok(json!({ "data": list }))
+}

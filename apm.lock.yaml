@@ -1,0 +1,1469 @@
+lockfile_version: '4'
+apm_version: 0.40.2
+manifest_targets:
+- agent-skills
+- claude
+dependencies:
+- repo_url: alex-oleshkevich/skills
+  name: accept-work
+  host: github.com
+  resolved_commit: c39c467babfd8a6555f38a8d538396c759506dd5
+  resolved_ref: c39c467babfd8a6555f38a8d538396c759506dd5
+  version: unknown
+  virtual_path: accept-work
+  is_virtual: true
+  package_type: claude_skill
+  deployed_files:
+  - .agents/skills/accept-work
+  - .agents/skills/accept-work/SKILL.md
+  - .claude/skills/accept-work
+  - .claude/skills/accept-work/SKILL.md
+  deployed_file_hashes:
+    .agents/skills/accept-work/SKILL.md: sha256:dc950ce003771c31f4c4752be4e33f19281e5d72a7fa840468a2d197b4619f6f
+    .claude/skills/accept-work/SKILL.md: sha256:dc950ce003771c31f4c4752be4e33f19281e5d72a7fa840468a2d197b4619f6f
+  content_hash: sha256:9747292cfd55945ddf1b340efcc47b4fe232acf0de9586891ffd6301f42622e5
+- repo_url: alex-oleshkevich/skills
+  name: adversarial-review
+  host: github.com
+  resolved_commit: c39c467babfd8a6555f38a8d538396c759506dd5
+  resolved_ref: c39c467babfd8a6555f38a8d538396c759506dd5
+  version: unknown
+  virtual_path: adversarial-review
+  is_virtual: true
+  package_type: claude_skill
+  deployed_files:
+  - .agents/skills/adversarial-review
+  - .agents/skills/adversarial-review/SKILL.md
+  - .claude/skills/adversarial-review
+  - .claude/skills/adversarial-review/SKILL.md
+  deployed_file_hashes:
+    .agents/skills/adversarial-review/SKILL.md: sha256:b8ce5e9dfeae719d148dfc8d1cb254ca1f991f8f3d9ff319a0e24a19ac37ce27
+    .claude/skills/adversarial-review/SKILL.md: sha256:b8ce5e9dfeae719d148dfc8d1cb254ca1f991f8f3d9ff319a0e24a19ac37ce27
+  content_hash: sha256:09c2e5ac27a57d5512a046cb5dc450343797d52a7fff94b58cded666e8091507
+- repo_url: alex-oleshkevich/skills
+  name: spec-precision
+  host: github.com
+  resolved_commit: c39c467babfd8a6555f38a8d538396c759506dd5
+  resolved_ref: c39c467babfd8a6555f38a8d538396c759506dd5
+  version: unknown
+  virtual_path: spec-precision
+  is_virtual: true
+  package_type: claude_skill
+  deployed_files:
+  - .agents/skills/spec-precision
+  - .agents/skills/spec-precision/SKILL.md
+  - .claude/skills/spec-precision
+  - .claude/skills/spec-precision/SKILL.md
+  deployed_file_hashes:
+    .agents/skills/spec-precision/SKILL.md: sha256:949a8960e17d760df6ec4c1a748eb0eb10626ead3e994b729bc709ab825fae3d
+    .claude/skills/spec-precision/SKILL.md: sha256:949a8960e17d760df6ec4c1a748eb0eb10626ead3e994b729bc709ab825fae3d
+  content_hash: sha256:ff19b631b4395edbbd38c3afc78a8b3106f0df7fff0694a5c28a2432e16b4826
+- repo_url: apollographql/skills
+  name: rust-best-practices
+  host: github.com
+  resolved_commit: 7bb6475737811c4e20d6cee177d582b091ad44e0
+  resolved_ref: 7bb6475737811c4e20d6cee177d582b091ad44e0
+  version: unknown
+  virtual_path: skills/rust-best-practices
+  is_virtual: true
+  package_type: claude_skill
+  deployed_files:
+  - .agents/skills/rust-best-practices
+  - .agents/skills/rust-best-practices/LICENSE
+  - .agents/skills/rust-best-practices/SKILL.md
+  - .agents/skills/rust-best-practices/references/chapter_01.md
+  - .agents/skills/rust-best-practices/references/chapter_02.md
+  - .agents/skills/rust-best-practices/references/chapter_03.md
+  - .agents/skills/rust-best-practices/references/chapter_04.md
+  - .agents/skills/rust-best-practices/references/chapter_05.md
+  - .agents/skills/rust-best-practices/references/chapter_06.md
+  - .agents/skills/rust-best-practices/references/chapter_07.md
+  - .agents/skills/rust-best-practices/references/chapter_08.md
+  - .agents/skills/rust-best-practices/references/chapter_09.md
+  - .claude/skills/rust-best-practices
+  - .claude/skills/rust-best-practices/LICENSE
+  - .claude/skills/rust-best-practices/SKILL.md
+  - .claude/skills/rust-best-practices/references/chapter_01.md
+  - .claude/skills/rust-best-practices/references/chapter_02.md
+  - .claude/skills/rust-best-practices/references/chapter_03.md
+  - .claude/skills/rust-best-practices/references/chapter_04.md
+  - .claude/skills/rust-best-practices/references/chapter_05.md
+  - .claude/skills/rust-best-practices/references/chapter_06.md
+  - .claude/skills/rust-best-practices/references/chapter_07.md
+  - .claude/skills/rust-best-practices/references/chapter_08.md
+  - .claude/skills/rust-best-practices/references/chapter_09.md
+  deployed_file_hashes:
+    .agents/skills/rust-best-practices/LICENSE: sha256:37fe5c19dc6b3904a11dc50b4ac4a2463625ace4d2aa3b8c417c58bd58cfb361
+    .agents/skills/rust-best-practices/SKILL.md: sha256:b1651a95a2c36a8350c033449f52d07eebfdbf08e3bd1d5b22c4b7f55f7aa17c
+    .agents/skills/rust-best-practices/references/chapter_01.md: sha256:def0d5dc6ad2c8e143aed03c888c3f55b7f2b8f245c563e970f8fa951f7d7b52
+    .agents/skills/rust-best-practices/references/chapter_02.md: sha256:3b5d4ad26ce444770a05d91f737cc48417cb5bac94b2ab1587fc8de536bdcbb9
+    .agents/skills/rust-best-practices/references/chapter_03.md: sha256:fd673405cc1b5094d44d59eac4634e35525d7103d34b43178ee37277f392e15f
+    .agents/skills/rust-best-practices/references/chapter_04.md: sha256:5189a1118c41c25426357a14ad4e651e931443f1aefc241ea79689cb694175bf
+    .agents/skills/rust-best-practices/references/chapter_05.md: sha256:fb753a7515e11c1bc84d853d8b6d3442dd810d607f2b153595248d57232b8d38
+    .agents/skills/rust-best-practices/references/chapter_06.md: sha256:cff0a6826a23a9c4337700757cc67f4741aa4be81cd56925601b110752d38534
+    .agents/skills/rust-best-practices/references/chapter_07.md: sha256:be71105ee9123fe2dff6673d85fc854eafd281fbfa6e8778216d3f3a8d0ffaad
+    .agents/skills/rust-best-practices/references/chapter_08.md: sha256:54c1548a28586ebb373fe508ce0d885d78bc83e579aabd89836d2a53f7129a8b
+    .agents/skills/rust-best-practices/references/chapter_09.md: sha256:bdd59af111d402e4385c77e26fa6d53fc113e40ef678a9cf7aaff221e5c21917
+    .claude/skills/rust-best-practices/LICENSE: sha256:37fe5c19dc6b3904a11dc50b4ac4a2463625ace4d2aa3b8c417c58bd58cfb361
+    .claude/skills/rust-best-practices/SKILL.md: sha256:b1651a95a2c36a8350c033449f52d07eebfdbf08e3bd1d5b22c4b7f55f7aa17c
+    .claude/skills/rust-best-practices/references/chapter_01.md: sha256:def0d5dc6ad2c8e143aed03c888c3f55b7f2b8f245c563e970f8fa951f7d7b52
+    .claude/skills/rust-best-practices/references/chapter_02.md: sha256:3b5d4ad26ce444770a05d91f737cc48417cb5bac94b2ab1587fc8de536bdcbb9
+    .claude/skills/rust-best-practices/references/chapter_03.md: sha256:fd673405cc1b5094d44d59eac4634e35525d7103d34b43178ee37277f392e15f
+    .claude/skills/rust-best-practices/references/chapter_04.md: sha256:5189a1118c41c25426357a14ad4e651e931443f1aefc241ea79689cb694175bf
+    .claude/skills/rust-best-practices/references/chapter_05.md: sha256:fb753a7515e11c1bc84d853d8b6d3442dd810d607f2b153595248d57232b8d38
+    .claude/skills/rust-best-practices/references/chapter_06.md: sha256:cff0a6826a23a9c4337700757cc67f4741aa4be81cd56925601b110752d38534
+    .claude/skills/rust-best-practices/references/chapter_07.md: sha256:be71105ee9123fe2dff6673d85fc854eafd281fbfa6e8778216d3f3a8d0ffaad
+    .claude/skills/rust-best-practices/references/chapter_08.md: sha256:54c1548a28586ebb373fe508ce0d885d78bc83e579aabd89836d2a53f7129a8b
+    .claude/skills/rust-best-practices/references/chapter_09.md: sha256:bdd59af111d402e4385c77e26fa6d53fc113e40ef678a9cf7aaff221e5c21917
+  content_hash: sha256:87bdf11326d693ba7866fe83b7b530137b7617ace61d2d913e8e5344d6c98c71
+  carried_licenses:
+  - path: LICENSE
+    source: LICENSE
+    hash: sha256:37fe5c19dc6b3904a11dc50b4ac4a2463625ace4d2aa3b8c417c58bd58cfb361
+- repo_url: geoffjay/claude-plugins
+  name: tokio-patterns
+  host: github.com
+  resolved_commit: 0ab5ae1b22bf5b9f9c1a1c458304cb7b1bb1034a
+  resolved_ref: 0ab5ae1b22bf5b9f9c1a1c458304cb7b1bb1034a
+  version: unknown
+  virtual_path: plugins/rust-tokio-expert/skills/tokio-patterns
+  is_virtual: true
+  package_type: claude_skill
+  deployed_files:
+  - .agents/skills/tokio-patterns
+  - .agents/skills/tokio-patterns/LICENSE
+  - .agents/skills/tokio-patterns/SKILL.md
+  - .claude/skills/tokio-patterns
+  - .claude/skills/tokio-patterns/LICENSE
+  - .claude/skills/tokio-patterns/SKILL.md
+  deployed_file_hashes:
+    .agents/skills/tokio-patterns/LICENSE: sha256:0c89a30af0416072e2a8a88d80207e7fa1b4b6171d7b47c6ae4cd3147e89e2e8
+    .agents/skills/tokio-patterns/SKILL.md: sha256:13045f18ad616259f1912c0b0ec76854f5a8952286c899dade2b09e8c21d7866
+    .claude/skills/tokio-patterns/LICENSE: sha256:0c89a30af0416072e2a8a88d80207e7fa1b4b6171d7b47c6ae4cd3147e89e2e8
+    .claude/skills/tokio-patterns/SKILL.md: sha256:13045f18ad616259f1912c0b0ec76854f5a8952286c899dade2b09e8c21d7866
+  content_hash: sha256:0efcaf8edf5ebce79f52796853bed4cb1b68bf59a044b08ec7f57ad7e7e653d6
+  carried_licenses:
+  - path: LICENSE
+    source: LICENSE
+    hash: sha256:0c89a30af0416072e2a8a88d80207e7fa1b4b6171d7b47c6ae4cd3147e89e2e8
+- repo_url: mohitmishra786/low-level-dev-skills
+  name: rust-security
+  host: github.com
+  resolved_commit: 92ded2dd7e5bd291ad798571dfca5b226b229a2c
+  resolved_ref: 92ded2dd7e5bd291ad798571dfca5b226b229a2c
+  version: unknown
+  virtual_path: skills/rust/rust-security
+  is_virtual: true
+  package_type: claude_skill
+  deployed_files:
+  - .agents/skills/rust-security
+  - .agents/skills/rust-security/LICENSE
+  - .agents/skills/rust-security/SKILL.md
+  - .claude/skills/rust-security
+  - .claude/skills/rust-security/LICENSE
+  - .claude/skills/rust-security/SKILL.md
+  deployed_file_hashes:
+    .agents/skills/rust-security/LICENSE: sha256:bff4c77f3ad34eeec1f1b00dc894d8f65ec529232cf1d9cec9f6429ba39069d7
+    .agents/skills/rust-security/SKILL.md: sha256:b2d4b77367e3c259879bb71e7a53b5567a8b8cbfb2901e7f7d7e472450075e21
+    .claude/skills/rust-security/LICENSE: sha256:bff4c77f3ad34eeec1f1b00dc894d8f65ec529232cf1d9cec9f6429ba39069d7
+    .claude/skills/rust-security/SKILL.md: sha256:b2d4b77367e3c259879bb71e7a53b5567a8b8cbfb2901e7f7d7e472450075e21
+  content_hash: sha256:487ef93912e318715b80bbe58312cfb172102df3932572803c64de49c38c2c9f
+  carried_licenses:
+  - path: LICENSE
+    source: LICENSE
+    hash: sha256:bff4c77f3ad34eeec1f1b00dc894d8f65ec529232cf1d9cec9f6429ba39069d7
+- repo_url: multica-ai/andrej-karpathy-skills
+  name: karpathy-guidelines
+  host: github.com
+  resolved_commit: 2c606141936f1eeef17fa3043a72095b4765b9c2
+  resolved_ref: 2c606141936f1eeef17fa3043a72095b4765b9c2
+  version: unknown
+  virtual_path: skills/karpathy-guidelines
+  is_virtual: true
+  package_type: claude_skill
+  deployed_files:
+  - .agents/skills/karpathy-guidelines
+  - .agents/skills/karpathy-guidelines/SKILL.md
+  - .claude/skills/karpathy-guidelines
+  - .claude/skills/karpathy-guidelines/SKILL.md
+  deployed_file_hashes:
+    .agents/skills/karpathy-guidelines/SKILL.md: sha256:6e22cc54cb02a5e98ae42d06d9d7292db0c1b43894831b32879beb0166b2aea7
+    .claude/skills/karpathy-guidelines/SKILL.md: sha256:6e22cc54cb02a5e98ae42d06d9d7292db0c1b43894831b32879beb0166b2aea7
+  content_hash: sha256:65fb6c185e89f32205bedc895698d24c7dad2974f1859360b3736cce6afcee0f
+- repo_url: trailofbits/skills
+  name: rust-review
+  host: github.com
+  resolved_commit: c8b882174a4a67ef0ff56ea9eb1f02fd62e764e5
+  resolved_ref: c8b882174a4a67ef0ff56ea9eb1f02fd62e764e5
+  version: unknown
+  virtual_path: plugins/rust-review/skills/rust-review
+  is_virtual: true
+  package_type: claude_skill
+  deployed_files:
+  - .agents/skills/rust-review
+  - .agents/skills/rust-review/LICENSE
+  - .agents/skills/rust-review/SKILL.md
+  - .claude/skills/rust-review
+  - .claude/skills/rust-review/LICENSE
+  - .claude/skills/rust-review/SKILL.md
+  deployed_file_hashes:
+    .agents/skills/rust-review/LICENSE: sha256:7abe19ec9bb73b36141b999b861d24ad855e808bafe0f81e84cce28556f6c297
+    .agents/skills/rust-review/SKILL.md: sha256:52ee8b08876b0ad90ecdf4a58de8d41fb2d8627f1e4d259a806a35a6e187ae91
+    .claude/skills/rust-review/LICENSE: sha256:7abe19ec9bb73b36141b999b861d24ad855e808bafe0f81e84cce28556f6c297
+    .claude/skills/rust-review/SKILL.md: sha256:52ee8b08876b0ad90ecdf4a58de8d41fb2d8627f1e4d259a806a35a6e187ae91
+  content_hash: sha256:afc6faa4730737a89ea9d916baa4b74553c54c6e3caabfa7dc10a89a9b6fa51b
+  carried_licenses:
+  - path: LICENSE
+    source: LICENSE
+    hash: sha256:7abe19ec9bb73b36141b999b861d24ad855e808bafe0f81e84cce28556f6c297
+- repo_url: trailofbits/skills
+  name: sharp-edges
+  host: github.com
+  resolved_commit: c8b882174a4a67ef0ff56ea9eb1f02fd62e764e5
+  resolved_ref: c8b882174a4a67ef0ff56ea9eb1f02fd62e764e5
+  version: unknown
+  virtual_path: plugins/sharp-edges/skills/sharp-edges
+  is_virtual: true
+  package_type: claude_skill
+  deployed_files:
+  - .agents/skills/sharp-edges
+  - .agents/skills/sharp-edges/LICENSE
+  - .agents/skills/sharp-edges/SKILL.md
+  - .agents/skills/sharp-edges/agents/openai.yaml
+  - .agents/skills/sharp-edges/assets/trail-of-bits-mark.svg
+  - .agents/skills/sharp-edges/references/auth-patterns.md
+  - .agents/skills/sharp-edges/references/case-studies.md
+  - .agents/skills/sharp-edges/references/config-patterns.md
+  - .agents/skills/sharp-edges/references/crypto-apis.md
+  - .agents/skills/sharp-edges/references/lang-c.md
+  - .agents/skills/sharp-edges/references/lang-csharp.md
+  - .agents/skills/sharp-edges/references/lang-go.md
+  - .agents/skills/sharp-edges/references/lang-java.md
+  - .agents/skills/sharp-edges/references/lang-javascript.md
+  - .agents/skills/sharp-edges/references/lang-kotlin.md
+  - .agents/skills/sharp-edges/references/lang-php.md
+  - .agents/skills/sharp-edges/references/lang-python.md
+  - .agents/skills/sharp-edges/references/lang-ruby.md
+  - .agents/skills/sharp-edges/references/lang-rust.md
+  - .agents/skills/sharp-edges/references/lang-swift.md
+  - .agents/skills/sharp-edges/references/language-specific.md
+  - .claude/skills/sharp-edges
+  - .claude/skills/sharp-edges/LICENSE
+  - .claude/skills/sharp-edges/SKILL.md
+  - .claude/skills/sharp-edges/agents/openai.yaml
+  - .claude/skills/sharp-edges/assets/trail-of-bits-mark.svg
+  - .claude/skills/sharp-edges/references/auth-patterns.md
+  - .claude/skills/sharp-edges/references/case-studies.md
+  - .claude/skills/sharp-edges/references/config-patterns.md
+  - .claude/skills/sharp-edges/references/crypto-apis.md
+  - .claude/skills/sharp-edges/references/lang-c.md
+  - .claude/skills/sharp-edges/references/lang-csharp.md
+  - .claude/skills/sharp-edges/references/lang-go.md
+  - .claude/skills/sharp-edges/references/lang-java.md
+  - .claude/skills/sharp-edges/references/lang-javascript.md
+  - .claude/skills/sharp-edges/references/lang-kotlin.md
+  - .claude/skills/sharp-edges/references/lang-php.md
+  - .claude/skills/sharp-edges/references/lang-python.md
+  - .claude/skills/sharp-edges/references/lang-ruby.md
+  - .claude/skills/sharp-edges/references/lang-rust.md
+  - .claude/skills/sharp-edges/references/lang-swift.md
+  - .claude/skills/sharp-edges/references/language-specific.md
+  deployed_file_hashes:
+    .agents/skills/sharp-edges/LICENSE: sha256:7abe19ec9bb73b36141b999b861d24ad855e808bafe0f81e84cce28556f6c297
+    .agents/skills/sharp-edges/SKILL.md: sha256:3b69a709c2f8f0cfcf57d40a3186e166f307865cc8ed924be4098e549a121e9c
+    .agents/skills/sharp-edges/agents/openai.yaml: sha256:d18c31ffb600df69db714161add9a1fe1dca38011b52a0c8926d4d4d3fb1ea4f
+    .agents/skills/sharp-edges/assets/trail-of-bits-mark.svg: sha256:4bf74c789b38dcf6ad762c136b6832363d27ae19fbaa9a18ec18d66ecce6ca05
+    .agents/skills/sharp-edges/references/auth-patterns.md: sha256:1fbf526ca1db7204f9ebb1bf4eb3c48c544676623d23e5d28e01f6f63c355be2
+    .agents/skills/sharp-edges/references/case-studies.md: sha256:2e81a320728b4597bf84c490176d5bf212f1e6ba6f87aafba61ad1734de35332
+    .agents/skills/sharp-edges/references/config-patterns.md: sha256:1d99f2716f7bef18efe71015ce0c56e0f4961c042faa503d796d6d4d1626fdc6
+    .agents/skills/sharp-edges/references/crypto-apis.md: sha256:8baddc83a1f964d6d8b15678d60a37c93029c18dc162bd7c00895e585ff1a825
+    .agents/skills/sharp-edges/references/lang-c.md: sha256:d077d711c73749c924eae81c06018b14bbf1ec9b93d71723c472b43df5d7d5ae
+    .agents/skills/sharp-edges/references/lang-csharp.md: sha256:8fa9e93d36c0e1397b7ca81307163370fc43cf700215b7c6d7aa1b09fdb91fb4
+    .agents/skills/sharp-edges/references/lang-go.md: sha256:839c0e7b4e3fa2f3b37c651e926aa59d69d20bfef5e67f569eedacf11354844d
+    .agents/skills/sharp-edges/references/lang-java.md: sha256:3b93b6049f7e0e356a1ffebc0b4642f3cef315d90be45b63e15c8c4814f9ebeb
+    .agents/skills/sharp-edges/references/lang-javascript.md: sha256:cf72f55d31318666942a8d1d64340befc3c4e7223afc2ca196e6a776ffa4c895
+    .agents/skills/sharp-edges/references/lang-kotlin.md: sha256:c891148c10a4941c3396416a10ac64512eb3a9e13ea5eeaec3902da4b51501dd
+    .agents/skills/sharp-edges/references/lang-php.md: sha256:7960d9773874cf06c5b470a5ca3ab406d896e66b71e713d809bc1ecfcab63485
+    .agents/skills/sharp-edges/references/lang-python.md: sha256:36543becc25b4e3f41eaedcab62e9b204657e6742b8ac95e405bcd040d33bf03
+    .agents/skills/sharp-edges/references/lang-ruby.md: sha256:d9ba749caaccb8a3bb39e2199b2062c0957cf48739218ba8022d49be5cba2088
+    .agents/skills/sharp-edges/references/lang-rust.md: sha256:3d14993ea70b2b2df3fc0f388cbd1631470895c27ccbd9d764296d1da8f5b6ee
+    .agents/skills/sharp-edges/references/lang-swift.md: sha256:a64ab8692db0f3e43526088c63c7fdcb7354d1b24e6fe7ca759aea3260890e04
+    .agents/skills/sharp-edges/references/language-specific.md: sha256:4522b4a37cfd7d3aa689209dfd4569f3b39074bd1f5987a36a6e819f501141b6
+    .claude/skills/sharp-edges/LICENSE: sha256:7abe19ec9bb73b36141b999b861d24ad855e808bafe0f81e84cce28556f6c297
+    .claude/skills/sharp-edges/SKILL.md: sha256:3b69a709c2f8f0cfcf57d40a3186e166f307865cc8ed924be4098e549a121e9c
+    .claude/skills/sharp-edges/agents/openai.yaml: sha256:d18c31ffb600df69db714161add9a1fe1dca38011b52a0c8926d4d4d3fb1ea4f
+    .claude/skills/sharp-edges/assets/trail-of-bits-mark.svg: sha256:4bf74c789b38dcf6ad762c136b6832363d27ae19fbaa9a18ec18d66ecce6ca05
+    .claude/skills/sharp-edges/references/auth-patterns.md: sha256:1fbf526ca1db7204f9ebb1bf4eb3c48c544676623d23e5d28e01f6f63c355be2
+    .claude/skills/sharp-edges/references/case-studies.md: sha256:2e81a320728b4597bf84c490176d5bf212f1e6ba6f87aafba61ad1734de35332
+    .claude/skills/sharp-edges/references/config-patterns.md: sha256:1d99f2716f7bef18efe71015ce0c56e0f4961c042faa503d796d6d4d1626fdc6
+    .claude/skills/sharp-edges/references/crypto-apis.md: sha256:8baddc83a1f964d6d8b15678d60a37c93029c18dc162bd7c00895e585ff1a825
+    .claude/skills/sharp-edges/references/lang-c.md: sha256:d077d711c73749c924eae81c06018b14bbf1ec9b93d71723c472b43df5d7d5ae
+    .claude/skills/sharp-edges/references/lang-csharp.md: sha256:8fa9e93d36c0e1397b7ca81307163370fc43cf700215b7c6d7aa1b09fdb91fb4
+    .claude/skills/sharp-edges/references/lang-go.md: sha256:839c0e7b4e3fa2f3b37c651e926aa59d69d20bfef5e67f569eedacf11354844d
+    .claude/skills/sharp-edges/references/lang-java.md: sha256:3b93b6049f7e0e356a1ffebc0b4642f3cef315d90be45b63e15c8c4814f9ebeb
+    .claude/skills/sharp-edges/references/lang-javascript.md: sha256:cf72f55d31318666942a8d1d64340befc3c4e7223afc2ca196e6a776ffa4c895
+    .claude/skills/sharp-edges/references/lang-kotlin.md: sha256:c891148c10a4941c3396416a10ac64512eb3a9e13ea5eeaec3902da4b51501dd
+    .claude/skills/sharp-edges/references/lang-php.md: sha256:7960d9773874cf06c5b470a5ca3ab406d896e66b71e713d809bc1ecfcab63485
+    .claude/skills/sharp-edges/references/lang-python.md: sha256:36543becc25b4e3f41eaedcab62e9b204657e6742b8ac95e405bcd040d33bf03
+    .claude/skills/sharp-edges/references/lang-ruby.md: sha256:d9ba749caaccb8a3bb39e2199b2062c0957cf48739218ba8022d49be5cba2088
+    .claude/skills/sharp-edges/references/lang-rust.md: sha256:3d14993ea70b2b2df3fc0f388cbd1631470895c27ccbd9d764296d1da8f5b6ee
+    .claude/skills/sharp-edges/references/lang-swift.md: sha256:a64ab8692db0f3e43526088c63c7fdcb7354d1b24e6fe7ca759aea3260890e04
+    .claude/skills/sharp-edges/references/language-specific.md: sha256:4522b4a37cfd7d3aa689209dfd4569f3b39074bd1f5987a36a6e819f501141b6
+  content_hash: sha256:abaa0b6a67b157b4e532ae3d72870605698c5e3ebb01d2d4300873a03519972a
+  carried_licenses:
+  - path: LICENSE
+    source: LICENSE
+    hash: sha256:7abe19ec9bb73b36141b999b861d24ad855e808bafe0f81e84cce28556f6c297
+- repo_url: vercel-labs/agent-browser
+  name: dogfood
+  host: github.com
+  resolved_commit: e461e8e92fc8b90d1952259f52b0351045ee6594
+  resolved_ref: e461e8e92fc8b90d1952259f52b0351045ee6594
+  version: unknown
+  virtual_path: skill-data/dogfood
+  is_virtual: true
+  package_type: claude_skill
+  deployed_files:
+  - .agents/skills/dogfood
+  - .agents/skills/dogfood/LICENSE
+  - .agents/skills/dogfood/SKILL.md
+  - .agents/skills/dogfood/references/issue-taxonomy.md
+  - .agents/skills/dogfood/templates/dogfood-report-template.md
+  - .claude/skills/dogfood
+  - .claude/skills/dogfood/LICENSE
+  - .claude/skills/dogfood/SKILL.md
+  - .claude/skills/dogfood/references/issue-taxonomy.md
+  - .claude/skills/dogfood/templates/dogfood-report-template.md
+  deployed_file_hashes:
+    .agents/skills/dogfood/LICENSE: sha256:014bb31e83d5c2e76aea1cc6e82217346ab41362f32cb355ad0f5c10aa0aeaff
+    .agents/skills/dogfood/SKILL.md: sha256:83afc0f6ce5598ae56ab06c7e18090d6769ec0a9a2abb3a12df240a81c77ed02
+    .agents/skills/dogfood/references/issue-taxonomy.md: sha256:dee7e925f7fe001903de6cc14f9656bcda90d069bbf65a2273f22202efebba09
+    .agents/skills/dogfood/templates/dogfood-report-template.md: sha256:55eef9286e32e595dcfca30db76352e9f1d149a78b60b54644eb701072364f35
+    .claude/skills/dogfood/LICENSE: sha256:014bb31e83d5c2e76aea1cc6e82217346ab41362f32cb355ad0f5c10aa0aeaff
+    .claude/skills/dogfood/SKILL.md: sha256:83afc0f6ce5598ae56ab06c7e18090d6769ec0a9a2abb3a12df240a81c77ed02
+    .claude/skills/dogfood/references/issue-taxonomy.md: sha256:dee7e925f7fe001903de6cc14f9656bcda90d069bbf65a2273f22202efebba09
+    .claude/skills/dogfood/templates/dogfood-report-template.md: sha256:55eef9286e32e595dcfca30db76352e9f1d149a78b60b54644eb701072364f35
+  content_hash: sha256:54f85c3761e50ac8c15f182f829793d0b4f813240a11f9d7dedd7bd9a28b1f1b
+  carried_licenses:
+  - path: LICENSE
+    source: LICENSE
+    hash: sha256:014bb31e83d5c2e76aea1cc6e82217346ab41362f32cb355ad0f5c10aa0aeaff
+deployments:
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/accept-work
+  runtime: null
+  scope: project
+  owners:
+  - alex-oleshkevich/skills/accept-work
+  active_owner: alex-oleshkevich/skills/accept-work
+  content_hash: null
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/accept-work/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - alex-oleshkevich/skills/accept-work
+  active_owner: alex-oleshkevich/skills/accept-work
+  content_hash: sha256:dc950ce003771c31f4c4752be4e33f19281e5d72a7fa840468a2d197b4619f6f
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/adversarial-review
+  runtime: null
+  scope: project
+  owners:
+  - alex-oleshkevich/skills/adversarial-review
+  active_owner: alex-oleshkevich/skills/adversarial-review
+  content_hash: null
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/adversarial-review/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - alex-oleshkevich/skills/adversarial-review
+  active_owner: alex-oleshkevich/skills/adversarial-review
+  content_hash: sha256:b8ce5e9dfeae719d148dfc8d1cb254ca1f991f8f3d9ff319a0e24a19ac37ce27
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/data-isolation
+  runtime: null
+  scope: project
+  owners:
+  - .
+  active_owner: .
+  content_hash: null
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/data-isolation/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - .
+  active_owner: .
+  content_hash: sha256:cf48b8c3c1e2100c6f60766963623de73023118e4ec8015e41def2d80b965179
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/dogfood
+  runtime: null
+  scope: project
+  owners:
+  - vercel-labs/agent-browser/skill-data/dogfood
+  active_owner: vercel-labs/agent-browser/skill-data/dogfood
+  content_hash: null
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/dogfood/LICENSE
+  runtime: null
+  scope: project
+  owners:
+  - vercel-labs/agent-browser/skill-data/dogfood
+  active_owner: vercel-labs/agent-browser/skill-data/dogfood
+  content_hash: sha256:014bb31e83d5c2e76aea1cc6e82217346ab41362f32cb355ad0f5c10aa0aeaff
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/dogfood/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - vercel-labs/agent-browser/skill-data/dogfood
+  active_owner: vercel-labs/agent-browser/skill-data/dogfood
+  content_hash: sha256:83afc0f6ce5598ae56ab06c7e18090d6769ec0a9a2abb3a12df240a81c77ed02
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/dogfood/references/issue-taxonomy.md
+  runtime: null
+  scope: project
+  owners:
+  - vercel-labs/agent-browser/skill-data/dogfood
+  active_owner: vercel-labs/agent-browser/skill-data/dogfood
+  content_hash: sha256:dee7e925f7fe001903de6cc14f9656bcda90d069bbf65a2273f22202efebba09
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/dogfood/templates/dogfood-report-template.md
+  runtime: null
+  scope: project
+  owners:
+  - vercel-labs/agent-browser/skill-data/dogfood
+  active_owner: vercel-labs/agent-browser/skill-data/dogfood
+  content_hash: sha256:55eef9286e32e595dcfca30db76352e9f1d149a78b60b54644eb701072364f35
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/karpathy-guidelines
+  runtime: null
+  scope: project
+  owners:
+  - multica-ai/andrej-karpathy-skills/skills/karpathy-guidelines
+  active_owner: multica-ai/andrej-karpathy-skills/skills/karpathy-guidelines
+  content_hash: null
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/karpathy-guidelines/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - multica-ai/andrej-karpathy-skills/skills/karpathy-guidelines
+  active_owner: multica-ai/andrej-karpathy-skills/skills/karpathy-guidelines
+  content_hash: sha256:6e22cc54cb02a5e98ae42d06d9d7292db0c1b43894831b32879beb0166b2aea7
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/live-testing
+  runtime: null
+  scope: project
+  owners:
+  - .
+  active_owner: .
+  content_hash: null
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/live-testing/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - .
+  active_owner: .
+  content_hash: sha256:91797be72f7455578c85191575066f658e0cee25a12d2d4376e961f73fc6a758
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/rust-best-practices
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: null
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/rust-best-practices/LICENSE
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:37fe5c19dc6b3904a11dc50b4ac4a2463625ace4d2aa3b8c417c58bd58cfb361
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/rust-best-practices/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:b1651a95a2c36a8350c033449f52d07eebfdbf08e3bd1d5b22c4b7f55f7aa17c
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/rust-best-practices/references/chapter_01.md
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:def0d5dc6ad2c8e143aed03c888c3f55b7f2b8f245c563e970f8fa951f7d7b52
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/rust-best-practices/references/chapter_02.md
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:3b5d4ad26ce444770a05d91f737cc48417cb5bac94b2ab1587fc8de536bdcbb9
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/rust-best-practices/references/chapter_03.md
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:fd673405cc1b5094d44d59eac4634e35525d7103d34b43178ee37277f392e15f
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/rust-best-practices/references/chapter_04.md
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:5189a1118c41c25426357a14ad4e651e931443f1aefc241ea79689cb694175bf
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/rust-best-practices/references/chapter_05.md
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:fb753a7515e11c1bc84d853d8b6d3442dd810d607f2b153595248d57232b8d38
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/rust-best-practices/references/chapter_06.md
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:cff0a6826a23a9c4337700757cc67f4741aa4be81cd56925601b110752d38534
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/rust-best-practices/references/chapter_07.md
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:be71105ee9123fe2dff6673d85fc854eafd281fbfa6e8778216d3f3a8d0ffaad
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/rust-best-practices/references/chapter_08.md
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:54c1548a28586ebb373fe508ce0d885d78bc83e579aabd89836d2a53f7129a8b
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/rust-best-practices/references/chapter_09.md
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:bdd59af111d402e4385c77e26fa6d53fc113e40ef678a9cf7aaff221e5c21917
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/rust-review
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/rust-review/skills/rust-review
+  active_owner: trailofbits/skills/plugins/rust-review/skills/rust-review
+  content_hash: null
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/rust-review/LICENSE
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/rust-review/skills/rust-review
+  active_owner: trailofbits/skills/plugins/rust-review/skills/rust-review
+  content_hash: sha256:7abe19ec9bb73b36141b999b861d24ad855e808bafe0f81e84cce28556f6c297
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/rust-review/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/rust-review/skills/rust-review
+  active_owner: trailofbits/skills/plugins/rust-review/skills/rust-review
+  content_hash: sha256:52ee8b08876b0ad90ecdf4a58de8d41fb2d8627f1e4d259a806a35a6e187ae91
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/rust-security
+  runtime: null
+  scope: project
+  owners:
+  - mohitmishra786/low-level-dev-skills/skills/rust/rust-security
+  active_owner: mohitmishra786/low-level-dev-skills/skills/rust/rust-security
+  content_hash: null
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/rust-security/LICENSE
+  runtime: null
+  scope: project
+  owners:
+  - mohitmishra786/low-level-dev-skills/skills/rust/rust-security
+  active_owner: mohitmishra786/low-level-dev-skills/skills/rust/rust-security
+  content_hash: sha256:bff4c77f3ad34eeec1f1b00dc894d8f65ec529232cf1d9cec9f6429ba39069d7
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/rust-security/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - mohitmishra786/low-level-dev-skills/skills/rust/rust-security
+  active_owner: mohitmishra786/low-level-dev-skills/skills/rust/rust-security
+  content_hash: sha256:b2d4b77367e3c259879bb71e7a53b5567a8b8cbfb2901e7f7d7e472450075e21
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/sharp-edges
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: null
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/sharp-edges/LICENSE
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:7abe19ec9bb73b36141b999b861d24ad855e808bafe0f81e84cce28556f6c297
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/sharp-edges/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:3b69a709c2f8f0cfcf57d40a3186e166f307865cc8ed924be4098e549a121e9c
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/sharp-edges/agents/openai.yaml
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:d18c31ffb600df69db714161add9a1fe1dca38011b52a0c8926d4d4d3fb1ea4f
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/sharp-edges/assets/trail-of-bits-mark.svg
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:4bf74c789b38dcf6ad762c136b6832363d27ae19fbaa9a18ec18d66ecce6ca05
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/sharp-edges/references/auth-patterns.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:1fbf526ca1db7204f9ebb1bf4eb3c48c544676623d23e5d28e01f6f63c355be2
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/sharp-edges/references/case-studies.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:2e81a320728b4597bf84c490176d5bf212f1e6ba6f87aafba61ad1734de35332
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/sharp-edges/references/config-patterns.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:1d99f2716f7bef18efe71015ce0c56e0f4961c042faa503d796d6d4d1626fdc6
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/sharp-edges/references/crypto-apis.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:8baddc83a1f964d6d8b15678d60a37c93029c18dc162bd7c00895e585ff1a825
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/sharp-edges/references/lang-c.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:d077d711c73749c924eae81c06018b14bbf1ec9b93d71723c472b43df5d7d5ae
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/sharp-edges/references/lang-csharp.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:8fa9e93d36c0e1397b7ca81307163370fc43cf700215b7c6d7aa1b09fdb91fb4
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/sharp-edges/references/lang-go.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:839c0e7b4e3fa2f3b37c651e926aa59d69d20bfef5e67f569eedacf11354844d
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/sharp-edges/references/lang-java.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:3b93b6049f7e0e356a1ffebc0b4642f3cef315d90be45b63e15c8c4814f9ebeb
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/sharp-edges/references/lang-javascript.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:cf72f55d31318666942a8d1d64340befc3c4e7223afc2ca196e6a776ffa4c895
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/sharp-edges/references/lang-kotlin.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:c891148c10a4941c3396416a10ac64512eb3a9e13ea5eeaec3902da4b51501dd
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/sharp-edges/references/lang-php.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:7960d9773874cf06c5b470a5ca3ab406d896e66b71e713d809bc1ecfcab63485
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/sharp-edges/references/lang-python.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:36543becc25b4e3f41eaedcab62e9b204657e6742b8ac95e405bcd040d33bf03
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/sharp-edges/references/lang-ruby.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:d9ba749caaccb8a3bb39e2199b2062c0957cf48739218ba8022d49be5cba2088
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/sharp-edges/references/lang-rust.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:3d14993ea70b2b2df3fc0f388cbd1631470895c27ccbd9d764296d1da8f5b6ee
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/sharp-edges/references/lang-swift.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:a64ab8692db0f3e43526088c63c7fdcb7354d1b24e6fe7ca759aea3260890e04
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/sharp-edges/references/language-specific.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:4522b4a37cfd7d3aa689209dfd4569f3b39074bd1f5987a36a6e819f501141b6
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/spec-precision
+  runtime: null
+  scope: project
+  owners:
+  - alex-oleshkevich/skills/spec-precision
+  active_owner: alex-oleshkevich/skills/spec-precision
+  content_hash: null
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/spec-precision/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - alex-oleshkevich/skills/spec-precision
+  active_owner: alex-oleshkevich/skills/spec-precision
+  content_hash: sha256:949a8960e17d760df6ec4c1a748eb0eb10626ead3e994b729bc709ab825fae3d
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/studio-ui
+  runtime: null
+  scope: project
+  owners:
+  - .
+  active_owner: .
+  content_hash: null
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/studio-ui/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - .
+  active_owner: .
+  content_hash: sha256:3e27378e9a361721398a6524bae209a81e2211821c4596b0265ad5a752acc75c
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/tokio-patterns
+  runtime: null
+  scope: project
+  owners:
+  - geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-patterns
+  active_owner: geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-patterns
+  content_hash: null
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/tokio-patterns/LICENSE
+  runtime: null
+  scope: project
+  owners:
+  - geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-patterns
+  active_owner: geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-patterns
+  content_hash: sha256:0c89a30af0416072e2a8a88d80207e7fa1b4b6171d7b47c6ae4cd3147e89e2e8
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/tokio-patterns/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-patterns
+  active_owner: geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-patterns
+  content_hash: sha256:13045f18ad616259f1912c0b0ec76854f5a8952286c899dade2b09e8c21d7866
+- kind: project-relative
+  target: claude
+  value: .claude/skills/accept-work
+  runtime: null
+  scope: project
+  owners:
+  - alex-oleshkevich/skills/accept-work
+  active_owner: alex-oleshkevich/skills/accept-work
+  content_hash: null
+- kind: project-relative
+  target: claude
+  value: .claude/skills/accept-work/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - alex-oleshkevich/skills/accept-work
+  active_owner: alex-oleshkevich/skills/accept-work
+  content_hash: sha256:dc950ce003771c31f4c4752be4e33f19281e5d72a7fa840468a2d197b4619f6f
+- kind: project-relative
+  target: claude
+  value: .claude/skills/adversarial-review
+  runtime: null
+  scope: project
+  owners:
+  - alex-oleshkevich/skills/adversarial-review
+  active_owner: alex-oleshkevich/skills/adversarial-review
+  content_hash: null
+- kind: project-relative
+  target: claude
+  value: .claude/skills/adversarial-review/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - alex-oleshkevich/skills/adversarial-review
+  active_owner: alex-oleshkevich/skills/adversarial-review
+  content_hash: sha256:b8ce5e9dfeae719d148dfc8d1cb254ca1f991f8f3d9ff319a0e24a19ac37ce27
+- kind: project-relative
+  target: claude
+  value: .claude/skills/data-isolation
+  runtime: null
+  scope: project
+  owners:
+  - .
+  active_owner: .
+  content_hash: null
+- kind: project-relative
+  target: claude
+  value: .claude/skills/data-isolation/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - .
+  active_owner: .
+  content_hash: sha256:cf48b8c3c1e2100c6f60766963623de73023118e4ec8015e41def2d80b965179
+- kind: project-relative
+  target: claude
+  value: .claude/skills/dogfood
+  runtime: null
+  scope: project
+  owners:
+  - vercel-labs/agent-browser/skill-data/dogfood
+  active_owner: vercel-labs/agent-browser/skill-data/dogfood
+  content_hash: null
+- kind: project-relative
+  target: claude
+  value: .claude/skills/dogfood/LICENSE
+  runtime: null
+  scope: project
+  owners:
+  - vercel-labs/agent-browser/skill-data/dogfood
+  active_owner: vercel-labs/agent-browser/skill-data/dogfood
+  content_hash: sha256:014bb31e83d5c2e76aea1cc6e82217346ab41362f32cb355ad0f5c10aa0aeaff
+- kind: project-relative
+  target: claude
+  value: .claude/skills/dogfood/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - vercel-labs/agent-browser/skill-data/dogfood
+  active_owner: vercel-labs/agent-browser/skill-data/dogfood
+  content_hash: sha256:83afc0f6ce5598ae56ab06c7e18090d6769ec0a9a2abb3a12df240a81c77ed02
+- kind: project-relative
+  target: claude
+  value: .claude/skills/dogfood/references/issue-taxonomy.md
+  runtime: null
+  scope: project
+  owners:
+  - vercel-labs/agent-browser/skill-data/dogfood
+  active_owner: vercel-labs/agent-browser/skill-data/dogfood
+  content_hash: sha256:dee7e925f7fe001903de6cc14f9656bcda90d069bbf65a2273f22202efebba09
+- kind: project-relative
+  target: claude
+  value: .claude/skills/dogfood/templates/dogfood-report-template.md
+  runtime: null
+  scope: project
+  owners:
+  - vercel-labs/agent-browser/skill-data/dogfood
+  active_owner: vercel-labs/agent-browser/skill-data/dogfood
+  content_hash: sha256:55eef9286e32e595dcfca30db76352e9f1d149a78b60b54644eb701072364f35
+- kind: project-relative
+  target: claude
+  value: .claude/skills/karpathy-guidelines
+  runtime: null
+  scope: project
+  owners:
+  - multica-ai/andrej-karpathy-skills/skills/karpathy-guidelines
+  active_owner: multica-ai/andrej-karpathy-skills/skills/karpathy-guidelines
+  content_hash: null
+- kind: project-relative
+  target: claude
+  value: .claude/skills/karpathy-guidelines/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - multica-ai/andrej-karpathy-skills/skills/karpathy-guidelines
+  active_owner: multica-ai/andrej-karpathy-skills/skills/karpathy-guidelines
+  content_hash: sha256:6e22cc54cb02a5e98ae42d06d9d7292db0c1b43894831b32879beb0166b2aea7
+- kind: project-relative
+  target: claude
+  value: .claude/skills/live-testing
+  runtime: null
+  scope: project
+  owners:
+  - .
+  active_owner: .
+  content_hash: null
+- kind: project-relative
+  target: claude
+  value: .claude/skills/live-testing/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - .
+  active_owner: .
+  content_hash: sha256:91797be72f7455578c85191575066f658e0cee25a12d2d4376e961f73fc6a758
+- kind: project-relative
+  target: claude
+  value: .claude/skills/rust-best-practices
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: null
+- kind: project-relative
+  target: claude
+  value: .claude/skills/rust-best-practices/LICENSE
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:37fe5c19dc6b3904a11dc50b4ac4a2463625ace4d2aa3b8c417c58bd58cfb361
+- kind: project-relative
+  target: claude
+  value: .claude/skills/rust-best-practices/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:b1651a95a2c36a8350c033449f52d07eebfdbf08e3bd1d5b22c4b7f55f7aa17c
+- kind: project-relative
+  target: claude
+  value: .claude/skills/rust-best-practices/references/chapter_01.md
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:def0d5dc6ad2c8e143aed03c888c3f55b7f2b8f245c563e970f8fa951f7d7b52
+- kind: project-relative
+  target: claude
+  value: .claude/skills/rust-best-practices/references/chapter_02.md
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:3b5d4ad26ce444770a05d91f737cc48417cb5bac94b2ab1587fc8de536bdcbb9
+- kind: project-relative
+  target: claude
+  value: .claude/skills/rust-best-practices/references/chapter_03.md
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:fd673405cc1b5094d44d59eac4634e35525d7103d34b43178ee37277f392e15f
+- kind: project-relative
+  target: claude
+  value: .claude/skills/rust-best-practices/references/chapter_04.md
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:5189a1118c41c25426357a14ad4e651e931443f1aefc241ea79689cb694175bf
+- kind: project-relative
+  target: claude
+  value: .claude/skills/rust-best-practices/references/chapter_05.md
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:fb753a7515e11c1bc84d853d8b6d3442dd810d607f2b153595248d57232b8d38
+- kind: project-relative
+  target: claude
+  value: .claude/skills/rust-best-practices/references/chapter_06.md
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:cff0a6826a23a9c4337700757cc67f4741aa4be81cd56925601b110752d38534
+- kind: project-relative
+  target: claude
+  value: .claude/skills/rust-best-practices/references/chapter_07.md
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:be71105ee9123fe2dff6673d85fc854eafd281fbfa6e8778216d3f3a8d0ffaad
+- kind: project-relative
+  target: claude
+  value: .claude/skills/rust-best-practices/references/chapter_08.md
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:54c1548a28586ebb373fe508ce0d885d78bc83e579aabd89836d2a53f7129a8b
+- kind: project-relative
+  target: claude
+  value: .claude/skills/rust-best-practices/references/chapter_09.md
+  runtime: null
+  scope: project
+  owners:
+  - apollographql/skills/skills/rust-best-practices
+  active_owner: apollographql/skills/skills/rust-best-practices
+  content_hash: sha256:bdd59af111d402e4385c77e26fa6d53fc113e40ef678a9cf7aaff221e5c21917
+- kind: project-relative
+  target: claude
+  value: .claude/skills/rust-review
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/rust-review/skills/rust-review
+  active_owner: trailofbits/skills/plugins/rust-review/skills/rust-review
+  content_hash: null
+- kind: project-relative
+  target: claude
+  value: .claude/skills/rust-review/LICENSE
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/rust-review/skills/rust-review
+  active_owner: trailofbits/skills/plugins/rust-review/skills/rust-review
+  content_hash: sha256:7abe19ec9bb73b36141b999b861d24ad855e808bafe0f81e84cce28556f6c297
+- kind: project-relative
+  target: claude
+  value: .claude/skills/rust-review/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/rust-review/skills/rust-review
+  active_owner: trailofbits/skills/plugins/rust-review/skills/rust-review
+  content_hash: sha256:52ee8b08876b0ad90ecdf4a58de8d41fb2d8627f1e4d259a806a35a6e187ae91
+- kind: project-relative
+  target: claude
+  value: .claude/skills/rust-security
+  runtime: null
+  scope: project
+  owners:
+  - mohitmishra786/low-level-dev-skills/skills/rust/rust-security
+  active_owner: mohitmishra786/low-level-dev-skills/skills/rust/rust-security
+  content_hash: null
+- kind: project-relative
+  target: claude
+  value: .claude/skills/rust-security/LICENSE
+  runtime: null
+  scope: project
+  owners:
+  - mohitmishra786/low-level-dev-skills/skills/rust/rust-security
+  active_owner: mohitmishra786/low-level-dev-skills/skills/rust/rust-security
+  content_hash: sha256:bff4c77f3ad34eeec1f1b00dc894d8f65ec529232cf1d9cec9f6429ba39069d7
+- kind: project-relative
+  target: claude
+  value: .claude/skills/rust-security/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - mohitmishra786/low-level-dev-skills/skills/rust/rust-security
+  active_owner: mohitmishra786/low-level-dev-skills/skills/rust/rust-security
+  content_hash: sha256:b2d4b77367e3c259879bb71e7a53b5567a8b8cbfb2901e7f7d7e472450075e21
+- kind: project-relative
+  target: claude
+  value: .claude/skills/sharp-edges
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: null
+- kind: project-relative
+  target: claude
+  value: .claude/skills/sharp-edges/LICENSE
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:7abe19ec9bb73b36141b999b861d24ad855e808bafe0f81e84cce28556f6c297
+- kind: project-relative
+  target: claude
+  value: .claude/skills/sharp-edges/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:3b69a709c2f8f0cfcf57d40a3186e166f307865cc8ed924be4098e549a121e9c
+- kind: project-relative
+  target: claude
+  value: .claude/skills/sharp-edges/agents/openai.yaml
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:d18c31ffb600df69db714161add9a1fe1dca38011b52a0c8926d4d4d3fb1ea4f
+- kind: project-relative
+  target: claude
+  value: .claude/skills/sharp-edges/assets/trail-of-bits-mark.svg
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:4bf74c789b38dcf6ad762c136b6832363d27ae19fbaa9a18ec18d66ecce6ca05
+- kind: project-relative
+  target: claude
+  value: .claude/skills/sharp-edges/references/auth-patterns.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:1fbf526ca1db7204f9ebb1bf4eb3c48c544676623d23e5d28e01f6f63c355be2
+- kind: project-relative
+  target: claude
+  value: .claude/skills/sharp-edges/references/case-studies.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:2e81a320728b4597bf84c490176d5bf212f1e6ba6f87aafba61ad1734de35332
+- kind: project-relative
+  target: claude
+  value: .claude/skills/sharp-edges/references/config-patterns.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:1d99f2716f7bef18efe71015ce0c56e0f4961c042faa503d796d6d4d1626fdc6
+- kind: project-relative
+  target: claude
+  value: .claude/skills/sharp-edges/references/crypto-apis.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:8baddc83a1f964d6d8b15678d60a37c93029c18dc162bd7c00895e585ff1a825
+- kind: project-relative
+  target: claude
+  value: .claude/skills/sharp-edges/references/lang-c.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:d077d711c73749c924eae81c06018b14bbf1ec9b93d71723c472b43df5d7d5ae
+- kind: project-relative
+  target: claude
+  value: .claude/skills/sharp-edges/references/lang-csharp.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:8fa9e93d36c0e1397b7ca81307163370fc43cf700215b7c6d7aa1b09fdb91fb4
+- kind: project-relative
+  target: claude
+  value: .claude/skills/sharp-edges/references/lang-go.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:839c0e7b4e3fa2f3b37c651e926aa59d69d20bfef5e67f569eedacf11354844d
+- kind: project-relative
+  target: claude
+  value: .claude/skills/sharp-edges/references/lang-java.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:3b93b6049f7e0e356a1ffebc0b4642f3cef315d90be45b63e15c8c4814f9ebeb
+- kind: project-relative
+  target: claude
+  value: .claude/skills/sharp-edges/references/lang-javascript.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:cf72f55d31318666942a8d1d64340befc3c4e7223afc2ca196e6a776ffa4c895
+- kind: project-relative
+  target: claude
+  value: .claude/skills/sharp-edges/references/lang-kotlin.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:c891148c10a4941c3396416a10ac64512eb3a9e13ea5eeaec3902da4b51501dd
+- kind: project-relative
+  target: claude
+  value: .claude/skills/sharp-edges/references/lang-php.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:7960d9773874cf06c5b470a5ca3ab406d896e66b71e713d809bc1ecfcab63485
+- kind: project-relative
+  target: claude
+  value: .claude/skills/sharp-edges/references/lang-python.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:36543becc25b4e3f41eaedcab62e9b204657e6742b8ac95e405bcd040d33bf03
+- kind: project-relative
+  target: claude
+  value: .claude/skills/sharp-edges/references/lang-ruby.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:d9ba749caaccb8a3bb39e2199b2062c0957cf48739218ba8022d49be5cba2088
+- kind: project-relative
+  target: claude
+  value: .claude/skills/sharp-edges/references/lang-rust.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:3d14993ea70b2b2df3fc0f388cbd1631470895c27ccbd9d764296d1da8f5b6ee
+- kind: project-relative
+  target: claude
+  value: .claude/skills/sharp-edges/references/lang-swift.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:a64ab8692db0f3e43526088c63c7fdcb7354d1b24e6fe7ca759aea3260890e04
+- kind: project-relative
+  target: claude
+  value: .claude/skills/sharp-edges/references/language-specific.md
+  runtime: null
+  scope: project
+  owners:
+  - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  active_owner: trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+  content_hash: sha256:4522b4a37cfd7d3aa689209dfd4569f3b39074bd1f5987a36a6e819f501141b6
+- kind: project-relative
+  target: claude
+  value: .claude/skills/spec-precision
+  runtime: null
+  scope: project
+  owners:
+  - alex-oleshkevich/skills/spec-precision
+  active_owner: alex-oleshkevich/skills/spec-precision
+  content_hash: null
+- kind: project-relative
+  target: claude
+  value: .claude/skills/spec-precision/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - alex-oleshkevich/skills/spec-precision
+  active_owner: alex-oleshkevich/skills/spec-precision
+  content_hash: sha256:949a8960e17d760df6ec4c1a748eb0eb10626ead3e994b729bc709ab825fae3d
+- kind: project-relative
+  target: claude
+  value: .claude/skills/studio-ui
+  runtime: null
+  scope: project
+  owners:
+  - .
+  active_owner: .
+  content_hash: null
+- kind: project-relative
+  target: claude
+  value: .claude/skills/studio-ui/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - .
+  active_owner: .
+  content_hash: sha256:3e27378e9a361721398a6524bae209a81e2211821c4596b0265ad5a752acc75c
+- kind: project-relative
+  target: claude
+  value: .claude/skills/tokio-patterns
+  runtime: null
+  scope: project
+  owners:
+  - geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-patterns
+  active_owner: geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-patterns
+  content_hash: null
+- kind: project-relative
+  target: claude
+  value: .claude/skills/tokio-patterns/LICENSE
+  runtime: null
+  scope: project
+  owners:
+  - geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-patterns
+  active_owner: geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-patterns
+  content_hash: sha256:0c89a30af0416072e2a8a88d80207e7fa1b4b6171d7b47c6ae4cd3147e89e2e8
+- kind: project-relative
+  target: claude
+  value: .claude/skills/tokio-patterns/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-patterns
+  active_owner: geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-patterns
+  content_hash: sha256:13045f18ad616259f1912c0b0ec76854f5a8952286c899dade2b09e8c21d7866
+local_deployed_files:
+- .agents/skills/data-isolation
+- .agents/skills/data-isolation/SKILL.md
+- .agents/skills/live-testing
+- .agents/skills/live-testing/SKILL.md
+- .agents/skills/studio-ui
+- .agents/skills/studio-ui/SKILL.md
+- .claude/skills/data-isolation
+- .claude/skills/data-isolation/SKILL.md
+- .claude/skills/live-testing
+- .claude/skills/live-testing/SKILL.md
+- .claude/skills/studio-ui
+- .claude/skills/studio-ui/SKILL.md
+local_deployed_file_hashes:
+  .agents/skills/data-isolation/SKILL.md: sha256:cf48b8c3c1e2100c6f60766963623de73023118e4ec8015e41def2d80b965179
+  .agents/skills/live-testing/SKILL.md: sha256:91797be72f7455578c85191575066f658e0cee25a12d2d4376e961f73fc6a758
+  .agents/skills/studio-ui/SKILL.md: sha256:3e27378e9a361721398a6524bae209a81e2211821c4596b0265ad5a752acc75c
+  .claude/skills/data-isolation/SKILL.md: sha256:cf48b8c3c1e2100c6f60766963623de73023118e4ec8015e41def2d80b965179
+  .claude/skills/live-testing/SKILL.md: sha256:91797be72f7455578c85191575066f658e0cee25a12d2d4376e961f73fc6a758
+  .claude/skills/studio-ui/SKILL.md: sha256:3e27378e9a361721398a6524bae209a81e2211821c4596b0265ad5a752acc75c

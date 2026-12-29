@@ -1,0 +1,11 @@
+target/
+/data/
+node_modules/
+*.db
+*.db-wal
+*.db-shm
+/dogfood-output
+/.codegraph
+/.agents/skills
+/.claude/skills
+apm_modules/

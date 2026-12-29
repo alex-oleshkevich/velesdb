@@ -1,0 +1,20 @@
+name: velesdb
+version: 0.1.0
+targets:
+  - claude
+  - agent-skills
+dependencies:
+  apm:
+    # Work
+    - multica-ai/andrej-karpathy-skills/skills/karpathy-guidelines#2c606141936f1eeef17fa3043a72095b4765b9c2
+    - alex-oleshkevich/skills/spec-precision#c39c467babfd8a6555f38a8d538396c759506dd5
+    - alex-oleshkevich/skills/adversarial-review#c39c467babfd8a6555f38a8d538396c759506dd5
+    - alex-oleshkevich/skills/accept-work#c39c467babfd8a6555f38a8d538396c759506dd5
+    - vercel-labs/agent-browser/skill-data/dogfood#e461e8e92fc8b90d1952259f52b0351045ee6594
+
+    # Rust
+    - apollographql/skills/skills/rust-best-practices#7bb6475737811c4e20d6cee177d582b091ad44e0
+    - geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-patterns#0ab5ae1b22bf5b9f9c1a1c458304cb7b1bb1034a
+    - mohitmishra786/low-level-dev-skills/skills/rust/rust-security#92ded2dd7e5bd291ad798571dfca5b226b229a2c
+    - trailofbits/skills/plugins/rust-review/skills/rust-review#c8b882174a4a67ef0ff56ea9eb1f02fd62e764e5
+    - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges#c8b882174a4a67ef0ff56ea9eb1f02fd62e764e5

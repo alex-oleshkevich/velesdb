@@ -1,0 +1,234 @@
+use serde_json::{Value, json};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+const PASSWORD: &str = "long enough";
+
+struct Place {
+    dir: tempfile::TempDir,
+    servers: Vec<Child>,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        for s in &mut self.servers {
+            let _ = s.kill();
+            let _ = s.wait();
+        }
+        for d in std::fs::read_dir(self.path("panel/instances")).into_iter().flatten().flatten() {
+            if let Ok(pid) = std::fs::read_to_string(d.path().join("pid")) {
+                let _ = Command::new("kill").args(["-9", pid.trim()]).stderr(Stdio::null()).status();
+            }
+        }
+    }
+}
+
+impl Place {
+    fn new() -> Place {
+        let p = Place { dir: tempfile::tempdir().unwrap(), servers: vec![] };
+        std::fs::create_dir(p.path("work")).unwrap();
+        p
+    }
+    fn path(&self, p: &str) -> PathBuf {
+        self.dir.path().join(p)
+    }
+    fn command(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_velesdb"));
+        c.current_dir(self.path("work")).env("XDG_CONFIG_HOME", self.path("config"));
+        c
+    }
+    fn run(&self, args: &[&str], input: &str) -> (i32, String) {
+        let mut c = self
+            .command()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let o = c.wait_with_output().unwrap();
+        let code = o.status.code().unwrap_or(-1);
+        println!(
+            "$ velesdb {}\n{}{}[{code}]",
+            args.join(" "),
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        (code, String::from_utf8(o.stdout).unwrap())
+    }
+    fn ok(&self, args: &[&str], input: &str) -> String {
+        let (code, out) = self.run(args, input);
+        assert_eq!(code, 0, "{args:?}");
+        out
+    }
+    async fn serve(&mut self, args: &[&str], data: &str) -> String {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let data = self.path(data);
+        let data = data.to_str().unwrap();
+        self.ok(&["owner", "o@x.de", "--data", data], PASSWORD);
+        let listen = format!("127.0.0.1:{port}");
+        let none = self.path("none");
+        let c = self
+            .command()
+            .args(args)
+            .args(["--data", data, "--listen", &listen, "--migrations", none.to_str().unwrap()])
+            .spawn()
+            .unwrap();
+        self.servers.push(c);
+        let url = format!("http://localhost:{port}");
+        wait(&format!("{url}/health"), true).await;
+        url
+    }
+}
+
+async fn wait(url: &str, up: bool) {
+    for _ in 0..200 {
+        if reqwest::get(url).await.is_ok_and(|r| r.status().is_success()) == up {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{url} is not {}", if up { "up" } else { "down" });
+}
+
+fn append(file: &Path, text: &str) {
+    let old = std::fs::read_to_string(file).unwrap();
+    std::fs::write(file, format!("{old}\n{text}")).unwrap();
+}
+
+#[tokio::test]
+async fn a_project_from_the_command_line() {
+    let mut p = Place::new();
+    let url = p.serve(&["serve"], "data").await;
+    p.ok(&["init"], "");
+    assert_eq!(p.run(&["init"], "").0, 1);
+    assert_eq!(p.run(&["status"], "").0, 4, "nobody signed in yet");
+    assert_eq!(p.run(&["login", &url, "--email", "o@x.de"], "wrong").0, 1);
+    p.ok(&["login", &url, "--email", "o@x.de"], PASSWORD);
+    p.ok(&["status"], "");
+
+    let schema = p.path("work/schema.toml");
+    append(
+        &schema,
+        "[tables.visits.fields]\ntitle = { type = \"text\", required = true }\nhours = { type = \"int\" }\n[tables.visits.rules]\nread = \"auth.role == 'admin'\"\n",
+    );
+    assert_eq!(p.run(&["status"], "").0, 3);
+    p.ok(&["migration", "diff", "visits"], "");
+    p.ok(&["migration", "check"], "");
+    p.ok(&["migration", "apply"], "");
+    p.ok(&["status"], "");
+
+    std::fs::write(p.path("work/v.csv"), "title,hours\n\"a, b\",2\nc,3\n").unwrap();
+    p.ok(&["db", "import", "visits", "v.csv"], "");
+    p.ok(&["db", "seed", "--rows", "5"], "");
+    let rows: Value =
+        serde_json::from_str(&p.ok(&["--json", "db", "query", "select title, hours from visits where hours = 2"], ""))
+            .unwrap();
+    assert!(rows.as_array().unwrap().contains(&json!({ "title": "a, b", "hours": 2 })));
+
+    let test = "[[test]]\nname = \"visitors see nothing\"\ndo = \"read\"\ntable = \"visits\"\nrecord = { title = \"g\" }\nallow = false\n";
+    std::fs::write(p.path("work/rules/visits.test.toml"), test).unwrap();
+    p.ok(&["rules", "test"], "");
+    p.ok(&["rules", "sql"], "");
+
+    for what in ["ts", "client", "zod", "openapi", "rust", "go", "python", "kotlin", "swift", "dart"] {
+        p.ok(&["gen", what, "--out", what], "");
+        p.ok(&["gen", what, "--out", what, "--check"], "");
+    }
+    append(&schema, "[tables.extra.fields]\nname = { type = \"text\" }\n");
+    assert_eq!(p.run(&["gen", "ts", "--out", "ts", "--check"], "").0, 3);
+
+    p.ok(&["backup", "create"], "");
+    p.ok(&["backup", "check", "latest"], "");
+    let key = p.ok(&["backup", "key"], "");
+    let list: Value = serde_json::from_str(&p.ok(&["--json", "backup", "list"], "")).unwrap();
+    let (from, to) = (p.path("data/backups"), p.path("again"));
+    p.ok(
+        &[
+            "backup",
+            "restore",
+            list[0]["name"].as_str().unwrap(),
+            "--from",
+            from.to_str().unwrap(),
+            "--data",
+            to.to_str().unwrap(),
+        ],
+        &key,
+    );
+
+    let key = p.ok(&["key", "create", "k", "--can", "visits:read"], "");
+    let r = reqwest::Client::new().get(format!("{url}/api/visits")).bearer_auth(key.trim()).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+
+    p.ok(&["skill", "add"], "");
+    assert!(p.path("work/.agents/skills/velesdb/SKILL.md").exists());
+    let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } } });
+    let tools = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
+    let said = p.ok(&["mcp"], &format!("{hello}\n{tools}\n"));
+    let last: Value = serde_json::from_str(said.lines().last().unwrap()).unwrap();
+    assert!(last["result"]["tools"].as_array().unwrap().len() > 5);
+
+    std::fs::remove_dir_all(p.path("work/migrations")).unwrap();
+    std::fs::remove_file(&schema).unwrap();
+    p.ok(&["migration", "pull"], "");
+    p.ok(&["status"], "");
+    append(&schema, "[tables.extra.fields]\nname = { type = \"text\" }\n");
+    p.ok(&["migration", "pull"], "");
+    assert_eq!(p.run(&["status"], "").0, 3, "own changes stay");
+    p.ok(&["migration", "undo"], "");
+    p.ok(&["logout"], "");
+    assert_eq!(p.run(&["status"], "").0, 4);
+}
+
+#[tokio::test]
+async fn a_panel_makes_and_runs_instances() {
+    let mut p = Place::new();
+    let url = p.serve(&["panel", "serve"], "panel").await;
+    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let r = http
+        .post(format!("{url}/auth/sign-in"))
+        .json(&json!({ "email": "o@x.de", "password": PASSWORD }))
+        .send()
+        .await
+        .unwrap();
+    let token = r.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let call = async |method: &str, path: &str, body: Value| {
+        let r = http
+            .request(method.parse().unwrap(), format!("{url}{path}"))
+            .bearer_auth(&token)
+            .header("x-velesdb-admin", "1")
+            .json(&body);
+        let r = r.send().await.unwrap();
+        let (status, text) = (r.status().as_u16(), r.text().await.unwrap());
+        (status, serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)))
+    };
+    assert_eq!(call("POST", "/panel/instances", json!({ "name": "../x" })).await.0, 422);
+    let (status, made) = call("POST", "/panel/instances", json!({ "name": "shop" })).await;
+    assert_eq!(status, 200, "{made}");
+    let (id, at) = (made["id"].as_str().unwrap(), made["url"].as_str().unwrap());
+    wait(&format!("{at}/health"), true).await;
+    assert_eq!(call("POST", "/panel/instances", json!({ "name": "shop" })).await.0, 422);
+    let (_, l) = call("GET", "/panel/instances", json!({})).await;
+    assert_eq!(l["data"][0]["state"]["name"], "shop", "{l}");
+
+    let (_, open) = call("POST", &format!("/panel/instances/{id}/open"), json!({})).await;
+    let r = http.get(open["url"].as_str().unwrap()).send().await.unwrap();
+    assert_eq!((r.status().as_u16(), r.headers()["location"].to_str().unwrap()), (303, "/studio"));
+    let cookie = r.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    let r =
+        http.get(format!("{at}/auth/me")).header("cookie", cookie).header("x-velesdb-admin", "1").send().await.unwrap();
+    let me: Value = r.json().await.unwrap();
+    assert_eq!((&me["admin"], &me["sudo"]), (&json!("owner"), &json!(true)), "the first person may add a passkey");
+
+    assert_eq!(call("POST", &format!("/panel/instances/{id}/stop"), json!({})).await.0, 204);
+    wait(&format!("{at}/health"), false).await;
+    assert_eq!(call("POST", &format!("/panel/instances/{id}/start"), json!({})).await.0, 204);
+    wait(&format!("{at}/health"), true).await;
+    let (status, gone) = call("DELETE", &format!("/panel/instances/{id}"), json!({})).await;
+    assert_eq!(status, 200);
+    assert!(Path::new(gone["kept"].as_str().unwrap()).join("velesdb.db").exists(), "the data stays");
+    wait(&format!("{at}/health"), false).await;
+}

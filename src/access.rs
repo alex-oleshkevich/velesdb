@@ -1,0 +1,273 @@
+use crate::db::{Tx, Who};
+use crate::error::{Error, Result};
+use crate::expr::{self, Expr, Op};
+use crate::records::Scope;
+use crate::schema::{Action, Schema};
+use crate::sql::{Auth, AuthSrc, Base, Compiler, Dialect, Env, Params};
+use crate::value::Row;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value as Json, json};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verdict {
+    Never,
+    Some,
+    Always,
+}
+
+/// What a rule gives to a role without looking at rows. `None` is a visitor.
+pub fn verdict(s: &Schema, rule: Option<&str>, role: Option<&str>) -> Verdict {
+    match rule.map(expr::parse) {
+        Some(Ok(e)) => judge(s, &e, role),
+        _ => Verdict::Never,
+    }
+}
+
+fn judge(s: &Schema, e: &Expr, role: Option<&str>) -> Verdict {
+    use Verdict::{Always, Never, Some as Maybe};
+    let sure = |b: bool| if b { Always } else { Never };
+    let is_auth = |e: &Expr, n: &str| matches!(e, Expr::Path(p) if p.len() == 2 && p[0] == "auth" && p[1] == n);
+    let unknown = |e: &Expr| role.is_none() && matches!(e, Expr::Path(p) if p[0] == "auth");
+    match e {
+        Expr::Bool(b) => sure(*b),
+        Expr::Not(e) => match judge(s, e, role) {
+            // `!(null == x)` is unknown too, not true.
+            Never
+                if touches_auth(e) && role.is_none() && !matches!(**e, Expr::Bin(_, _, ref b) if **b == Expr::Null) =>
+            {
+                Never
+            }
+            Never => Always,
+            Always => Never,
+            Maybe => Maybe,
+        },
+        Expr::Bin(Op::And, a, b) => judge(s, a, role).min(judge(s, b, role)),
+        Expr::Bin(Op::Or, a, b) => judge(s, a, role).max(judge(s, b, role)),
+        Expr::Bin(op @ (Op::Eq | Op::Ne), a, b) => {
+            let (a, b) = if matches!(**a, Expr::Path(_)) { (a, b) } else { (b, a) };
+            match &**b {
+                Expr::Null if is_auth(a, "id") || is_auth(a, "role") => sure(role.is_none() == (*op == Op::Eq)),
+                Expr::Text(t) if is_auth(a, "role") => sure(role.is_some_and(|r| (r == t) == (*op == Op::Eq))),
+                _ if unknown(a) && **b != Expr::Null || unknown(b) => Never,
+                _ => Maybe,
+            }
+        }
+        Expr::Bin(Op::In, a, b) if is_auth(a, "role") => match &**b {
+            Expr::List(l) => sure(role.is_some_and(|r| l.contains(&Expr::Text(r.into())))),
+            _ => Maybe,
+        },
+        Expr::Bin(_, a, b) if unknown(a) || unknown(b) => Never,
+        Expr::Call(n, a) if n == "auth.can" => {
+            let can = role.and_then(|r| s.roles.get(r));
+            sure(matches!((can, a.first()), (Some(r), Some(Expr::Text(t))) if r.can.contains(t)))
+        }
+        Expr::Call(n, _) if n == "auth.sudo" && role.is_none() => Never,
+        _ => Maybe,
+    }
+}
+
+fn touches_auth(e: &Expr) -> bool {
+    e.mentions("auth")
+}
+
+/// Who may do what: every table, action and role.
+pub fn matrix(s: &Schema) -> Json {
+    let roles: Vec<Option<&str>> = std::iter::once(None).chain(s.roles.keys().map(|r| Some(r.as_str()))).collect();
+    let tables: Vec<Json> = s
+        .tables
+        .iter()
+        .map(|(tn, t)| {
+            let cells: Vec<Json> = roles
+                .iter()
+                .map(|r| {
+                    let of = |a| verdict(s, t.rules.get(a), *r);
+                    json!({ "role": r, "read": of(Action::Read), "create": of(Action::Create),
+                            "update": of(Action::Update), "delete": of(Action::Delete) })
+                })
+                .collect();
+            json!({ "table": tn, "roles": cells })
+        })
+        .collect();
+    json!({ "tables": tables })
+}
+
+/// Places where a role gets more than before. `open` marks what a visitor gets.
+pub fn wider(old: &Schema, new: &Schema) -> Vec<Json> {
+    let mut out = Vec::new();
+    for (tn, t) in &new.tables {
+        for a in Action::ALL {
+            let (was, now) = (old.tables.get(tn).and_then(|o| o.rules.get(a)), t.rules.get(a));
+            if was == now && old.roles == new.roles {
+                continue;
+            }
+            let roles = std::iter::once(None).chain(new.roles.keys().map(|r| Some(r.as_str())));
+            for r in roles {
+                let (x, y) = (verdict(old, was, r), verdict(new, now, r));
+                // A changed condition may let other rows through, so it counts as wider too.
+                if y > x || (y == Verdict::Some && x == y && was != now) {
+                    out.push(
+                        json!({ "table": tn, "action": a.name(), "role": r, "was": x, "now": y, "open": r.is_none() }),
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Suite {
+    #[serde(default)]
+    given: Vec<Given>,
+    test: Vec<Test>,
+}
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Given {
+    table: String,
+    row: Row,
+}
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Test {
+    name: String,
+    /// Fields of the person: id, role and own ones. Without it a visitor asks.
+    #[serde(rename = "as", default)]
+    who: Row,
+    #[serde(rename = "do")]
+    what: Action,
+    table: String,
+    record: Row,
+    next: Option<Row>,
+    allow: bool,
+}
+
+pub fn person(row: &Row) -> Auth {
+    let text = |k: &str| row.get(k).and_then(Json::as_str).map(str::to_string);
+    Auth {
+        id: text("id"),
+        role: text("role").unwrap_or_else(|| "user".into()),
+        user: row.clone(),
+        sudo_at: if row.get("sudo") == Some(&true.into()) { crate::value::now_ms() } else { 0 },
+    }
+}
+
+fn compile<'a>(
+    scope: &Scope<'a>,
+    table: &str,
+    e: &Expr,
+    who: &'a Auth,
+    old: &'a Row,
+    next: Option<&'a Row>,
+) -> std::result::Result<(String, Vec<crate::value::Val>), String> {
+    let mut params = Vec::new();
+    let mut c = Compiler {
+        schema: scope.schema,
+        dialect: scope.db.dialect(),
+        auth: AuthSrc::Values(who),
+        params: Params::Bound(&mut params),
+        bypass: false,
+        can: None,
+    };
+    let env = Env { table: table.into(), record: Some(Base::Row(old)), next: next.map(Base::Row), filter: false };
+    let sql = c.condition(e, &env)?;
+    let cast = if scope.db.dialect() == Dialect::Postgres { "::bool" } else { "" };
+    Ok((format!("select ({sql}){cast}"), params))
+}
+
+/// The value of a rule and of every part of it, so the part that refuses is visible.
+pub async fn explain(
+    scope: &Scope<'_>,
+    tx: &mut Tx,
+    table: &str,
+    e: &Expr,
+    who: &Auth,
+    old: &Row,
+    next: Option<&Row>,
+) -> Result<Json> {
+    let (sql, params) = compile(scope, table, e, who, old, next).map_err(Error::bad)?;
+    let v = tx.query(&sql, &params).await?.remove(0).remove(0);
+    let value = if v == crate::value::Val::Null { Json::Null } else { v.truthy().into() };
+    let mut parts = Vec::new();
+    match e {
+        Expr::Bin(Op::And | Op::Or, a, b) => {
+            for p in [a, b] {
+                parts.push(Box::pin(explain(scope, tx, table, p, who, old, next)).await?);
+            }
+        }
+        Expr::Not(p) => parts.push(Box::pin(explain(scope, tx, table, p, who, old, next)).await?),
+        _ => {}
+    }
+    Ok(json!({ "rule": e.to_string(), "value": value, "parts": parts }))
+}
+
+/// Runs tests of rules inside a transaction that leaves nothing behind.
+pub async fn run_tests(scope: &Scope<'_>, suite: &Suite) -> Result<Vec<Json>> {
+    let mut tx = scope.db.write(Who::Admin).await?;
+    let admin = Scope { person: None, ..*scope };
+    for g in &suite.given {
+        admin.create_in(&mut tx, &g.table, &g.row).await.map_err(|e| Error::bad(format!("given {}: {e}", g.table)))?;
+    }
+    let mut out = Vec::new();
+    for t in &suite.test {
+        let table = scope.table(&t.table)?;
+        let who = person(&t.who);
+        let allowed = match table.rules.get(t.what) {
+            None => false,
+            Some(rule) => {
+                let e = expr::parse(rule).map_err(|e| Error::bad(e.to_string()))?;
+                let merged: Option<Row> =
+                    t.next.as_ref().map(|n| t.record.clone().into_iter().chain(n.clone()).collect());
+                let both = e.mentions("next") || merged.is_none();
+                let mut ok = true;
+                let rounds: Vec<(&Row, Option<&Row>)> = match &merged {
+                    Some(n) if both => vec![(&t.record, Some(n))],
+                    Some(n) => vec![(&t.record, None), (n, None)],
+                    None => vec![(&t.record, (t.what == Action::Update).then_some(&t.record))],
+                };
+                for (old, next) in rounds {
+                    let (sql, params) = compile(scope, &t.table, &e, &who, old, next)
+                        .map_err(|e| Error::bad(format!("{}: {e}", t.name)))?;
+                    ok &= tx.query(&sql, &params).await?[0][0].truthy();
+                }
+                ok
+            }
+        };
+        out.push(json!({ "name": t.name, "ok": allowed == t.allow, "allowed": allowed }));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verdicts() {
+        let mut s = Schema::base();
+        s.roles.get_mut("admin").unwrap().can = vec!["x".into()];
+        let v = |r: &str| {
+            (verdict(&s, Some(r), None), verdict(&s, Some(r), Some("user")), verdict(&s, Some(r), Some("admin")))
+        };
+        use Verdict::{Always, Never, Some as Maybe};
+        assert_eq!(v("true"), (Always, Always, Always));
+        assert_eq!(v("record.owner == auth.id"), (Never, Maybe, Maybe));
+        assert_eq!(v("auth.id != null"), (Never, Always, Always));
+        assert_eq!(v("auth.role == \"admin\" || record.owner == auth.id"), (Never, Maybe, Always));
+        assert_eq!(v("auth.can(\"x\")"), (Never, Never, Always));
+        assert_eq!(v("record.public == true"), (Maybe, Maybe, Maybe));
+        assert_eq!(v("auth.id == null"), (Always, Never, Never));
+    }
+
+    #[test]
+    fn opening_is_noticed() {
+        let old = Schema::base();
+        let mut new = old.clone();
+        new.tables.get_mut("users").unwrap().rules.read = Some("true".into());
+        let w = wider(&old, &new);
+        assert!(w.iter().any(|w| w["open"] == true && w["now"] == "always"));
+        assert!(wider(&new, &old).iter().all(|w| w["now"] != "always"));
+    }
+}

@@ -1,0 +1,666 @@
+use crate::sql::{Auth, Dialect};
+use crate::value::{Row, Val};
+use serde_json::Value as Json;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+use tokio::task::block_in_place;
+use tokio_postgres::config::{Host, SslMode};
+use tokio_postgres::types::{ToSql, Type};
+
+#[derive(Debug, thiserror::Error)]
+pub enum DbError {
+    #[error("this value is already taken")]
+    Unique(String),
+    #[error("a linked row does not exist or is still in use")]
+    Link,
+    #[error("not allowed")]
+    Denied,
+    #[error("the query took too long")]
+    Timeout,
+    #[error("{0}")]
+    Other(String),
+}
+
+pub type Result<T> = std::result::Result<T, DbError>;
+
+impl From<rusqlite::Error> for DbError {
+    fn from(e: rusqlite::Error) -> Self {
+        if let rusqlite::Error::SqliteFailure(c, msg) = &e {
+            return match c.extended_code.get() {
+                1555 | 2067 => DbError::Unique(msg.clone().unwrap_or_default()),
+                787 | 1811 => DbError::Link,
+                9 => DbError::Timeout,
+                _ => DbError::Other(e.to_string()),
+            };
+        }
+        DbError::Other(e.to_string())
+    }
+}
+
+impl From<tokio_postgres::Error> for DbError {
+    fn from(e: tokio_postgres::Error) -> Self {
+        let Some(d) = e.as_db_error() else { return DbError::Other(e.to_string()) };
+        match d.code().code() {
+            "23505" => DbError::Unique(d.detail().unwrap_or_default().to_string()),
+            "23503" | "23001" => DbError::Link,
+            "42501" => DbError::Denied,
+            "57014" => DbError::Timeout,
+            c => DbError::Other(format!("{} ({c})", d.message())),
+        }
+    }
+}
+
+impl From<deadpool_postgres::PoolError> for DbError {
+    fn from(e: deadpool_postgres::PoolError) -> Self {
+        DbError::Other(format!("Postgres does not answer: {e}"))
+    }
+}
+
+#[derive(Clone)]
+pub enum Db {
+    Sqlite(Arc<Lite>),
+    Postgres(Arc<Pg>),
+}
+
+pub struct Lite {
+    writer: Arc<Mutex<rusqlite::Connection>>,
+    readers: Readers,
+    /// Apart from `readers`: a statement the server prepared would skip the checks of written SQL.
+    written: Readers,
+}
+
+struct Readers {
+    list: Arc<StdMutex<Vec<rusqlite::Connection>>>,
+    free: Arc<Semaphore>,
+}
+
+impl Readers {
+    fn open(path: &Path, mode: Mode) -> rusqlite::Result<Readers> {
+        let list = (0..READERS).map(|_| open_lite(path, mode)).collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Readers { list: Arc::new(StdMutex::new(list)), free: Arc::new(Semaphore::new(READERS)) })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Write,
+    Read,
+    Written,
+}
+
+/// Tables of the server that written SQL may read. The others hold password hashes, sessions and secrets.
+pub const OPEN: [&str; 5] = ["_audit", "_events", "_files", "_logs", "_track"];
+
+pub struct Pg {
+    pub admin: deadpool_postgres::Pool,
+    app: StdMutex<Option<deadpool_postgres::Pool>>,
+    reader: StdMutex<Option<deadpool_postgres::Pool>>,
+    pub url: String,
+    pub app_role: String,
+}
+
+/// On whose behalf a transaction runs. On Postgres a person goes through a login that policies bind.
+#[derive(Clone, Copy)]
+pub enum Who<'a> {
+    Admin,
+    /// SQL a developer wrote. On Postgres it has a login that can only select: a read-only transaction of
+    /// a superuser still runs programs with `copy to program`.
+    Reader,
+    Person(&'a Auth),
+}
+
+pub const OWNER: &str = "owner";
+
+pub fn reader_of(app_role: &str) -> String {
+    format!("{}_read", app_role.strip_suffix("_app").unwrap_or(app_role))
+}
+
+pub fn owner_mark(secret: &[u8]) -> String {
+    crate::crypto::derive_hex(secret, "owner")
+}
+
+pub fn same_owner(mark: &str, secret: &[u8]) -> anyhow::Result<()> {
+    anyhow::ensure!(mark == owner_mark(secret), "this database belongs to a project with another secret.key");
+    Ok(())
+}
+
+const READERS: usize = 8;
+const QUERY_LIMIT: Duration = Duration::from_secs(30);
+
+fn open_lite(path: &Path, mode: Mode) -> rusqlite::Result<rusqlite::Connection> {
+    let mut c = rusqlite::Connection::open(path)?;
+    c.execute_batch(&format!(
+        "pragma journal_mode=wal; pragma synchronous=full; pragma busy_timeout=5000; pragma foreign_keys=on;
+         pragma trusted_schema=off; pragma cache_size=-16000; pragma query_only={};",
+        (mode != Mode::Write) as u8
+    ))?;
+    crate::geo::register(&c)?;
+    if mode != Mode::Write {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        // SQL of a developer runs here too, and a pragma would turn writing on.
+        c.authorizer(Some(move |a: AuthContext<'_>| match a.action {
+            AuthAction::Pragma { .. } | AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
+            AuthAction::Read { table_name: t, .. }
+                if mode == Mode::Written && t.starts_with('_') && !OPEN.contains(&t) =>
+            {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }))?;
+    }
+    Ok(c)
+}
+
+impl Db {
+    pub async fn open(url: &str, secret: &[u8]) -> anyhow::Result<Db> {
+        if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+            let admin = pool(url, None)?;
+            let name: String = admin.get().await?.query_one("select current_database()::text", &[]).await?.get(0);
+            let app_role = format!("{}_app", name.chars().take(50).collect::<String>());
+            let pg = Pg { admin, app: StdMutex::new(None), reader: StdMutex::new(None), url: url.into(), app_role };
+            pg.prepare(secret).await?;
+            return Ok(Db::Postgres(Arc::new(pg)));
+        }
+        let path = PathBuf::from(url);
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let writer = open_lite(&path, Mode::Write)?;
+        Ok(Db::Sqlite(Arc::new(Lite {
+            writer: Arc::new(Mutex::new(writer)),
+            readers: Readers::open(&path, Mode::Read)?,
+            written: Readers::open(&path, Mode::Written)?,
+        })))
+    }
+
+    pub fn dialect(&self) -> Dialect {
+        match self {
+            Db::Sqlite(_) => Dialect::Sqlite,
+            Db::Postgres(_) => Dialect::Postgres,
+        }
+    }
+
+    pub async fn read(&self, who: Who<'_>) -> Result<Tx> {
+        match self {
+            Db::Sqlite(l) => {
+                let from = if matches!(who, Who::Reader) { &l.written } else { &l.readers };
+                let permit = from.free.clone().acquire_owned().await.expect("never closed");
+                let conn = from.list.lock().expect("not poisoned").pop().expect("a permit means a free reader");
+                let mut tx = Tx::Read { conn: Some(conn), home: from.list.clone(), _permit: permit };
+                tx.batch("begin").await?;
+                Ok(tx)
+            }
+            Db::Postgres(p) => p.begin(who, "begin isolation level repeatable read read only").await,
+        }
+    }
+
+    pub async fn write(&self, who: Who<'_>) -> Result<Tx> {
+        match self {
+            Db::Sqlite(l) => {
+                let mut tx = Tx::Write { conn: l.writer.clone().lock_owned().await, open: false };
+                tx.batch("begin immediate").await?;
+                if let Tx::Write { open, .. } = &mut tx {
+                    *open = true;
+                }
+                Ok(tx)
+            }
+            Db::Postgres(p) => p.begin(who, "begin").await,
+        }
+    }
+
+    /// Runs one administrator query outside of any other transaction.
+    pub async fn admin(&self, sql: &str, params: &[Val]) -> Result<Vec<Vec<Val>>> {
+        let mut tx = self.write(Who::Admin).await?;
+        let rows = tx.query(sql, params).await?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    pub async fn admin_read(&self, sql: &str, params: &[Val]) -> Result<Vec<Vec<Val>>> {
+        self.read(Who::Admin).await?.query(sql, params).await
+    }
+}
+
+/// Another machine is reached only by TLS, unless the address says `sslmode=disable`.
+fn ssl_mode(cfg: &tokio_postgres::Config) -> SslMode {
+    let near = |h: &Host| match h {
+        Host::Tcp(h) => h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback()),
+        Host::Unix(_) => true,
+    };
+    let local = cfg.get_hosts().iter().all(near) && cfg.get_hostaddrs().iter().all(std::net::IpAddr::is_loopback);
+    match cfg.get_ssl_mode() {
+        SslMode::Prefer if local => SslMode::Disable,
+        SslMode::Prefer => SslMode::Require,
+        m => m,
+    }
+}
+
+/// Trusts what the system trusts. `SSL_CERT_FILE` names the own authority of a cloud database.
+fn tls() -> anyhow::Result<tokio_postgres_rustls::MakeRustlsConnect> {
+    let mut roots = rustls::RootCertStore::empty();
+    let found = rustls_native_certs::load_native_certs();
+    roots.add_parsable_certificates(found.certs);
+    anyhow::ensure!(!roots.is_empty(), "the system has no trusted certificates: {:?}", found.errors);
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let c = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?;
+    Ok(tokio_postgres_rustls::MakeRustlsConnect::new(c.with_root_certificates(roots).with_no_client_auth()))
+}
+
+fn pool(url: &str, login: Option<(&str, &str)>) -> anyhow::Result<deadpool_postgres::Pool> {
+    let mut cfg: tokio_postgres::Config = url.parse()?;
+    if let Some((user, password)) = login {
+        cfg.user(user).password(password);
+    }
+    cfg.application_name("velesdb");
+    let mode = ssl_mode(&cfg);
+    cfg.ssl_mode(mode);
+    let m = if mode == SslMode::Disable {
+        deadpool_postgres::Manager::new(cfg, tokio_postgres::NoTls)
+    } else {
+        deadpool_postgres::Manager::new(cfg, tls()?)
+    };
+    Ok(deadpool_postgres::Pool::builder(m)
+        .max_size(16)
+        .runtime(deadpool_postgres::Runtime::Tokio1)
+        .wait_timeout(Some(Duration::from_secs(10)))
+        .build()?)
+}
+
+impl Pg {
+    /// Makes the login that serves people: it owns nothing and cannot skip row policies.
+    async fn prepare(&self, secret: &[u8]) -> anyhow::Result<()> {
+        let c = self.admin.get().await?;
+        // Before the password of the login changes: another server may be using it.
+        if c.query_one("select to_regclass('public._state') is not null", &[]).await?.get(0) {
+            let r = c.query_opt("select value from public._state where key = $1", &[&OWNER]).await?;
+            if let Some(r) = r {
+                same_owner(&r.get::<_, String>(0), secret)?;
+            }
+        }
+        let reader = reader_of(&self.app_role);
+        for (name, purpose, to) in
+            [(&self.app_role, "postgres-app-login", &self.app), (&reader, "postgres-read-login", &self.reader)]
+        {
+            let password = crate::crypto::derive_hex(secret, purpose);
+            let role = crate::sql::ident(name);
+            let known = c.query_opt("select 1 from pg_roles where rolname = $1", &[name]).await?.is_some();
+            let verb = if known { "alter" } else { "create" };
+            c.batch_execute(&format!("{verb} role {role} login nosuperuser noinherit password '{password}'")).await?;
+            c.batch_execute(&format!(
+                "create schema if not exists velesdb; grant usage on schema velesdb, public to {role}"
+            ))
+            .await?;
+            *to.lock().expect("not poisoned") = Some(pool(&self.url, Some((name, &password)))?);
+        }
+        c.batch_execute("revoke create on schema public from public").await?;
+        Ok(())
+    }
+
+    async fn begin(&self, who: Who<'_>, start: &str) -> Result<Tx> {
+        let conn = match who {
+            Who::Admin => self.admin.get().await?,
+            Who::Person(_) | Who::Reader => {
+                let from = if matches!(who, Who::Reader) { &self.reader } else { &self.app };
+                let pool = from.lock().expect("not poisoned").clone().expect("made at start");
+                pool.get().await?
+            }
+        };
+        let mut tx = Tx::Pg { conn: Some(conn) };
+        tx.batch(&format!(
+            "{start}; set local statement_timeout = '30s'; set local search_path = public; set local timezone = 'UTC'"
+        ))
+        .await?;
+        if let Who::Person(a) = who {
+            let mut claims = a.user.clone();
+            claims.insert("id".into(), a.id.clone().into());
+            claims.insert("role".into(), if a.id.is_some() { a.role.clone().into() } else { Json::Null });
+            claims.insert("sudo".into(), a.sudo_at.into());
+            let claims = Json::Object(claims).to_string();
+            tx.query("select set_config('velesdb.auth', $1, true)", &[claims.into()]).await?;
+        }
+        Ok(tx)
+    }
+}
+
+/// A transaction. Dropped without `commit`, it leaves nothing behind.
+pub enum Tx {
+    Read {
+        conn: Option<rusqlite::Connection>,
+        home: Arc<StdMutex<Vec<rusqlite::Connection>>>,
+        _permit: OwnedSemaphorePermit,
+    },
+    Write {
+        conn: OwnedMutexGuard<rusqlite::Connection>,
+        open: bool,
+    },
+    Pg {
+        conn: Option<deadpool_postgres::Object>,
+    },
+}
+
+impl Drop for Tx {
+    fn drop(&mut self) {
+        match self {
+            Tx::Read { conn, home, .. } => {
+                if let Some(c) = conn.take() {
+                    let _ = c.execute_batch("rollback");
+                    home.lock().expect("not poisoned").push(c);
+                }
+            }
+            Tx::Write { conn, open } => {
+                if *open {
+                    let _ = conn.execute_batch("rollback");
+                }
+                let _ = conn.execute_batch("pragma foreign_keys=on");
+            }
+            Tx::Pg { conn } => {
+                // The transaction is still open: it ends first, and only then the connection goes back to the pool.
+                let Some(c) = conn.take() else { return };
+                match tokio::runtime::Handle::try_current() {
+                    Ok(h) => drop(h.spawn(async move {
+                        if c.batch_execute("rollback").await.is_err() {
+                            drop(deadpool_postgres::Object::take(c));
+                        }
+                    })),
+                    Err(_) => drop(deadpool_postgres::Object::take(c)),
+                }
+            }
+        }
+    }
+}
+
+/// `$1` is a named parameter for SQLite, `?1` is a numbered one.
+fn numbered(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut quote = None;
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '$' && chars.peek().is_some_and(char::is_ascii_digit) => {
+                out.push('?');
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}
+
+impl rusqlite::ToSql for Val {
+    fn to_sql(&self, a: rusqlite::types::Assign) -> rusqlite::Result<()> {
+        match self {
+            Val::Null => a.assign_null(),
+            Val::Bool(b) => a.assign_int(i64::from(*b)),
+            Val::Int(n) => a.assign_int(*n),
+            Val::Float(n) => a.assign_real(*n),
+            Val::Text(s) => a.assign_transient_text(s),
+        }
+    }
+}
+
+pub struct Answer {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Val>>,
+}
+
+fn lite_query(c: &mut rusqlite::Connection, sql: &str, params: &[Val], limit: usize) -> Result<Answer> {
+    let until = Instant::now() + QUERY_LIMIT;
+    c.progress_handler(10_000, Some(move || Instant::now() > until))?;
+    let out = (|c: &rusqlite::Connection| {
+        let mut st = c.prepare_cached(&numbered(sql))?;
+        let columns: Vec<String> = st.column_names().map(ToString::to_string).collect();
+        let mut rows = st.query(rusqlite::params_from_iter(params))?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            if out.len() == limit {
+                break;
+            }
+            let row = (0..columns.len()).map(|k| {
+                use rusqlite::types::ValueRef;
+                Ok(match r.get_ref(k)? {
+                    ValueRef::Null => Val::Null,
+                    ValueRef::Integer(n) => Val::Int(n),
+                    ValueRef::Real(n) => Val::Float(n),
+                    ValueRef::Text(t) => Val::Text(String::from_utf8_lossy(t).into_owned()),
+                    ValueRef::Blob(b) => Val::Text(format!("{} bytes", b.len())),
+                })
+            });
+            out.push(row.collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+        Ok(Answer { columns, rows: out })
+    })(c);
+    c.progress_handler(0, None::<fn() -> bool>)?;
+    out
+}
+
+/// Types only written SQL gives, as text. The server itself asks for text.
+struct AsText(String);
+
+impl<'a> tokio_postgres::types::FromSql<'a> for AsText {
+    fn from_sql(t: &Type, b: &'a [u8]) -> std::result::Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        const Y2000_MS: i64 = 946_684_800_000;
+        Ok(AsText(match *t {
+            Type::TIMESTAMPTZ | Type::TIMESTAMP => match i64::from_be_bytes(b.try_into()?) {
+                i64::MAX => "infinity".into(),
+                i64::MIN => "-infinity".into(),
+                n => crate::value::iso(n.div_euclid(1000) + Y2000_MS),
+            },
+            Type::DATE => {
+                let days = i64::from(i32::from_be_bytes(b.try_into()?));
+                crate::value::iso(days * 86_400_000 + Y2000_MS).chars().take(10).collect()
+            }
+            Type::NUMERIC => numeric(b).ok_or("a broken number")?,
+            Type::JSONB => std::str::from_utf8(b.get(1..).ok_or("empty json")?)?.into(),
+            Type::UUID => uuid::Uuid::from_slice(b)?.to_string(),
+            Type::XID8 => u64::from_be_bytes(b.try_into()?).to_string(),
+            _ => std::str::from_utf8(b)?.into(),
+        }))
+    }
+    fn accepts(t: &Type) -> bool {
+        matches!(
+            *t,
+            Type::TIMESTAMPTZ
+                | Type::TIMESTAMP
+                | Type::DATE
+                | Type::NUMERIC
+                | Type::JSONB
+                | Type::JSON
+                | Type::UUID
+                | Type::XID8
+        )
+    }
+}
+
+/// Digits of a numeric come in groups of four, `weight` is the place of the first group.
+fn numeric(b: &[u8]) -> Option<String> {
+    let part = |k: usize| Some(i16::from_be_bytes(b.get(k * 2..k * 2 + 2)?.try_into().ok()?));
+    let (n, weight, sign, scale) = (part(0)?, part(1)?, part(2)? as u16, usize::try_from(part(3)?).ok()?);
+    match sign {
+        0xC000 => return Some("NaN".into()),
+        0xD000 => return Some("Infinity".into()),
+        0xF000 => return Some("-Infinity".into()),
+        _ => {}
+    }
+    let group = |k: i16| if (0..n).contains(&k) { part(4 + usize::try_from(k).ok()?) } else { Some(0) };
+    let mut whole = String::new();
+    for k in 0..=weight.max(0) {
+        whole += &format!("{:04}", if weight < 0 { 0 } else { group(k)? });
+    }
+    let mut rest = String::new();
+    let mut k = weight + 1;
+    while rest.len() < scale {
+        rest += &format!("{:04}", group(k)?);
+        k += 1;
+    }
+    rest.truncate(scale);
+    let whole = whole.trim_start_matches('0');
+    let whole = if whole.is_empty() { "0" } else { whole };
+    let dot = if scale > 0 { "." } else { "" };
+    Some(format!("{}{whole}{dot}{rest}", if sign == 0x4000 { "-" } else { "" }))
+}
+
+fn pg_val(r: &tokio_postgres::Row, k: usize) -> Result<Val> {
+    let t = r.columns()[k].type_();
+    Ok(match *t {
+        Type::BOOL => r.try_get::<_, Option<bool>>(k)?.into(),
+        Type::INT8 => r.try_get::<_, Option<i64>>(k)?.into(),
+        Type::INT4 => r.try_get::<_, Option<i32>>(k)?.map(i64::from).into(),
+        Type::INT2 => r.try_get::<_, Option<i16>>(k)?.map(i64::from).into(),
+        Type::FLOAT8 => r.try_get::<_, Option<f64>>(k)?.map_or(Val::Null, Val::Float),
+        Type::FLOAT4 => r.try_get::<_, Option<f32>>(k)?.map_or(Val::Null, |n| Val::Float(n.into())),
+        Type::TEXT | Type::VARCHAR | Type::NAME | Type::BPCHAR | Type::UNKNOWN => {
+            r.try_get::<_, Option<String>>(k)?.into()
+        }
+        Type::VOID => Val::Null,
+        ref t if <AsText as tokio_postgres::types::FromSql>::accepts(t) => {
+            r.try_get::<_, Option<AsText>>(k)?.map(|t| t.0).into()
+        }
+        _ => return Err(DbError::Other(format!("column {} has type {t}, cast it to text", r.columns()[k].name()))),
+    })
+}
+
+impl Tx {
+    pub async fn query(&mut self, sql: &str, params: &[Val]) -> Result<Vec<Vec<Val>>> {
+        Ok(self.answer(sql, params, usize::MAX).await?.rows)
+    }
+
+    pub async fn answer(&mut self, sql: &str, params: &[Val], limit: usize) -> Result<Answer> {
+        match self {
+            Tx::Read { conn, .. } => block_in_place(|| lite_query(conn.as_mut().expect("open"), sql, params, limit)),
+            Tx::Write { conn, .. } => block_in_place(|| lite_query(conn, sql, params, limit)),
+            Tx::Pg { conn } => {
+                let c = conn.as_ref().expect("open");
+                let typed: Vec<(&(dyn ToSql + Sync), Type)> = params
+                    .iter()
+                    .map(|v| match v {
+                        // An unknown type is worked out from the place of the parameter, text would not fit a number.
+                        Val::Null => (&None::<String> as &(dyn ToSql + Sync), Type::UNKNOWN),
+                        Val::Bool(b) => (b as _, Type::BOOL),
+                        Val::Int(n) => (n as _, Type::INT8),
+                        Val::Float(n) => (n as _, Type::FLOAT8),
+                        Val::Text(s) => (s as _, Type::TEXT),
+                    })
+                    .collect();
+                let rows = c.query_typed(sql, &typed).await?;
+                let columns = rows
+                    .first()
+                    .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
+                    .unwrap_or_default();
+                let rows = rows
+                    .iter()
+                    .take(limit)
+                    .map(|r| (0..r.len()).map(|k| pg_val(r, k)).collect())
+                    .collect::<Result<Vec<Vec<Val>>>>()?;
+                Ok(Answer { columns, rows })
+            }
+        }
+    }
+
+    pub async fn batch(&mut self, sql: &str) -> Result<()> {
+        match self {
+            Tx::Read { conn, .. } => block_in_place(|| Ok(conn.as_ref().expect("open").execute_batch(sql)?)),
+            Tx::Write { conn, .. } => block_in_place(|| Ok(conn.execute_batch(sql)?)),
+            Tx::Pg { conn } => Ok(conn.as_ref().expect("open").batch_execute(sql).await?),
+        }
+    }
+
+    /// SQL of a person inside a migration. It may not end the transaction or change the connection: a trial would stay.
+    pub async fn raw(&mut self, sql: &str) -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        match self {
+            Tx::Write { conn, .. } => block_in_place(|| {
+                conn.authorizer(Some(|a: AuthContext<'_>| match a.action {
+                    AuthAction::Transaction { .. }
+                    | AuthAction::Savepoint { .. }
+                    | AuthAction::Pragma { .. }
+                    | AuthAction::Attach { .. }
+                    | AuthAction::Detach { .. } => Authorization::Deny,
+                    _ => Authorization::Allow,
+                }))?;
+                let done = conn.execute_batch(sql);
+                conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+                Ok(done?)
+            }),
+            // Postgres refuses `commit` inside of `execute`.
+            Tx::Pg { .. } => {
+                let t = crate::crypto::hex(&crate::crypto::random::<8>());
+                self.batch(&format!("do $a{t}$ begin execute $b{t}${sql}$b{t}$; end $a{t}$")).await
+            }
+            Tx::Read { .. } => self.batch(sql).await,
+        }
+    }
+
+    /// Link checks of SQLite are switched outside of a transaction, so this one starts again. It ends with the checks on.
+    pub async fn without_links(&mut self) -> Result<()> {
+        if let Tx::Write { .. } = self {
+            self.batch("commit; pragma foreign_keys=off; begin immediate").await?;
+        }
+        Ok(())
+    }
+
+    pub async fn commit(mut self) -> Result<()> {
+        self.batch("commit").await?;
+        match &mut self {
+            Tx::Write { open, .. } => *open = false,
+            Tx::Pg { conn } => drop(conn.take()),
+            Tx::Read { .. } => {}
+        }
+        Ok(())
+    }
+
+    pub fn dialect(&self) -> Dialect {
+        if matches!(self, Tx::Pg { .. }) { Dialect::Postgres } else { Dialect::Sqlite }
+    }
+}
+
+pub fn json_of(v: Val) -> Json {
+    match v {
+        Val::Null => Json::Null,
+        Val::Bool(b) => b.into(),
+        Val::Int(n) => n.into(),
+        Val::Float(n) => n.into(),
+        Val::Text(s) => s.into(),
+    }
+}
+
+pub fn row_of(columns: &[String], vals: Vec<Val>) -> Row {
+    columns.iter().cloned().zip(vals.into_iter().map(json_of)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_this_machine_is_reached_without_tls() {
+        let mode = |u: &str| ssl_mode(&u.parse().unwrap());
+        assert_eq!(mode("postgres://a@127.0.0.1/x"), SslMode::Disable);
+        assert_eq!(mode("postgres://a@localhost/x"), SslMode::Disable);
+        assert_eq!(mode("postgres://a@localhost/x?sslmode=require"), SslMode::Require);
+        assert_eq!(mode("postgres://a@db.example.com/x"), SslMode::Require);
+        assert_eq!(mode("postgres://a@127.0.0.1,db.example.com/x"), SslMode::Require);
+        assert_eq!(mode("postgres://a@localhost/x?hostaddr=10.0.0.1"), SslMode::Require);
+        assert_eq!(mode("postgres://a@db/x?sslmode=disable"), SslMode::Disable);
+        assert!(tls().is_ok());
+    }
+
+    #[test]
+    fn numbers_of_postgres() {
+        let n = |p: &[i16]| numeric(&p.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<_>>()).unwrap();
+        assert_eq!(n(&[2, 0, 0, 2, 185, 5000]), "185.50");
+        assert_eq!(n(&[1, 1, 0, 0, 3]), "30000");
+        assert_eq!(n(&[1, -1, 0x4000, 4, 12]), "-0.0012");
+        assert_eq!(n(&[1, -2, 0, 6, 1200]), "0.000012");
+        assert_eq!(n(&[0, 0, 0, 2]), "0.00");
+    }
+
+    #[test]
+    fn parameters_inside_quotes_are_left_alone() {
+        assert_eq!(numbered(r#"select '$1', "$2", $3 || '''$4'"#), r#"select '$1', "$2", ?3 || '''$4'"#);
+    }
+}

@@ -2,4 +2,29 @@
 
 # velesdb
 
-Created in [T3 Code](https://t3.codes).
+Сервер для приложений в одном файле: база (SQLite или Postgres), API с правилами доступа, вход, файлы, письма, события, функции на WASM, аналитика и студия.
+
+```
+velesdb init                      schema.toml, migrations/, rules/
+velesdb dev                       сервер с тестовыми сервисами на http://localhost:8090/studio
+velesdb migration diff first      записать миграцию из schema.toml
+velesdb migration apply
+velesdb migration pull            забрать в папку то, что применили в студии
+velesdb gen ts --out types.ts
+velesdb gen client --out client.ts
+velesdb panel serve               панель команды: создать инстансы и открыть их студию
+```
+
+При первом запуске в терминале сервер печатает ссылку для создания владельца. Когда вывод уходит в журнал, ссылки там нет: владельца создаёт `velesdb owner <email>`.
+
+- [Что построено и чего нет](docs/status.md)
+- [План](docs/plan.md), [все функции](docs/features.md), [сравнение с Supabase](docs/compare-supabase.md)
+- [Для агентов](skill/SKILL.md)
+
+## Разработка
+
+```
+cargo test
+VELESDB_TEST_PG=postgres://postgres:t@127.0.0.1:5432/postgres cargo test     то же ещё и на Postgres
+node studio/icons.mjs <папка lucide-react>                                   пересобрать studio/icons.svg
+```

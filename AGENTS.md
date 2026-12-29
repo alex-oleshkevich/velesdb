@@ -1,0 +1,40 @@
+# velesdb
+
+A backend server in one Rust binary, an alternative to PocketBase and Supabase: SQLite or Postgres, an API with access rules, sign-in, files, mail, events, WASM functions, analytics, backups, an admin studio, and a panel that runs instances for a team.
+
+| Read | When |
+|---|---|
+| `docs/status.md` | First, always: what is built, what is absent on purpose, where the code differs from the plan |
+| `docs/plan.md`, `docs/features.md` | Before a new feature: the intent and the decisions |
+| `skill/` | Before a change to the API, rules or migrations: this is the public skill for agents that use velesdb, keep it true |
+| `dogfood-output/report.md` | Before you report a problem: the ones already found |
+
+Load `karpathy-guidelines` before you change code, and also:
+
+| Skill | When |
+|---|---|
+| `data-isolation` | Anything that reads, returns, stores, logs or streams data |
+| `studio-ui` | Anything in `studio/` |
+| `live-testing` | You run the server, and before you say that something works |
+
+## Decided
+
+- One project is one instance. There are no tenants.
+- Mail, SMS, push, webhooks, S3, sign-in providers and models are a trait and a test implementation. Real connections wait for the user.
+- The studio is plain JavaScript without a build step, and it ships inside the binary.
+- Rules are the same on both databases. Postgres turns them into row level security; on SQLite the server adds them to every query.
+
+## Work
+
+- `just` lists the commands. `cargo` on this machine is a queue for all agents: wait for your slot. Collect changes and build once.
+- `rustfmt` and `node --check` need no slot.
+- Test on SQLite and Postgres. The macro `both!` in `src/tests.rs` runs a case on both. A security fix gets a test that fails without it.
+- Other agents share this checkout. Keep their changes, and give your servers, ports, databases and containers your own names.
+- Commit and push only when the user asks.
+- Write a comment only for a fact the code cannot show, in one line: a vendor quirk, an order that matters, a security reason. Help texts of the command line stay.
+- Code, commits, this file and skills are in English. `README.md` and `docs/` are in Russian.
+- When a change makes `docs/status.md` or `skill/` false, correct it in the same change.
+
+## Skills
+
+Outside skills are pinned in `apm.yml`, ours live in `.apm/skills/`. Edit there, then run `just install-skills`: `.claude/skills` and `.agents/skills` are generated.

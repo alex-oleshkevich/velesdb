@@ -1,0 +1,259 @@
+use crate::app::App;
+use crate::db::{Db, Tx, Who};
+use crate::error::{Error, Result};
+use crate::expr;
+use crate::records::Scope;
+use crate::schema::{Action, Schema};
+use crate::sql::{Auth, AuthSrc, Base, Compiler, Dialect, Env, Params};
+use crate::value::{Row, Val};
+use serde::Serialize;
+use serde_json::{Value as Json, json};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// A change of a row, in the order it was committed.
+#[derive(Debug, Clone, Serialize)]
+pub struct Event {
+    /// Where to continue from: number of the transaction and of the event.
+    pub at: (i64, i64),
+    pub table: String,
+    pub id: String,
+    pub action: String,
+    #[serde(skip)]
+    pub body: Row,
+    /// The row before an update: a person who loses it has to learn that.
+    #[serde(skip)]
+    pub before: Option<Row>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Said {
+    pub channel: String,
+    pub from: Option<String>,
+    pub body: Json,
+}
+
+const PAGE: usize = 500;
+
+/// Events after a mark. On Postgres those of a transaction wait until all earlier ones have ended,
+/// otherwise one that commits late would be skipped.
+pub async fn after(tx: &mut Tx, mark: (i64, i64)) -> Result<Vec<Event>> {
+    let sql = match tx.dialect() {
+        Dialect::Sqlite => format!(
+            "select 0, seq, table_name, record_id, action, body, before from _events where seq > $2 and 0 = $1 order by seq limit {PAGE}"
+        ),
+        Dialect::Postgres => format!(
+            "select xid::text::int8, seq, table_name, record_id, action, body::text, before::text from _events
+             where (xid, seq) > ($1::text::xid8, $2) and xid < pg_snapshot_xmin(pg_current_snapshot())
+             order by xid, seq limit {PAGE}"
+        ),
+    };
+    let first: Val = if tx.dialect() == Dialect::Sqlite { 0i64.into() } else { mark.0.to_string().into() };
+    let rows = tx.query(&sql, &[first, mark.1.into()]).await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| Event {
+            at: (r[0].int(), r[1].int()),
+            table: r[2].text(),
+            id: r[3].text(),
+            action: r[4].text(),
+            body: serde_json::from_str(&r[5].text()).unwrap_or_default(),
+            before: r[6].opt().and_then(|s| serde_json::from_str(&s).ok()),
+        })
+        .collect())
+}
+
+pub async fn last_mark(db: &Db) -> Result<(i64, i64)> {
+    let sql = match db {
+        Db::Sqlite(_) => "select 0, coalesce(max(seq), 0) from _events",
+        Db::Postgres(_) => "select pg_snapshot_xmin(pg_current_snapshot())::text::int8 - 1, 9223372036854775807",
+    };
+    let r = db.admin_read(sql, &[]).await?;
+    Ok((r[0][0].int(), r[0][1].int()))
+}
+
+/// Reads the journal once and hands every event to listeners, hooks and file cleanup.
+pub fn start(app: &Arc<App>) {
+    let app = app.clone();
+    tokio::spawn(async move {
+        let mut mark = loop {
+            match start_mark(&app).await {
+                Ok(m) => break m,
+                Err(e) => tracing::error!("events: {e}"),
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+        loop {
+            match pass(&app, &mut mark).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), app.written.notified()).await;
+                }
+                Err(e) => {
+                    tracing::error!("events: {e}");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        }
+    });
+}
+
+async fn start_mark(app: &App) -> Result<(i64, i64)> {
+    if let Some(s) = app.state("events").await?
+        && let Ok(m) = serde_json::from_str(&s)
+    {
+        return Ok(m);
+    }
+    let m = last_mark(&app.db).await?;
+    app.put_state("events", &json!(m).to_string()).await?;
+    Ok(m)
+}
+
+async fn pass(app: &Arc<App>, mark: &mut (i64, i64)) -> Result<bool> {
+    let list = after(&mut app.db.read(Who::Admin).await?, *mark).await?;
+    let Some(last) = list.last().map(|e| e.at) else { return Ok(false) };
+    for e in &list {
+        if e.action == "delete" {
+            let sql = "update _files set table_name = null, record_id = null, field = null where table_name = $1 and record_id = $2";
+            app.db.admin(sql, &[e.table.clone().into(), e.id.clone().into()]).await?;
+        }
+        crate::hooks::on_event(app, e).await?;
+        crate::functions::on_event(app, e).await?;
+    }
+    // The mark is saved after the work: a crash repeats events, and jobs have unique keys against that.
+    app.put_state("events", &json!(last).to_string()).await?;
+    *mark = last;
+    for e in list {
+        let _ = app.feed.send(Arc::new(e));
+    }
+    Ok(true)
+}
+
+/// One subscription: a table, maybe one row or a filter, and the person who listens.
+pub struct Listener {
+    pub table: String,
+    pub id: Option<String>,
+    pub filter: Option<String>,
+    pub person: Option<Auth>,
+    pub can: Option<crate::functions::Can>,
+}
+
+impl Listener {
+    pub fn check(&self, schema: &Schema) -> Result<()> {
+        let t = schema.tables.get(&self.table).ok_or_else(Error::not_found)?;
+        if self.person.is_some() && t.rules.read.is_none() {
+            return Err(Error::forbidden(format!("{} has no read rule", self.table)));
+        }
+        if let Some(f) = &self.filter {
+            expr::parse(f).map_err(|e| Error::bad(format!("filter: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// What this listener gets for an event. The row is read again as the listener, so rules hold as they are now.
+    pub async fn see(&self, app: &App, e: &Event) -> Result<Option<Json>> {
+        if e.table != self.table || self.id.as_ref().is_some_and(|id| *id != e.id) {
+            return Ok(None);
+        }
+        let schema = app.schema();
+        let scope = Scope { can: self.can.as_ref(), ..app.scope(&schema, self.person.as_ref()) };
+        if e.action != "delete" {
+            let mut tx = app.db.read(self.person.as_ref().map_or(Who::Admin, Who::Person)).await?;
+            let filter = match &self.filter {
+                Some(f) => format!("({f}) && id == {}", text(&e.id)),
+                None => format!("id == {}", text(&e.id)),
+            };
+            let q = crate::records::ListQuery { filter: Some(filter), limit: Some(1), ..Default::default() };
+            let page = scope.list_in(&mut tx, &self.table, &q).await?;
+            if let Some(row) = page["data"].get(0) {
+                return Ok(Some(json!({ "action": e.action, "table": e.table, "id": e.id, "row": row })));
+            }
+        }
+        // The row is gone or not for this listener any more. Whoever could see it learns that, and only its id.
+        let could = self.could_see(app, &schema, e).await?;
+        Ok(could.then(|| json!({ "action": "delete", "table": e.table, "id": e.id })))
+    }
+
+    /// The read rule against the row as this listener last knew it.
+    async fn could_see(&self, app: &App, schema: &Schema, e: &Event) -> Result<bool> {
+        if e.action == "insert" {
+            return Ok(false);
+        }
+        let row = plain(schema, &e.table, e.before.as_ref().unwrap_or(&e.body), app.db.dialect());
+        let nobody = Auth::default();
+        let mut params = Vec::new();
+        let mut c = Compiler {
+            schema,
+            dialect: app.db.dialect(),
+            auth: AuthSrc::Values(self.person.as_ref().unwrap_or(&nobody)),
+            params: Params::Bound(&mut params),
+            bypass: self.person.is_none(),
+            can: self.can.as_ref(),
+        };
+        let mut all = Vec::new();
+        if self.person.is_some() {
+            let env = Env { table: e.table.clone(), record: Some(Base::Row(&row)), next: None, filter: false };
+            let rule = schema.tables[&e.table].rules.get(Action::Read).unwrap_or("false");
+            all.push(c.parse_condition(rule, &env).map_err(Error::internal)?);
+        }
+        if let Some(f) = &self.filter {
+            let env = Env { table: e.table.clone(), record: Some(Base::Row(&row)), next: None, filter: true };
+            all.push(c.parse_condition(f, &env).map_err(Error::bad)?);
+        }
+        if all.is_empty() {
+            return Ok(true);
+        }
+        let sql = format!(
+            "select ({}){}",
+            all.join(" and "),
+            if app.db.dialect() == Dialect::Postgres { "::bool" } else { "" }
+        );
+        let who = self.person.as_ref().map_or(Who::Admin, Who::Person);
+        Ok(app.db.read(who).await?.query(&sql, &params).await?[0][0].truthy())
+    }
+}
+
+fn text(s: &str) -> String {
+    Json::from(s).to_string()
+}
+
+/// The body a trigger wrote, as the API would show it.
+pub fn plain(schema: &Schema, table: &str, body: &Row, d: Dialect) -> Row {
+    let Some(t) = schema.tables.get(table) else { return Row::new() };
+    let val = |v: Option<&Json>| match v {
+        None | Some(Json::Null) => Val::Null,
+        Some(Json::Bool(b)) => (*b).into(),
+        Some(Json::Number(n)) => n.as_i64().map_or_else(|| Val::Float(n.as_f64().unwrap_or(0.0)), Val::Int),
+        Some(Json::String(s)) => s.clone().into(),
+        Some(other) => other.to_string().into(),
+    };
+    t.all_fields()
+        .map(|(n, f)| {
+            use crate::schema::Kind;
+            let cols: Vec<Val> = crate::sql::columns(&n, &f).iter().map(|c| val(body.get(c))).collect();
+            let v = match (d, f.kind, &cols[0]) {
+                // ponytail: 17 digits at most, serde_json reads numbers as f64. Cast to text in the trigger if that is short.
+                (Dialect::Postgres, Kind::Decimal, v @ (Val::Int(_) | Val::Float(_))) => {
+                    crate::value::scaled(&v.text(), f.scale())
+                        .map_or(Json::Null, |n| crate::value::unscaled(n, f.scale()).into())
+                }
+                (Dialect::Postgres, Kind::Datetime, Val::Text(s)) => {
+                    crate::value::norm_time(s).map_or(Json::Null, Json::String)
+                }
+                _ => crate::value::decode(&f, &cols),
+            };
+            (n, v)
+        })
+        .collect()
+}
+
+impl<'a> Scope<'a> {
+    /// What a webhook or a function gets: the whole row without hidden fields.
+    pub fn open_part(&self, table: &str, body: &Row) -> Row {
+        let mut r = plain(self.schema, table, body, self.db.dialect());
+        if let Some(t) = self.schema.tables.get(table) {
+            r.retain(|k, _| t.field(k).is_some_and(|f| !f.hidden));
+        }
+        r
+    }
+}

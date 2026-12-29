@@ -1,0 +1,1498 @@
+use crate::app::{App, Config, Settings};
+use crate::schema::Schema;
+use crate::{admin, backup, http};
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+const SCHEMA: &str = r#"
+[roles.admin]
+[roles.dispatcher]
+can = ["visits:create"]
+[roles.user]
+
+[channels.room]
+listen = "auth.id != null"
+say = "auth.role == 'dispatcher'"
+
+[tables.users.fields.company]
+type = "text"
+
+[tables.customers.rules]
+read = "record.company == auth.company"
+create = "record.company == auth.company"
+[tables.customers.fields]
+name = { type = "text", required = true }
+company = { type = "text" }
+phone = { type = "text", hidden = true }
+
+[tables.visits.rules]
+read = "record.assignee == auth.id || auth.role == 'dispatcher'"
+create = "auth.can('visits:create')"
+update = "record.assignee == auth.id && next.assignee == record.assignee || auth.role == 'dispatcher'"
+delete = "auth.role == 'dispatcher'"
+[tables.visits.fields]
+title = { type = "text", required = true, max = 40 }
+status = { type = "choice", choices = ["open", "done"], default = "open", required = true }
+price = { type = "decimal" }
+hours = { type = "float" }
+done = { type = "bool" }
+starts_at = { type = "datetime" }
+day = { type = "date" }
+tags = { type = "choices" }
+place = { type = "point" }
+meta = { type = "json" }
+code = { type = "text", unique = true }
+note = { type = "text", read = "auth.role == 'dispatcher'", write = "auth.role == 'dispatcher'" }
+customer = { type = "link", to = "customers", on_delete = "block" }
+assignee = { type = "link", to = "users", on_delete = "clear" }
+
+[tables.photos.rules]
+read = "record.visit.assignee == auth.id"
+create = "record.visit.assignee == auth.id"
+[tables.photos.fields]
+visit = { type = "link", to = "visits", required = true, on_delete = "cascade" }
+caption = { type = "text" }
+file = { type = "files" }
+"#;
+
+struct Server {
+    app: Arc<App>,
+    url: String,
+    http: reqwest::Client,
+    owner: String,
+    _dir: tempfile::TempDir,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum As<'a> {
+    Visitor,
+    Admin,
+    Token(&'a str),
+}
+
+impl Server {
+    async fn start(database: Option<&str>) -> Server {
+        Server::start_as(database, None).await
+    }
+
+    async fn start_as(database: Option<&str>, panel: Option<String>) -> Server {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let database = match database {
+            None => dir.path().join("t.db").to_str().unwrap().to_string(),
+            Some(pg) => fresh_database(pg).await,
+        };
+        let config = Config {
+            database,
+            data: dir.path().join("data"),
+            public_url: url.clone(),
+            test_services: true,
+            trust_proxy: false,
+            panel,
+        };
+        let app = App::open(config).await.unwrap();
+        app.set_settings(Settings { analytics: true, ai: true, backup_hour: None, ..Settings::default() })
+            .await
+            .unwrap();
+        crate::jobs::start(&app);
+        crate::events::start(&app);
+        crate::panel::start(&app).await.unwrap();
+        let service = http::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, service).await });
+        let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        let mut s = Server { app, url, http, owner: String::new(), _dir: dir };
+        let token = admin::setup_token(&s.app).await.unwrap().unwrap();
+        let (st, _) = s
+            .send(
+                "POST",
+                "/admin/setup",
+                As::Visitor,
+                Some(json!({ "token": "wrong", "email": "o@x.de", "password": "long enough" })),
+            )
+            .await;
+        assert_eq!(st, 422);
+        let owner = json!({ "token": token, "email": "owner@x.de", "password": "long enough" });
+        assert_eq!(s.send("POST", "/admin/setup", As::Visitor, Some(owner.clone())).await.0, 200);
+        assert_eq!(s.send("POST", "/admin/setup", As::Visitor, Some(owner)).await.0, 409);
+        s.owner = s.enter("owner@x.de").await;
+        let r = s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "name": "first", "toml": SCHEMA }))).await;
+        assert_eq!(r["name"], "first");
+        s
+    }
+
+    async fn send(&self, method: &str, path: &str, who: As<'_>, body: Option<Value>) -> (u16, Value) {
+        let mut r = self.http.request(method.parse().unwrap(), format!("{}{path}", self.url));
+        r = match who {
+            As::Visitor => r,
+            As::Admin => r.bearer_auth(&self.owner).header("x-velesdb-admin", "1"),
+            As::Token(t) => r.bearer_auth(t),
+        };
+        if let Some(b) = body {
+            r = r.json(&b);
+        }
+        let r = r.send().await.unwrap();
+        let st = r.status().as_u16();
+        let text = r.text().await.unwrap();
+        (st, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
+
+    async fn ok(&self, method: &str, path: &str, who: As<'_>, body: Option<Value>) -> Value {
+        let (st, v) = self.send(method, path, who, body).await;
+        assert!((200..300).contains(&st), "{method} {path}: {st} {v:#}");
+        v
+    }
+
+    async fn get(&self, table: &str, q: &[(&str, &str)], who: As<'_>) -> (u16, Value) {
+        let q: Vec<String> = q.iter().map(|(k, v)| format!("{k}={}", crate::services::urlencode(v))).collect();
+        self.send("GET", &format!("/api/{table}?{}", q.join("&")), who, None).await
+    }
+
+    async fn titles(&self, filter: &str, who: As<'_>) -> Vec<String> {
+        let (st, v) = self.get("visits", &[("filter", filter), ("sort", "title")], who).await;
+        assert_eq!(st, 200, "{filter}: {v}");
+        v["data"].as_array().unwrap().iter().map(|r| r["title"].as_str().unwrap().to_string()).collect()
+    }
+
+    async fn enter(&self, email: &str) -> String {
+        let v = self
+            .ok("POST", "/auth/sign-in", As::Visitor, Some(json!({ "email": email, "password": "long enough" })))
+            .await;
+        v["token"].as_str().unwrap().to_string()
+    }
+
+    async fn person(&self, name: &str, role: &str, company: &str) -> (String, String) {
+        let email = format!("{name}@x.de");
+        let b = json!({ "email": email, "password": "long enough", "role": role, "company": company, "name": name, "verified": true });
+        let id = self.ok("POST", "/admin/people", As::Admin, Some(b)).await["id"].as_str().unwrap().to_string();
+        (id, self.enter(&email).await)
+    }
+
+    async fn letter(&self, to: &str, template: &str) -> Value {
+        for _ in 0..100 {
+            let v = self.ok("GET", &format!("/admin/inbox?search={to}"), As::Admin, None).await;
+            if let Some(m) =
+                v["data"].as_array().unwrap().iter().find(|m| m["template"] == template && m["status"] != "queued")
+            {
+                return m.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("no letter {template} to {to}");
+    }
+}
+
+async fn fresh_database(url: &str) -> String {
+    let name = format!("t_{}", crate::crypto::hex(&crate::crypto::random::<6>()));
+    let (c, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    c.batch_execute(&format!("create database {name}")).await.unwrap();
+    let (head, _) = url.rsplit_once('/').unwrap();
+    format!("{head}/{name}")
+}
+
+/// Runs a case on SQLite, and on Postgres when `VELESDB_TEST_PG` holds an address. The answers have to be the same.
+macro_rules! both {
+    ($name:ident, $s:ident, $body:block) => {
+        mod $name {
+            use super::*;
+            async fn case($s: Server) $body
+            #[tokio::test(flavor = "multi_thread")]
+            async fn sqlite() {
+                case(Server::start(None).await).await;
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn postgres() {
+                match std::env::var("VELESDB_TEST_PG") {
+                    Ok(u) => case(Server::start(Some(&u)).await).await,
+                    Err(_) => eprintln!("skipped: VELESDB_TEST_PG is not set"),
+                }
+            }
+        }
+    };
+}
+
+fn code(v: &Value) -> &str {
+    v["error"]["code"].as_str().unwrap_or("")
+}
+
+both!(rules_hold, s, {
+    let (anna, a) = s.person("anna", "user", "red").await;
+    let (bob, b) = s.person("bob", "user", "blue").await;
+    let (_, d) = s.person("dora", "dispatcher", "red").await;
+    let (a, b, d) = (As::Token(&a), As::Token(&b), As::Token(&d));
+
+    assert_eq!(s.send("POST", "/api/visits", a, Some(json!({ "title": "x" }))).await.0, 403);
+    assert_eq!(s.send("POST", "/api/visits", As::Visitor, Some(json!({ "title": "x" }))).await.0, 403);
+    let v = s.ok("POST", "/api/visits", d, Some(json!({ "title": "one", "assignee": anna, "note": "secret" }))).await;
+    let one = format!("/api/visits/{}", v["id"].as_str().unwrap());
+    assert_eq!(v["note"], "secret");
+
+    let seen = s.ok("GET", &one, a, None).await;
+    assert_eq!((&seen["title"], &seen["note"]), (&json!("one"), &Value::Null));
+    assert_eq!(s.send("GET", &one, b, None).await.0, 404);
+    assert_eq!(s.send("GET", &one, As::Visitor, None).await.0, 404);
+    assert!(s.titles("note == 'secret'", a).await.is_empty(), "a closed field cannot be probed by a filter");
+    assert_eq!(s.titles("note == 'secret'", d).await, ["one"]);
+
+    assert_eq!(s.ok("PATCH", &one, a, Some(json!({ "title": "two" }))).await["title"], "two");
+    let (st, e) = s.send("PATCH", &one, a, Some(json!({ "assignee": bob }))).await;
+    assert_eq!((st, code(&e)), (403, "forbidden"), "{e}");
+    assert_eq!(s.ok("GET", &one, a, None).await["assignee"], anna.as_str());
+    assert_eq!(s.send("PATCH", &one, a, Some(json!({ "note": "x" }))).await.0, 403);
+    assert_eq!(s.send("PATCH", &one, b, Some(json!({ "title": "x" }))).await.0, 404);
+    assert_eq!(s.send("DELETE", &one, a, None).await.0, 403);
+
+    let (st, e) = s.send("PATCH", &format!("/api/users/{anna}"), a, Some(json!({ "role": "dispatcher" }))).await;
+    assert!(st == 403 || st == 422, "{e}");
+    let (_, e) = s.send("PATCH", "/auth/me", a, Some(json!({ "company": "blue" }))).await;
+    assert_ne!(e["company"], "blue", "a field rules look at is not for the person to change");
+
+    let c = s.ok("POST", "/api/customers", a, Some(json!({ "name": "C", "company": "red" }))).await;
+    assert_eq!(s.send("POST", "/api/customers", a, Some(json!({ "name": "C", "company": "blue" }))).await.0, 403);
+    assert_eq!(
+        s.send("POST", "/api/customers", a, Some(json!({ "name": "C", "company": "red", "phone": "1" }))).await.0,
+        422
+    );
+    let cid = c["id"].as_str().unwrap();
+    s.ok("PATCH", &one, As::Admin, Some(json!({ "customer": cid, "assignee": bob }))).await;
+    let (_, v) = s.get("visits", &[("select", "title,customer.name")], b).await;
+    assert_eq!(v["data"][0]["customer"], Value::Null, "a link does not open a row the person cannot read");
+    assert!(s.titles("customer.name == 'C'", b).await.is_empty());
+    assert_eq!(s.get("visits", &[("filter", "customer.phone == '1'")], d).await.0, 400);
+
+    let id = v["data"][0]["id"].as_str().unwrap_or("").to_string();
+    assert!(id.is_empty(), "id was not asked for");
+    assert_eq!(s.send("DELETE", &one, d, None).await.0, 204);
+    assert_eq!(s.send("GET", &one, d, None).await.0, 404);
+});
+
+both!(linked_rules, s, {
+    let (anna, a) = s.person("anna", "user", "red").await;
+    let (_, b) = s.person("bob", "user", "red").await;
+    let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "assignee": anna }))).await;
+    let photo = json!({ "visit": v["id"], "caption": "roof" });
+    assert_eq!(s.send("POST", "/api/photos", As::Token(&b), Some(photo.clone())).await.0, 403);
+    s.ok("POST", "/api/photos", As::Token(&a), Some(photo)).await;
+    assert_eq!(s.get("photos", &[], As::Token(&a)).await.1["data"].as_array().unwrap().len(), 1);
+    assert_eq!(s.get("photos", &[], As::Token(&b)).await.1["data"].as_array().unwrap().len(), 0);
+    let (_, l) = s.get("visits", &[("select", "title,photos.caption")], As::Token(&a)).await;
+    assert_eq!(l["data"], json!([{ "title": "v", "photos": [{ "caption": "roof" }] }]));
+    s.ok("DELETE", &format!("/api/visits/{}", v["id"].as_str().unwrap()), As::Admin, None).await;
+    assert_eq!(s.get("photos", &[], As::Admin).await.1["data"].as_array().unwrap().len(), 0, "deleted with the visit");
+});
+
+both!(values_and_filters, s, {
+    let full = json!({
+        "title": "a", "status": "done", "price": "185.50", "hours": 1.5, "done": true, "starts_at": "2026-12-28T10:00:00+01:00",
+        "day": "2026-12-28", "tags": ["gas", "roof"], "place": [13.4050, 52.5200], "meta": { "kind": "x", "n": 5 }, "code": "A1",
+    });
+    let v = s.ok("POST", "/api/visits", As::Admin, Some(full)).await;
+    assert_eq!(v["price"], "185.50");
+    assert_eq!(v["starts_at"], "2026-12-28T09:00:00.000Z");
+    assert_eq!((&v["day"], &v["done"], &v["hours"]), (&json!("2026-12-28"), &json!(true), &json!(1.5)));
+    assert_eq!(v["place"], json!({ "type": "Point", "coordinates": [13.4050, 52.5200] }));
+    assert_eq!((&v["tags"], &v["meta"]["n"]), (&json!(["gas", "roof"]), &json!(5)));
+    for (t, price, place) in [("b", json!("9.99"), json!([13.0645, 52.3906])), ("c", json!(null), json!(null))] {
+        s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": t, "price": price, "place": place }))).await;
+    }
+    for (f, want) in [
+        ("price > 100", "a"),
+        ("price < 100.01", "b"),
+        ("price == null", "c"),
+        ("price * 2 > 370", "a"),
+        ("hours == 1.5 && done == true", "a"),
+        ("starts_at >= '2026-12-28T09:00:00Z' && starts_at < date('2026-12-29')", "a"),
+        ("day == '2026-12-28'", "a"),
+        ("tags has 'gas'", "a"),
+        ("meta.kind == 'x' && meta.n > 4", "a"),
+        ("title in ['a', 'c']", "ac"),
+        ("!(title == 'a')", "bc"),
+        ("status == 'open' && contains(title, 'B')", "b"),
+        ("geo.within(place, point(13.4, 52.5), 5000)", "a"),
+        ("geo.within(place, point(13.4, 52.5), 50000)", "ab"),
+        ("geo.box(place, 13, 52.3, 13.2, 52.6)", "b"),
+        ("geo.within(place, polygon(point(13.3, 52.4), point(13.6, 52.4), point(13.6, 52.6), point(13.3, 52.6)))", "a"),
+        ("created_at > ago('1h')", "abc"),
+        ("length(tags) == 2", "a"),
+    ] {
+        assert_eq!(s.titles(f, As::Admin).await.concat(), want, "{f}");
+    }
+    let (_, near) =
+        s.get("visits", &[("sort", "geo.distance(place, point(13.06, 52.39))"), ("select", "title")], As::Admin).await;
+    assert_eq!(near["data"], json!([{ "title": "b" }, { "title": "a" }, { "title": "c" }]));
+    let (_, found) = s.get("visits", &[("search", "A1")], As::Admin).await;
+    assert_eq!(found["data"].as_array().unwrap().len(), 1);
+
+    for (body, field) in [
+        (json!({ "title": "x".repeat(41) }), "title"),
+        (json!({}), "title"),
+        (json!({ "title": "x", "price": "1.005" }), "price"),
+        (json!({ "title": "x", "status": "maybe" }), "status"),
+        (json!({ "title": "x", "nope": 1 }), "nope"),
+        (json!({ "title": "x", "created_at": "2020-01-01" }), "created_at"),
+        (json!({ "title": "x", "id": "1" }), "id"),
+    ] {
+        let (st, e) = s.send("POST", "/api/visits", As::Admin, Some(body)).await;
+        assert_eq!(st, 422, "{e}");
+        assert!(e["error"]["fields"].get(field).is_some(), "{e}");
+    }
+    let (st, e) = s.send("POST", "/api/visits", As::Admin, Some(json!({ "title": "x", "code": "A1" }))).await;
+    assert_eq!((st, &e["error"]["fields"]["code"]), (409, &json!("is already taken")));
+    let nobody = uuid::Uuid::now_v7().to_string();
+    let (st, e) = s.send("POST", "/api/visits", As::Admin, Some(json!({ "title": "x", "customer": nobody }))).await;
+    assert_eq!((st, code(&e)), (409, "link"));
+
+    let g = s.ok("GET", "/api/visits/group?by=status&show=count,sum(price),max(price)", As::Admin, None).await;
+    assert_eq!(g["data"][0], json!({ "status": "done", "count": 1, "sum(price)": "185.50", "max(price)": "185.50" }));
+    assert_eq!(g["data"][1]["count"], 2);
+    let g = s.ok("GET", "/api/visits/group?by=day(starts_at)&filter=starts_at%20!%3D%20null", As::Admin, None).await;
+    assert_eq!(g["data"], json!([{ "day(starts_at)": "2026-12-28", "count": 1 }]));
+});
+
+both!(pages_never_skip_or_repeat, s, {
+    let rows: Vec<Value> =
+        (0..25).map(|n| json!({ "title": format!("t{n:02}"), "price": if n % 5 == 0 { Value::Null } else { json!((n % 4).to_string()) } })).collect();
+    s.ok("POST", "/api/visits", As::Admin, Some(rows.into())).await;
+    for sort in ["title", "-title", "price", "-price", "price,-title", "created_at", "-hours"] {
+        let (_, all) = s.get("visits", &[("sort", sort), ("limit", "100"), ("select", "id")], As::Admin).await;
+        let all: Vec<Value> = all["data"].as_array().unwrap().clone();
+        let (mut seen, mut after, mut last) = (vec![], String::new(), Value::Null);
+        loop {
+            let mut q = vec![("sort", sort), ("limit", "4"), ("select", "id")];
+            if !after.is_empty() {
+                q.push(("after", &after));
+            }
+            let (st, p) = s.get("visits", &q, As::Admin).await;
+            assert_eq!(st, 200, "{p}");
+            seen.extend(p["data"].as_array().unwrap().clone());
+            let next = p["next"].as_str().unwrap_or("").to_string();
+            last = if next.is_empty() { p["prev"].clone() } else { last };
+            if next.is_empty() {
+                break;
+            }
+            after = next;
+        }
+        assert_eq!(seen, all, "{sort}");
+        let (_, p) = s
+            .get(
+                "visits",
+                &[("sort", sort), ("limit", "4"), ("select", "id"), ("before", last.as_str().unwrap())],
+                As::Admin,
+            )
+            .await;
+        assert_eq!(p["data"].as_array().unwrap()[..], all[20..24], "back by {sort}");
+    }
+    let (_, p) =
+        s.get("visits", &[("page", "3"), ("limit", "10"), ("count", "exact"), ("sort", "title")], As::Admin).await;
+    assert_eq!((p["data"].as_array().unwrap().len(), &p["count"]), (5, &json!(25)));
+    let (_, one) = s.get("visits", &[("limit", "4"), ("sort", "title")], As::Admin).await;
+    let c = one["next"].as_str().unwrap();
+    assert_eq!(
+        s.get("visits", &[("after", c), ("sort", "price")], As::Admin).await.0,
+        400,
+        "a cursor of another order"
+    );
+});
+
+both!(changes_are_all_or_nothing, s, {
+    let steps = json!([{ "do": "create", "table": "visits", "row": { "title": "x" } }, { "do": "create", "table": "visits", "row": {} }]);
+    let (st, e) = s.send("POST", "/api/batch", As::Admin, Some(steps)).await;
+    assert_eq!(st, 422);
+    assert!(e["error"]["message"].as_str().unwrap().starts_with("step 1"), "{e}");
+    assert!(s.titles("title == 'x'", As::Admin).await.is_empty());
+
+    let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "x" }))).await;
+    let at = format!("{}/api/visits/{}", s.url, v["id"].as_str().unwrap());
+    let patch = |seen: String, t: &str| {
+        s.http
+            .patch(&at)
+            .bearer_auth(&s.owner)
+            .header("x-velesdb-admin", "1")
+            .header("if-match", format!("\"{seen}\""))
+            .json(&json!({ "title": t }))
+            .send()
+    };
+    let seen = v["updated_at"].as_str().unwrap().to_string();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    assert_eq!(patch(seen.clone(), "y").await.unwrap().status(), 200);
+    assert_eq!(patch(seen, "z").await.unwrap().status(), 412);
+
+    let post = |t: &str| {
+        s.http
+            .post(format!("{}/api/visits", s.url))
+            .bearer_auth(&s.owner)
+            .header("x-velesdb-admin", "1")
+            .header("idempotency-key", "k1")
+            .json(&json!({ "title": t }))
+            .send()
+    };
+    let (one, two) = (post("once").await.unwrap(), post("once").await.unwrap());
+    assert_eq!((one.status(), two.status()), (reqwest::StatusCode::CREATED, reqwest::StatusCode::CREATED));
+    assert_eq!(one.text().await.unwrap(), two.text().await.unwrap());
+    assert_eq!(s.titles("title == 'once'", As::Admin).await.len(), 1);
+    assert_eq!(post("other").await.unwrap().status(), 409);
+
+    let id = uuid::Uuid::now_v7();
+    s.ok("PUT", &format!("/api/visits/{id}"), As::Admin, Some(json!({ "title": "put" }))).await;
+    s.ok("PUT", &format!("/api/visits/{id}"), As::Admin, Some(json!({ "title": "put2" }))).await;
+    assert_eq!(s.titles("starts_with(title, 'put')", As::Admin).await, ["put2"]);
+    let n = s.ok("DELETE", "/api/visits?filter=starts_with(title,'put')", As::Admin, None).await;
+    assert_eq!(n["count"], 1);
+    assert_eq!(s.send("DELETE", "/api/visits?filter=", As::Admin, None).await.0, 400);
+});
+
+both!(signing_in, s, {
+    let up = json!({ "email": "New@x.de", "password": "long enough", "name": "N" });
+    let v = s.ok("POST", "/auth/sign-up", As::Visitor, Some(up.clone())).await;
+    let t = v["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        (&v["user"]["email"], &v["user"]["role"], &v["user"]["verified"]),
+        (&json!("new@x.de"), &json!("user"), &json!(false))
+    );
+    assert_eq!(s.send("POST", "/auth/sign-up", As::Visitor, Some(up)).await.0, 409);
+    let sly = json!({ "email": "sly@x.de", "password": "long enough", "role": "admin" });
+    assert_eq!(s.send("POST", "/auth/sign-up", As::Visitor, Some(sly)).await.0, 422);
+    let bad = json!({ "email": "new@x.de", "password": "not this one" });
+    let (st, e1) = s.send("POST", "/auth/sign-in", As::Visitor, Some(bad)).await;
+    let (_, e2) = s
+        .send("POST", "/auth/sign-in", As::Visitor, Some(json!({ "email": "who@x.de", "password": "not this one" })))
+        .await;
+    assert_eq!((st, &e1), (401, &e2), "an unknown address looks the same");
+    assert_eq!(s.send("GET", "/admin/overview", As::Token(&t), None).await.0, 403);
+    assert_eq!(s.send("GET", "/admin/overview", As::Visitor, None).await.0, 401);
+
+    let m = s.letter("new@x.de", "verify").await;
+    let token =
+        m["body"].as_str().unwrap().split("token=").nth(1).unwrap().split_whitespace().next().unwrap().to_string();
+    let sly = json!({ "email": "other@x.de", "password": "long enough" });
+    let other = s.ok("POST", "/auth/sign-up", As::Visitor, Some(sly)).await["token"].as_str().unwrap().to_string();
+    let with = |p: &str| Some(json!({ "token": token, "password": p }));
+    assert_eq!(s.send("POST", "/auth/verify", As::Visitor, with("")).await.0, 422, "the letter alone is not enough");
+    assert_eq!(s.send("POST", "/auth/verify", As::Token(&other), with("")).await.0, 422);
+    let change = |old: &str, new: &str| Some(json!({ "old": old, "new": new }));
+    for (old, new, field) in [("not this one", "long enough 2", "old"), ("long enough", "short", "new")] {
+        let (st, e) = s.send("POST", "/auth/password", As::Token(&other), change(old, new)).await;
+        assert_eq!((st, e["error"]["fields"][field].is_string()), (422, true), "{e}");
+    }
+    s.ok("POST", "/auth/password", As::Token(&other), change("long enough", "long enough 2")).await;
+    let again = json!({ "email": "other@x.de", "password": "long enough 2" });
+    assert!(s.ok("POST", "/auth/sign-in", As::Visitor, Some(again)).await["token"].is_string());
+    assert_eq!(s.send("POST", "/auth/verify", As::Visitor, with("not this one")).await.0, 401);
+    assert_eq!(s.ok("GET", "/auth/me", As::Token(&t), None).await["user"]["verified"], false);
+    s.ok("POST", "/auth/verify", As::Visitor, with("long enough")).await;
+    let m = s.letter("other@x.de", "verify").await;
+    let theirs = m["body"].as_str().unwrap().split("token=").nth(1).unwrap().split_whitespace().next().unwrap();
+    s.ok("POST", "/auth/verify", As::Token(&other), Some(json!({ "token": theirs }))).await;
+    assert_eq!(s.ok("GET", "/auth/me", As::Token(&t), None).await["user"]["verified"], true);
+    assert_eq!(s.send("POST", "/auth/verify", As::Visitor, Some(json!({ "token": token }))).await.0, 410, "works once");
+
+    s.ok("POST", "/auth/reset", As::Visitor, Some(json!({ "email": "new@x.de" }))).await;
+    s.ok("POST", "/auth/reset", As::Visitor, Some(json!({ "email": "nobody@x.de" }))).await;
+    let m = s.letter("new@x.de", "reset").await;
+    let short = m["body"].as_str().unwrap().split("code ").nth(1).unwrap()[..6].to_string();
+    let b = json!({ "email": "new@x.de", "code": short, "password": "another long one" });
+    s.ok("POST", "/auth/reset/confirm", As::Visitor, Some(b)).await;
+    assert_eq!(s.send("GET", "/auth/me", As::Token(&t), None).await.0, 401, "a reset ends old sessions");
+
+    s.ok("POST", "/auth/link", As::Visitor, Some(json!({ "email": "link@x.de" }))).await;
+    let m = s.letter("link@x.de", "link").await;
+    let short = m["body"].as_str().unwrap().split("code ").nth(1).unwrap()[..6].to_string();
+    for _ in 0..5 {
+        let wrong = if short == "000000" { "111111" } else { "000000" };
+        assert_eq!(
+            s.send("POST", "/auth/link/confirm", As::Visitor, Some(json!({ "email": "link@x.de", "code": wrong })))
+                .await
+                .0,
+            410
+        );
+    }
+    assert_eq!(
+        s.send("POST", "/auth/link/confirm", As::Visitor, Some(json!({ "email": "link@x.de", "code": short }))).await.0,
+        410,
+        "five wrong tries burn it"
+    );
+});
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stuck_log_does_not_stop_the_server() {
+    let Ok(url) = std::env::var("VELESDB_TEST_PG") else { return eprintln!("skipped: VELESDB_TEST_PG is not set") };
+    let s = Server::start(Some(&url)).await;
+    let mut tx = s.app.db.write(crate::db::Who::Admin).await.unwrap();
+    tx.query("lock table _logs in exclusive mode", &[]).await.unwrap();
+    for _ in 0..40 {
+        s.ok("GET", "/api/visits", As::Admin, None).await;
+    }
+    drop(tx);
+    let sql = "select count(*) from _logs where path = '/api/visits'";
+    for _ in 0..100 {
+        if s.app.db.admin_read(sql, &[]).await.unwrap()[0][0].int() == 40 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("lines of the log are missing");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_form_of_another_site_signs_nobody_in() {
+    let s = Server::start(None).await;
+    let body = r#"{"email":"owner@x.de","password":"long enough","cookie":true}"#;
+    let r = s
+        .http
+        .post(format!("{}/auth/sign-in", s.url))
+        .header("content-type", "text/plain")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 415);
+    assert!(r.headers().get("set-cookie").is_none());
+}
+
+both!(second_factor, s, {
+    let (_, t) = s.person("mia", "user", "red").await;
+    let me = As::Token(&t);
+    let v = s.ok("POST", "/auth/totp", me, Some(json!({}))).await;
+    let secret = v["secret"].as_str().unwrap();
+    let abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let bits: String = secret.chars().map(|c| format!("{:05b}", abc.find(c).unwrap())).collect();
+    let key: Vec<u8> = bits
+        .as_bytes()
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 2).unwrap())
+        .collect();
+    let now = crate::crypto::totp_at(&key, crate::value::now_ms() / 30_000);
+    let r = s.ok("POST", "/auth/totp/confirm", me, Some(json!({ "ticket": v["ticket"], "code": now }))).await;
+    let recovery = r["recovery"][0].as_str().unwrap().to_string();
+
+    let login = json!({ "email": "mia@x.de", "password": "long enough" });
+    let v = s.ok("POST", "/auth/sign-in", As::Visitor, Some(login.clone())).await;
+    assert!(v.get("token").is_none() && v["methods"][0] == "totp");
+    let (st, _) = s.send("POST", "/auth/mfa", As::Visitor, Some(json!({ "mfa": v["mfa"], "code": now }))).await;
+    assert_eq!(st, 401, "the code that turned it on is used up");
+    let v2 = s.ok("POST", "/auth/mfa", As::Visitor, Some(json!({ "mfa": v["mfa"], "code": recovery }))).await;
+    assert!(v2["token"].is_string());
+    let v = s.ok("POST", "/auth/sign-in", As::Visitor, Some(login)).await;
+    assert_eq!(
+        s.send("POST", "/auth/mfa", As::Visitor, Some(json!({ "mfa": v["mfa"], "code": recovery }))).await.0,
+        401
+    );
+    assert_eq!(
+        s.send("POST", "/auth/sudo", me, Some(json!({ "password": "long enough" }))).await.0,
+        401,
+        "a password alone is not enough"
+    );
+});
+
+both!(passkeys, s, {
+    let (_, t) = s.person("pia", "user", "red").await;
+    let mut key = crate::passkey::tests::SoftKey::new();
+    let host = "127.0.0.1";
+    let o = s.ok("POST", "/auth/passkeys/options", As::Token(&t), Some(json!({}))).await;
+    let a = key.create(host, &s.url, o["challenge"].as_str().unwrap());
+    s.ok("POST", "/auth/passkeys/add", As::Token(&t), Some(a.clone())).await;
+    assert_eq!(s.send("POST", "/auth/passkeys/add", As::Token(&t), Some(a)).await.0, 410, "a challenge works once");
+    let o = s.ok("POST", "/auth/passkey/options", As::Visitor, Some(json!({}))).await;
+    let q = o["challenge"].as_str().unwrap();
+    let evil = key.get(host, "https://evil.test", q);
+    assert_eq!(s.send("POST", "/auth/passkey", As::Visitor, Some(evil)).await.0, 401);
+    let v = s.ok("POST", "/auth/passkey", As::Visitor, Some(key.get(host, &s.url, q))).await;
+    assert_eq!(v["user"]["email"], "pia@x.de");
+    let o = s.ok("POST", "/auth/passkey/options", As::Visitor, Some(json!({}))).await;
+    key.counter = 0;
+    let old = key.get(host, &s.url, o["challenge"].as_str().unwrap());
+    assert_eq!(s.send("POST", "/auth/passkey", As::Visitor, Some(old)).await.0, 401, "a copy counts back");
+});
+
+both!(outside_identity, s, {
+    let jar = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let go = |url: String, cookie: String| jar.get(url).header("cookie", cookie).send();
+    let r = go(format!("{}/auth/oauth/test?to=https://evil.test", s.url), String::new()).await.unwrap();
+    let cookie = r.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    let form = r.headers()["location"].to_str().unwrap().to_string();
+    let r = go(format!("{form}&email=owner%40x.de"), String::new()).await.unwrap();
+    let back = r.headers()["location"].to_str().unwrap().to_string();
+    assert_eq!(go(back.clone(), String::new()).await.unwrap().status(), 400, "another browser cannot finish it");
+    let r = go(back, cookie).await.unwrap();
+    assert_eq!(r.status(), 303);
+    assert_eq!(r.headers()["location"], "/studio", "never to a strange site");
+    let c = r.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    let me: Value = go(format!("{}/auth/me", s.url), c.clone()).await.unwrap().json().await.unwrap();
+    assert_eq!(me["user"]["email"], "owner@x.de");
+    let post = |origin: Option<&str>| {
+        let mut r = jar.post(format!("{}/auth/sign-out", s.url)).header("cookie", &c).json(&json!({}));
+        if let Some(o) = origin {
+            r = r.header("origin", o);
+        }
+        r.send()
+    };
+    assert_eq!(post(Some("https://evil.test")).await.unwrap().status(), 403);
+    assert_eq!(post(None).await.unwrap().status(), 403);
+    assert_eq!(post(Some(&s.url)).await.unwrap().status(), 204);
+});
+
+both!(files_follow_their_row, s, {
+    let (anna, a) = s.person("anna", "user", "red").await;
+    let (_, b) = s.person("bob", "user", "red").await;
+    let up = |t: String, body: &'static [u8]| {
+        let form =
+            reqwest::multipart::Form::new().part("file", reqwest::multipart::Part::bytes(body).file_name("a.html"));
+        s.http.post(format!("{}/files", s.url)).bearer_auth(t).multipart(form).send()
+    };
+    let f: Value = up(a.clone(), b"<script>alert(1)</script>").await.unwrap().json().await.unwrap();
+    let id = f["data"][0]["id"].as_str().unwrap().to_string();
+    let at = format!("/files/{id}");
+    assert_eq!(s.send("GET", &at, As::Token(&b), None).await.0, 404);
+    let r = s.http.get(format!("{}{at}", s.url)).bearer_auth(&a).send().await.unwrap();
+    assert!(r.headers()["content-type"].to_str().unwrap().starts_with("text/plain"));
+    assert!(r.headers()["content-disposition"].to_str().unwrap().starts_with("attachment"));
+
+    let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "assignee": anna }))).await;
+    let g: Value = up(b.clone(), b"of bob").await.unwrap().json().await.unwrap();
+    let steal = json!({ "visit": v["id"], "file": [g["data"][0]["id"]] });
+    assert_eq!(s.send("POST", "/api/photos", As::Token(&a), Some(steal)).await.0, 422, "a file of somebody else");
+    let p = s.ok("POST", "/api/photos", As::Token(&a), Some(json!({ "visit": v["id"], "file": [id] }))).await;
+    assert_eq!(p["file"], json!([id]));
+    assert_eq!(s.send("DELETE", &at, As::Token(&a), None).await.0, 409);
+    s.ok("PATCH", &format!("/api/visits/{}", v["id"].as_str().unwrap()), As::Admin, Some(json!({ "assignee": null })))
+        .await;
+    assert_eq!(s.send("GET", &at, As::Token(&a), None).await.0, 404, "the row closed, so did its file");
+    let l = s.ok("POST", &format!("{at}/link"), As::Admin, Some(json!({ "minutes": 5 }))).await;
+    let url = l["url"].as_str().unwrap();
+    assert_eq!(s.http.get(url).send().await.unwrap().status(), 200);
+    assert_eq!(s.http.get(url.replace("until=", "until=9")).send().await.unwrap().status(), 410);
+});
+
+both!(live_changes, s, {
+    let (anna, a) = s.person("anna", "user", "red").await;
+    let (_, b) = s.person("bob", "user", "red").await;
+    let sub = crate::services::urlencode(r#"[{"table":"visits"}]"#);
+    let open = |t: String| s.http.get(format!("{}/events?sub={sub}&channels=room:1", s.url)).bearer_auth(t).send();
+    let (mut ra, mut rb) = (open(a.clone()).await.unwrap(), open(b.clone()).await.unwrap());
+    async fn until(r: &mut reqwest::Response, want: &str) -> String {
+        let mut all = String::new();
+        let wait = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while !all.contains(want) {
+                all += &String::from_utf8_lossy(&r.chunk().await.unwrap().unwrap());
+            }
+        });
+        let ok = wait.await.is_ok();
+        assert!(ok, "waited for {want}, got {all}");
+        all
+    }
+    until(&mut ra, "ready").await;
+    until(&mut rb, "ready").await;
+    let v = s
+        .ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "live one", "assignee": anna, "note": "hush" })))
+        .await;
+    let got = until(&mut ra, "live one").await;
+    assert!(!got.contains("hush"));
+    s.ok("PATCH", &format!("/api/visits/{}", v["id"].as_str().unwrap()), As::Admin, Some(json!({ "assignee": null })))
+        .await;
+    until(&mut ra, r#""action":"delete""#).await;
+    assert_eq!(s.send("POST", "/channels/room:1", As::Token(&b), Some(json!("hi"))).await.0, 403);
+    s.ok("POST", "/channels/room:1", As::Admin, Some(json!("the end"))).await;
+    let got = until(&mut rb, "the end").await;
+    assert!(!got.contains("live one"), "{got}");
+});
+
+both!(schema_changes, s, {
+    s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "7", "price": "2.50", "code": "x" }))).await;
+    let step = |f: &dyn Fn(&mut Schema)| {
+        let mut n = (*s.app.schema()).clone();
+        f(&mut n);
+        json!({ "schema": n })
+    };
+    let field = |t: &str| toml::from_str::<crate::schema::Field>(t).unwrap();
+    let bad = step(&|n| n.tables.get_mut("visits").unwrap().fields["code"] = field("type = 'int'"));
+    let (st, e) = s.send("POST", "/admin/schema/apply", As::Admin, Some(bad)).await;
+    assert_eq!((st, code(&e)), (422, "migration"), "{e}");
+    assert_eq!(s.titles("code == 'x' && price == 2.5", As::Admin).await, ["7"], "nothing changed");
+
+    let mut b = step(&|n| {
+        let v = n.tables.get_mut("visits").unwrap();
+        v.fields["title"] = field("type = 'int'\nrequired = true");
+        v.fields["price"] = field("type = 'text'");
+        v.fields.shift_remove("code");
+        v.fields.shift_remove("hours");
+        v.fields.insert("spent".into(), field("type = 'float'"));
+        v.fields.insert("rank".into(), field("type = 'int'\nrequired = true\ndefault = 3"));
+    });
+    b["rename_field"] = json!([{ "table": "visits", "from": "hours", "to": "spent" }]);
+    let c = s.ok("POST", "/admin/schema/check", As::Admin, Some(b.clone())).await;
+    assert!(c.get("error").is_none() && c["took_ms"].is_number(), "{c:#}");
+    assert!(s.app.schema().tables["visits"].fields.contains_key("code"), "a check changes nothing");
+    let r = s.ok("POST", "/admin/schema/apply", As::Admin, Some(b)).await;
+    assert!(r["backup"].is_string(), "a backup before data is dropped");
+    let (_, v) = s.get("visits", &[("select", "title,price,rank")], As::Admin).await;
+    assert_eq!(v["data"], json!([{ "title": 7, "price": "2.50", "rank": 3 }]));
+
+    s.ok("POST", "/admin/migrations/undo", As::Admin, Some(json!({}))).await;
+    let (_, v) = s.get("visits", &[("select", "title,price,code")], As::Admin).await;
+    assert_eq!(v["data"], json!([{ "title": "7", "price": "2.50", "code": null }]));
+
+    let open = step(&|n| n.tables.get_mut("visits").unwrap().rules.read = Some("true".into()));
+    let (st, e) = s.send("POST", "/admin/schema/apply", As::Admin, Some(open.clone())).await;
+    assert_eq!((st, code(&e)), (422, "reason"));
+    assert_eq!(s.get("visits", &[], As::Visitor).await.1["data"], json!([]));
+    let mut open = open;
+    open["reason"] = "a public list".into();
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(open)).await;
+    assert_eq!(s.get("visits", &[], As::Visitor).await.1["data"].as_array().unwrap().len(), 1);
+
+    s.ok("POST", "/admin/changes", As::Admin, Some(json!({ "name": "one" }))).await;
+    s.ok("POST", "/admin/changes", As::Admin, Some(json!({ "name": "two" }))).await;
+    let b = step(&|n| n.tables.get_mut("customers").unwrap().fields["name"].max = Some(10.0));
+    s.ok("PUT", "/admin/changes/one", As::Admin, Some(b)).await;
+    let b = step(&|n| n.tables.get_mut("customers").unwrap().fields["name"].max = Some(20.0));
+    s.ok("PUT", "/admin/changes/two", As::Admin, Some(b)).await;
+    s.ok("POST", "/admin/changes/one/apply", As::Admin, Some(json!({}))).await;
+    let (st, e) = s.send("POST", "/admin/changes/two/apply", As::Admin, Some(json!({}))).await;
+    assert_eq!((st, code(&e)), (409, "conflict"));
+    assert!(e["error"]["fields"].get("customers.name").is_some());
+});
+
+both!(a_backup_restores, s, {
+    let (anna, _) = s.person("anna", "user", "red").await;
+    s.ok(
+        "POST",
+        "/api/visits",
+        As::Admin,
+        Some(json!({ "title": "kept", "price": "1.10", "assignee": anna, "place": [1, 2], "tags": ["a"] })),
+    )
+    .await;
+    crate::files::upload(&s.app, Some(&anna), "f.txt", b"file body".to_vec()).await.unwrap();
+    let name = s.ok("POST", "/admin/backups", As::Admin, Some(json!({}))).await["name"].as_str().unwrap().to_string();
+    let c = s.ok("POST", &format!("/admin/backups/{name}/check"), As::Admin, Some(json!({}))).await;
+    assert_eq!((&c["rows"]["visits"], &c["files"]), (&json!(1), &json!(1)));
+
+    let store = s.app.backups.as_ref();
+    let key = backup::key(&s.app);
+    let raw = store.get(&format!("{name}/part-00000")).await.unwrap().unwrap();
+    assert!(!raw.windows(4).any(|w| w == b"kept"), "nothing readable leaves the server");
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("new");
+    let db = data.join("n.db").to_str().unwrap().to_string();
+    assert!(backup::restore(store, &name, &[1; 32], &db, &data).await.is_err());
+    backup::restore(store, &name, &key, &db, &data).await.unwrap();
+    let config = Config {
+        database: db,
+        data,
+        public_url: "http://x".into(),
+        test_services: false,
+        trust_proxy: false,
+        panel: None,
+    };
+    let copy = App::open(config).await.unwrap();
+    let schema = copy.schema();
+    assert_eq!(*schema, *s.app.schema());
+    let l = copy.scope(&schema, None).list("visits", &Default::default()).await.unwrap();
+    let (_, was) = s.get("visits", &[], As::Admin).await;
+    assert_eq!(l["data"], was["data"]);
+    let e = crate::auth::sign_in(&copy, "anna@x.de", "long enough".into(), &Default::default()).await;
+    assert!(e.is_ok(), "people sign in with the same password");
+});
+
+both!(functions_do_only_what_they_may, s, {
+    // Echoes what the server answers to the request written in its memory.
+    let ask = |json: &str| {
+        let text = json.replace('"', "\\\"");
+        let wat = format!(
+            r#"(module (import "velesdb" "call" (func $call (param i32 i32) (result i64)))
+               (memory (export "memory") 4) (global $top (mut i32) (i32.const 65536)) (data (i32.const 16) "{text}")
+               (func (export "alloc") (param $n i32) (result i32) (local $at i32)
+                 (local.set $at (global.get $top)) (global.set $top (i32.add (global.get $top) (local.get $n))) (local.get $at))
+               (func (export "handle") (param i32 i32) (result i64) (call $call (i32.const 16) (i32.const {}))))"#,
+            json.len()
+        );
+        crate::crypto::b64(&wat::parse_str(wat).unwrap())
+    };
+    let put = |name: &'static str, wasm: String, can: Value| {
+        let s = &s;
+        async move {
+            s.ok(
+                "PUT",
+                &format!("/admin/functions/{name}"),
+                As::Admin,
+                Some(json!({ "wasm": wasm, "config": { "http": "anyone", "can": can } })),
+            )
+            .await
+        }
+    };
+    let make = r#"{"do":"create","table":"visits","row":{"title":"by wasm"}}"#;
+    put("maker", ask(make), json!(["visits:write"])).await;
+    let r = s.ok("POST", "/fn/maker", As::Visitor, Some(json!({}))).await;
+    assert!(r["ok"]["id"].is_string() && r["ok"]["title"].is_null(), "who may only write learns the id: {r}");
+    put("maker", ask(make), json!(["visits:read"])).await;
+    let r = s.ok("POST", "/fn/maker", As::Visitor, Some(json!({}))).await;
+    assert_eq!(r["error"]["code"], "forbidden");
+    assert_eq!(s.titles("title == 'by wasm'", As::Admin).await.len(), 1);
+    put("maker", String::new(), json!(["visits:read", "visits:write"])).await;
+    let r = s.ok("POST", "/fn/maker", As::Visitor, Some(json!({}))).await;
+    assert_eq!(r["ok"]["title"], "by wasm", "settings change without the module: {r}");
+    let none = Some(json!({ "config": {} }));
+    assert_eq!(s.send("PUT", "/admin/functions/nothing", As::Admin, none).await.0, 422);
+    let forever = r#"(module (memory (export "memory") 1) (func (export "alloc") (param i32) (result i32) (i32.const 0))
+        (func (export "handle") (param i32 i32) (result i64) (loop (br 0)) (i64.const 0)))"#;
+    put("forever", crate::crypto::b64(&wat::parse_str(forever).unwrap()), json!([])).await;
+    assert_eq!(s.send("POST", "/fn/forever", As::Visitor, Some(json!({}))).await.0, 502);
+});
+
+both!(keys_and_studio_roles, s, {
+    let k = s.ok("POST", "/admin/keys", As::Admin, Some(json!({ "name": "ci", "can": ["visits:read"] }))).await;
+    let key = k["key"].as_str().unwrap().to_string();
+    assert_eq!(s.get("visits", &[], As::Token(&key)).await.0, 200);
+    assert_eq!(s.get("customers", &[], As::Token(&key)).await.0, 403);
+    assert_eq!(s.send("POST", "/api/visits", As::Token(&key), Some(json!({ "title": "x" }))).await.0, 403);
+    assert_eq!(s.send("GET", "/admin/schema", As::Token(&key), None).await.0, 403);
+    s.ok("DELETE", &format!("/admin/keys/{}", k["id"].as_str().unwrap()), As::Admin, None).await;
+    assert_eq!(s.get("visits", &[], As::Token(&key)).await.0, 401);
+
+    let (id, t) = s.person("view", "user", "red").await;
+    s.ok("PUT", &format!("/admin/team/{id}"), As::Admin, Some(json!({ "role": "viewer" }))).await;
+    let call = |m: &'static str, p: &'static str| {
+        let r =
+            s.http.request(m.parse().unwrap(), format!("{}{p}", s.url)).bearer_auth(&t).header("x-velesdb-admin", "1");
+        async move { r.json(&json!({})).send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(call("GET", "/admin/overview").await, 200);
+    assert_eq!(call("POST", "/admin/backups").await, 403);
+    assert_eq!(call("DELETE", "/api/visits?filter=true").await, 403);
+    let owner = s.ok("GET", "/auth/me", As::Admin, None).await["user"]["id"].as_str().unwrap().to_string();
+    assert_eq!(s.send("DELETE", &format!("/admin/team/{owner}"), As::Admin, None).await.0, 409, "the last owner stays");
+
+    let (anna, _) = s.person("anna", "user", "red").await;
+    s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "of anna", "assignee": anna }))).await;
+    let r = s
+        .http
+        .get(format!("{}/api/visits", s.url))
+        .bearer_auth(&s.owner)
+        .header("x-velesdb-as", &anna)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.json::<Value>().await.unwrap()["data"].as_array().unwrap().len(), 1);
+    let v = s.ok("POST", &format!("/admin/people/{anna}/enter"), As::Admin, Some(json!({ "reason": "help" }))).await;
+    let inside = v["token"].as_str().unwrap().to_string();
+    assert_eq!(s.send("DELETE", "/auth/me", As::Token(&inside), None).await.0, 403, "no sudo as somebody else");
+});
+
+both!(webhooks_and_failed_letters, s, {
+    let h = s
+        .ok(
+            "POST",
+            "/admin/webhooks",
+            As::Admin,
+            Some(json!({ "url": "https://hook.test/x", "events": ["visits.insert"] })),
+        )
+        .await;
+    s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "hooked", "price": "1.10" }))).await;
+    let mut got = Value::Null;
+    for _ in 0..100 {
+        let v = s.ok("GET", "/admin/inbox?search=hook.test", As::Admin, None).await;
+        got = v["data"][0].clone();
+        if got["status"] == "sent" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let body: Value = serde_json::from_str(got["body"].as_str().unwrap()).unwrap();
+    assert_eq!((&body["row"]["title"], &body["row"]["price"]), (&json!("hooked"), &json!("1.10")));
+    let sig = got["html"].as_str().unwrap();
+    let at: i64 = sig.strip_prefix("t=").unwrap().split(',').next().unwrap().parse().unwrap();
+    assert_eq!(sig, crate::hooks::signature(h["secret"].as_str().unwrap(), at, got["body"].as_str().unwrap()));
+
+    s.ok(
+        "POST",
+        "/admin/send",
+        As::Admin,
+        Some(json!({ "to": "never@x.de", "template": "alert", "params": { "title": "t", "text": "x" } })),
+    )
+    .await;
+    assert_eq!(s.letter("never@x.de", "alert").await["status"], "failed");
+    s.ok(
+        "POST",
+        "/admin/send",
+        As::Admin,
+        Some(json!({ "to": "never@x.de", "template": "alert", "params": { "title": "t", "text": "x" } })),
+    )
+    .await;
+    assert_eq!(s.letter("never@x.de", "alert").await["status"], "suppressed");
+    let (st, _) = s.send("POST", "/admin/send", As::Admin, Some(json!({ "to": "a@x.de", "template": "alert" }))).await;
+    assert_eq!(st, 422, "a hole in a letter is an error");
+});
+
+both!(rule_tools, s, {
+    let (anna, _) = s.person("anna", "user", "red").await;
+    let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v" }))).await;
+    let x = s
+        .ok(
+            "POST",
+            "/admin/rules/explain",
+            As::Admin,
+            Some(json!({ "table": "visits", "id": v["id"], "do": "read", "user": anna })),
+        )
+        .await;
+    assert_ne!(x["value"], true);
+    assert_eq!(x["parts"][1]["value"], false);
+    let t = r#"
+[[given]]
+table = "visits"
+row = { id = "00000000-0000-7000-8000-000000000001", title = "g" }
+[[test]]
+name = "stranger"
+as = { id = "u2" }
+do = "update"
+table = "visits"
+record = { assignee = "u1" }
+next = { title = "x" }
+allow = false
+[[test]]
+name = "own"
+as = { id = "u1" }
+do = "update"
+table = "visits"
+record = { assignee = "u1" }
+next = { title = "x" }
+allow = true
+[[test]]
+name = "give away"
+as = { id = "u1" }
+do = "update"
+table = "visits"
+record = { assignee = "u1" }
+next = { assignee = "u2" }
+allow = true
+"#;
+    let r = s.ok("POST", "/admin/rules/test", As::Admin, Some(json!({ "toml": t }))).await;
+    let ok: Vec<bool> = r["tests"].as_array().unwrap().iter().map(|t| t["ok"] == true).collect();
+    assert_eq!(ok, [true, true, false]);
+    assert!(s.titles("title == 'g'", As::Admin).await.is_empty(), "given rows do not stay");
+    s.ok("GET", "/admin/advisor", As::Admin, None).await;
+    s.ok("GET", "/admin/access", As::Admin, None).await;
+});
+
+both!(analytics_and_sql, s, {
+    let track = |b: Value| s.ok("POST", "/track", As::Visitor, Some(b));
+    track(json!([{ "name": "page", "path": "/a?token=1", "referrer": "https://news.test/x" }, { "name": "order" }]))
+        .await;
+    let v = s.ok("GET", "/admin/analytics?days=7", As::Admin, None).await;
+    assert_eq!(v["paths"], json!([{ "key": "/a", "visitors": 1, "events": 1 }]));
+    assert_eq!(v["referrers"][0]["key"], "news.test");
+    let f = s
+        .ok(
+            "POST",
+            "/admin/analytics/funnel",
+            As::Admin,
+            Some(json!({ "steps": ["page", "order", "paid"], "days": 7, "within": 24 })),
+        )
+        .await;
+    let n: Vec<i64> = f["data"].as_array().unwrap().iter().map(|s| s["people"].as_i64().unwrap()).collect();
+    assert_eq!(n, [1, 1, 0]);
+    s.ok("GET", "/admin/analytics/retention", As::Admin, None).await;
+
+    let q = |sql: &str, write: bool| json!({ "sql": sql, "write": write });
+    let r = s.ok("POST", "/admin/sql", As::Admin, Some(q("select 1 as one", false))).await;
+    assert_eq!((&r["columns"], &r["rows"]), (&json!(["one"]), &json!([[1]])));
+    assert_eq!(
+        s.send("POST", "/admin/sql", As::Admin, Some(q("delete from visits", false))).await.0,
+        422,
+        "reading cannot write"
+    );
+    let saved =
+        json!({ "sql": "select count(*) as n from visits where title = $1", "params": ["title"], "who": "anyone" });
+    s.ok("PUT", "/admin/queries/by_title", As::Admin, Some(saved)).await;
+    assert_eq!(s.ok("GET", "/q/by_title?title=x", As::Visitor, None).await["data"], json!([{ "n": 0 }]));
+    assert_eq!(s.send("GET", "/q/by_title", As::Visitor, None).await.0, 422);
+    let o = s.ok("GET", "/admin/overview", As::Admin, None).await;
+    assert!(o["requests"]["count"].as_i64().unwrap() > 0);
+});
+
+both!(imports, s, {
+    let rows = json!([{ "title": "a" }, { "title": "b", "price": "x" }, { "title": "c" }]);
+    let r = s.ok("POST", "/admin/import/visits", As::Admin, Some(json!({ "rows": rows }))).await;
+    assert_eq!((&r["saved"], &r["errors"][0]["row"]), (&json!(0), &json!(2)));
+    let r = s.ok("POST", "/admin/import/visits", As::Admin, Some(json!({ "rows": rows, "skip_bad": true }))).await;
+    assert_eq!(r["saved"], 2);
+    assert_eq!(s.titles("true", As::Admin).await, ["a", "c"]);
+});
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panel_opens_its_instances() {
+    let a = Server::start(None).await;
+    let p = Server::start_as(None, Some("http://localhost:{port}".into())).await;
+    let code = crate::panel::code(&a.app).await.unwrap();
+    let new = |code: &str| json!({ "name": "shop", "url": a.url, "code": code });
+    assert_eq!(p.send("POST", "/panel/instances", As::Admin, Some(new("x.y"))).await.0, 422);
+    let id = p.ok("POST", "/panel/instances", As::Admin, Some(new(&code))).await["id"].as_str().unwrap().to_string();
+    let l = p.ok("GET", "/panel/instances", As::Admin, None).await;
+    assert_eq!(l["data"][0]["state"]["name"], "velesdb");
+    assert_eq!(a.send("GET", "/panel/instances", As::Admin, None).await.0, 404);
+
+    let dev = p
+        .ok("POST", "/admin/people", As::Admin, Some(json!({ "email": "dev@x.de", "password": "long enough" })))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    p.ok("PUT", &format!("/admin/team/{dev}"), As::Admin, Some(json!({ "role": "developer" }))).await;
+    let token = p.enter("dev@x.de").await;
+    let open = format!("/panel/instances/{id}/open");
+    assert_eq!(
+        p.send("POST", &open, As::Token(&token), None).await.0,
+        403,
+        "without the header a person is no administrator"
+    );
+    let r = p
+        .http
+        .post(format!("{}{open}", p.url))
+        .bearer_auth(&token)
+        .header("x-velesdb-admin", "1")
+        .send()
+        .await
+        .unwrap();
+    let url = r.json::<Value>().await.unwrap()["url"].as_str().unwrap().to_string();
+
+    let r = a.http.get(&url).send().await.unwrap();
+    assert_eq!(r.status(), 303);
+    let cookie = r.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    let me = |m: &str, path: &str| {
+        let r = a
+            .http
+            .request(m.parse().unwrap(), format!("{}{path}", a.url))
+            .header("cookie", &cookie)
+            .header("origin", &a.url);
+        async move { r.header("x-velesdb-admin", "1").json(&json!({ "sql": "select 1" })).send().await.unwrap() }
+    };
+    assert_eq!(me("GET", "/auth/me").await.json::<Value>().await.unwrap()["admin"], "developer");
+    let r = me("DELETE", "/admin/people/x").await;
+    assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], "sudo", "a panel alone never proves who sits there");
+    assert_eq!(a.http.get(&url).send().await.unwrap().status(), 401, "a link works once");
+
+    p.ok("DELETE", &format!("/admin/team/{dev}"), As::Admin, None).await;
+    for _ in 0..100 {
+        if me("GET", "/auth/me").await.status() == 401 {
+            assert!(crate::panel::leave(&a.app).await.is_ok());
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the instance still lets the person in");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_developer_does_not_become_an_owner() {
+    let s = Server::start(None).await;
+    let dev = s
+        .ok("POST", "/admin/people", As::Admin, Some(json!({ "email": "dev@x.de", "password": "long enough" })))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    s.ok("PUT", &format!("/admin/team/{dev}"), As::Admin, Some(json!({ "role": "developer" }))).await;
+    let token = s.enter("dev@x.de").await;
+    let me = s.ok("GET", "/auth/me", As::Admin, None).await;
+    let owner = me["user"]["id"].as_str().unwrap().to_string();
+    let as_dev = |m: &str, path: &str, b: Value| {
+        let r = s
+            .http
+            .request(m.parse().unwrap(), format!("{}{path}", s.url))
+            .bearer_auth(&token)
+            .header("x-velesdb-admin", "1")
+            .json(&b);
+        async move { r.send().await.unwrap() }
+    };
+    let mail = json!({ "email": "dev+1@x.de" });
+    let one = format!("/api/users/{owner}");
+    assert_eq!(as_dev("PATCH", &one, mail.clone()).await.status(), 403);
+    assert_eq!(as_dev("PUT", &one, mail.clone()).await.status(), 403);
+    assert_eq!(as_dev("DELETE", &one, json!({})).await.status(), 403);
+    assert_eq!(
+        as_dev("PATCH", &format!("/api/users?filter=id%20%3D%3D%20%22{owner}%22"), mail.clone()).await.status(),
+        403
+    );
+    assert_eq!(
+        as_dev("POST", "/api/batch", json!([{ "do": "update", "table": "users", "id": owner, "row": mail }]))
+            .await
+            .status(),
+        403
+    );
+    let r = as_dev("POST", "/admin/import/users", json!({ "rows": [{ "id": owner, "email": "dev+1@x.de" }] })).await;
+    assert_eq!(r.json::<Value>().await.unwrap()["saved"], 0);
+    let key = s.ok("POST", "/admin/keys", As::Admin, Some(json!({ "name": "k", "can": ["*:write"] }))).await["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(s.send("PATCH", &one, As::Token(&key), Some(mail)).await.0, 403);
+    assert_eq!(as_dev("POST", "/admin/sql", json!({ "sql": "select 1", "write": true })).await.status(), 403);
+    for q in ["pragma query_only = off", "attach database '/tmp/x.db' as x", "delete from _admins"] {
+        assert_eq!(as_dev("POST", "/admin/sql", json!({ "sql": q })).await.status(), 422, "{q}");
+    }
+    assert_eq!(s.ok("GET", "/auth/me", As::Admin, None).await["user"]["email"], "owner@x.de");
+    assert_eq!(s.send("DELETE", &one, As::Admin, None).await.0, 409, "the last owner stays");
+}
+
+both!(a_key_stays_in_its_tables, s, {
+    let c =
+        s.ok("POST", "/api/customers", As::Admin, Some(json!({ "name": "Ann", "phone": "555" }))).await["id"].clone();
+    let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "customer": c }))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let key = async |can: Value| {
+        s.ok("POST", "/admin/keys", As::Admin, Some(json!({ "name": "k", "can": can }))).await["key"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (visits, both, write) = (
+        key(json!(["visits:read"])).await,
+        key(json!(["visits:read", "customers:read"])).await,
+        key(json!(["visits:write"])).await,
+    );
+    for path in [
+        "/api/visits?select=title,customer.phone",
+        "/api/visits?filter=customer.phone%20%3D%3D%20%22555%22",
+        "/api/visits?sort=customer.phone",
+        "/api/visits/group?by=customer.phone",
+        &format!("/api/visits/{v}?select=customer.name"),
+    ] {
+        let (st, e) = s.send("GET", path, As::Token(&visits), None).await;
+        assert!([400, 403].contains(&st) && e.to_string().contains("customers:read"), "{path}: {st} {e}");
+        s.ok("GET", path, As::Token(&both), None).await;
+    }
+    let (st, e) = s
+        .send("GET", "/api/customers?select=name,visits.title", As::Token(&key(json!(["customers:read"])).await), None)
+        .await;
+    assert_eq!(st, 403, "{e}");
+    for body in [json!({}), json!({ "price": "2.00" })] {
+        assert_eq!(s.ok("PATCH", &format!("/api/visits/{v}"), As::Token(&write), Some(body)).await, json!({ "id": v }));
+    }
+});
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_calls_only_functions_it_was_given_and_nobody_by_a_link() {
+    use base64::Engine;
+    let s = Server::start(None).await;
+    let wat = r#"(module (memory (export "memory") 1) (data (i32.const 0) "{\"ok\":true}")
+        (func (export "alloc") (param i32) (result i32) i32.const 1024)
+        (func (export "handle") (param i32 i32) (result i64) i64.const 11))"#;
+    let wasm = base64::engine::general_purpose::STANDARD.encode(wat::parse_str(wat).unwrap());
+    s.ok("PUT", "/admin/functions/pay", As::Admin, Some(json!({ "wasm": wasm, "config": { "http": "admin" } }))).await;
+    let key = async |can: &str| {
+        s.ok("POST", "/admin/keys", As::Admin, Some(json!({ "name": "k", "can": [can] }))).await["key"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(s.send("POST", "/fn/pay", As::Token(&key("visits:read").await), Some(json!({}))).await.0, 403);
+    assert_eq!(s.send("POST", "/fn/pay", As::Token(&key("pay:call").await), Some(json!({}))).await.0, 200);
+    assert_eq!(s.send("GET", "/fn/pay", As::Admin, None).await.0, 405);
+}
+
+both!(an_address_proven_later_takes_the_account, s, {
+    let up = json!({ "email": "victim@x.de", "password": "of a stranger" });
+    let stranger = s.ok("POST", "/auth/sign-up", As::Visitor, Some(up)).await["token"].as_str().unwrap().to_string();
+    s.ok("POST", "/auth/link", As::Visitor, Some(json!({ "email": "victim@x.de" }))).await;
+    let text = s.letter("victim@x.de", "link").await["body"].as_str().unwrap().to_string();
+    let token = text.split("token=").nth(1).unwrap().split_whitespace().next().unwrap().to_string();
+    s.ok("POST", "/auth/link/confirm", As::Visitor, Some(json!({ "token": token }))).await;
+    assert_eq!(s.send("GET", "/auth/me", As::Token(&stranger), None).await.0, 401);
+    let old = json!({ "email": "victim@x.de", "password": "of a stranger" });
+    assert_eq!(s.send("POST", "/auth/sign-in", As::Visitor, Some(old)).await.0, 401);
+});
+
+both!(own_fields_follow_their_rules, s, {
+    let add = |t: &str| toml::from_str::<crate::schema::Field>(t).unwrap();
+    let mut n = (*s.app.schema()).clone();
+    let users = &mut n.tables.get_mut("users").unwrap().fields;
+    users.insert("credit".into(), add("type = 'int'\nwrite = \"auth.role == 'admin'\""));
+    users.insert("risk".into(), add("type = 'text'\nhidden = true"));
+    users.insert("score".into(), add("type = 'int'\nread = \"auth.role == 'admin'\""));
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+
+    let up = json!({ "email": "a@x.de", "password": "long enough", "credit": 5 });
+    assert_eq!(s.send("POST", "/auth/sign-up", As::Visitor, Some(up)).await.0, 422);
+    let made = json!({ "email": "a@x.de", "password": "long enough", "risk": "high", "score": 7, "credit": 1 });
+    let id = s.ok("POST", "/admin/people", As::Admin, Some(made)).await["id"].as_str().unwrap().to_string();
+    let v =
+        s.ok("POST", "/auth/sign-in", As::Visitor, Some(json!({ "email": "a@x.de", "password": "long enough" }))).await;
+    assert!(v["user"].get("risk").is_none(), "{v}");
+    assert_eq!((&v["user"]["score"], &v["user"]["credit"]), (&Value::Null, &json!(1)));
+    let t = v["token"].as_str().unwrap();
+    s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "assignee": id }))).await;
+    for name in ["risk", "score"] {
+        assert_eq!(s.send("GET", &format!("/api/visits/group?by=auth.{name}"), As::Token(t), None).await.0, 400);
+    }
+    assert_eq!(s.titles("assignee == auth.id", As::Token(t)).await, ["v"]);
+});
+
+both!(people_made_by_the_api_can_enter, s, {
+    s.ok("POST", "/api/users", As::Admin, Some(json!({ "email": "api@x.de" }))).await;
+    s.ok("POST", "/admin/import/users", As::Admin, Some(json!({ "rows": [{ "email": "row@x.de" }] }))).await;
+    for to in ["api@x.de", "row@x.de"] {
+        s.ok("POST", "/auth/reset", As::Visitor, Some(json!({ "email": to }))).await;
+        let text = s.letter(to, "reset").await["body"].as_str().unwrap().to_string();
+        let token = text.split("token=").nth(1).unwrap().split_whitespace().next().unwrap().to_string();
+        s.ok("POST", "/auth/reset/confirm", As::Visitor, Some(json!({ "token": token, "password": "long enough" })))
+            .await;
+        s.enter(to).await;
+    }
+});
+
+both!(a_link_that_is_closed_stays_closed, s, {
+    let mut n = (*s.app.schema()).clone();
+    let more = Schema::from_toml(
+        r#"
+[tables.folders.rules]
+read = "record.parent.owner == auth.id"
+[tables.folders.fields]
+name = { type = "text" }
+owner = { type = "link", to = "users" }
+parent = { type = "link", to = "folders" }
+[tables.docs.rules]
+read = "true"
+[tables.docs.fields]
+title = { type = "text" }
+folder = { type = "link", to = "folders" }
+[tables.reports.rules]
+read = "true"
+[tables.reports.fields]
+text = { type = "text" }
+author = { type = "link", to = "folders", read = "auth.role == 'admin'" }
+"#,
+    )
+    .unwrap();
+    for t in ["folders", "docs", "reports"] {
+        n.tables.insert(t.into(), more.tables[t].clone());
+    }
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n, "reason": "test" }))).await;
+    let (anna, a) = s.person("anna", "user", "red").await;
+    let (bob, b) = s.person("bob", "user", "red").await;
+    let make = async |t: &str, r: Value| s.ok("POST", &format!("/api/{t}"), As::Admin, Some(r)).await["id"].clone();
+    let root = make("folders", json!({ "name": "root", "owner": anna })).await;
+    let f = make("folders", json!({ "name": "Invoices", "parent": root })).await;
+    let own = make("folders", json!({ "name": "own", "owner": bob })).await;
+    s.ok("PATCH", &format!("/api/folders/{}", own.as_str().unwrap()), As::Admin, Some(json!({ "parent": own }))).await;
+    make("docs", json!({ "title": "d", "folder": f })).await;
+    make("reports", json!({ "text": "r", "author": f })).await;
+    let q = [("filter", "folder.name == 'Invoices'")];
+    assert_eq!(s.get("docs", &q, As::Token(&a)).await.1["data"].as_array().unwrap().len(), 1);
+    assert_eq!(s.get("docs", &q, As::Token(&b)).await.1["data"], json!([]));
+    let (_, v) =
+        s.get("folders", &[("select", "name,reports.text"), ("filter", "name == 'Invoices'")], As::Token(&a)).await;
+    assert_eq!(v["data"][0]["reports"], json!([]), "who wrote it is closed, also from the other side");
+});
+
+both!(raw_sql_needs_proof_and_a_trial_leaves_nothing, s, {
+    s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "old" }))).await;
+    let raw = |sql: &str| {
+        Some(
+            json!({ "migration": toml::to_string(&json!({ "raw": [{ "why": "t", "sqlite": sql, "postgres": sql }] })).unwrap() }),
+        )
+    };
+    let check = async |sql: &str| s.send("POST", "/admin/schema/check", As::Admin, raw(sql)).await;
+    let (st, r) = check("update visits set title = 'new'").await;
+    assert!(st == 200 && r.get("error").is_none(), "{r}");
+    for sql in [
+        "update visits set title = 'new'; commit",
+        "update visits set title = 'new'; commit; begin",
+        "update visits set title = 'new'; rollback",
+        "update visits set title = 'new'; begin",
+    ] {
+        assert!(check(sql).await.1["error"].is_string(), "{sql}");
+    }
+    assert_eq!(s.titles("title != null", As::Admin).await, ["old"]);
+    s.app.db.admin("update _sessions set sudo_at = 0", &[]).await.unwrap();
+    assert_eq!(check("update visits set title = 'new'").await.0, 403);
+});
+
+both!(renames_undo_and_index_names, s, {
+    let (anna, a) = s.person("anna", "user", "red").await;
+    let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "assignee": anna }))).await;
+    let id = crate::files::upload(&s.app, Some(&anna), "f.txt", b"body".to_vec()).await.unwrap();
+    let id = json!(id)["id"].as_str().unwrap().to_string();
+    let p = s.ok("POST", "/api/photos", As::Token(&a), Some(json!({ "visit": v["id"], "file": [id] }))).await;
+    let mut n = (*s.app.schema()).clone();
+    let mut t = n.tables.remove("photos").unwrap();
+    let f = t.fields.shift_remove("file").unwrap();
+    t.fields.insert("pics".into(), f);
+    n.tables.insert("pictures".into(), t);
+    let b = json!({ "schema": n, "rename_table": [{ "from": "photos", "to": "pictures" }], "rename_field": [{ "table": "pictures", "from": "file", "to": "pics" }] });
+    let r = s.ok("POST", "/admin/schema/diff", As::Admin, Some(b.clone())).await;
+    assert_eq!(r["wider"], json!([]), "a new name gives no new access");
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(b)).await;
+    s.ok("GET", &format!("/files/{id}"), As::Token(&a), None).await;
+    let one = format!("/api/pictures/{}", p["id"].as_str().unwrap());
+    s.ok("PATCH", &one, As::Admin, Some(json!({ "pics": [id] }))).await;
+
+    let before = (*s.app.schema()).clone();
+    let mut n = before.clone();
+    n.tables.get_mut("visits").unwrap().fields.shift_remove("title");
+    let mut need = (*s.app.schema()).clone();
+    need.tables.get_mut("visits").unwrap().fields["day"] = toml::from_str("type = 'text'").unwrap();
+    let r = s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": need }))).await;
+    assert!(r["backup"].is_string(), "a new kind may lose values");
+    s.ok("POST", "/admin/migrations/undo", As::Admin, Some(json!({}))).await;
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    let r = s.ok("POST", "/admin/migrations/undo", As::Admin, Some(json!({}))).await;
+    assert!(r["migration"].as_str().unwrap().contains("visits.title"));
+    assert!(!s.app.schema().tables["visits"].fields["title"].required);
+
+    let mut n = (*s.app.schema()).clone();
+    let add = Schema::from_toml("[tables.club.fields]\nteam_email = { type = \"text\", unique = true }\n[tables.club_team.fields]\nemail = { type = \"text\", unique = true }").unwrap();
+    for t in ["club", "club_team"] {
+        n.tables.insert(t.into(), add.tables[t].clone());
+    }
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    for (t, f) in [("club", "team_email"), ("club_team", "email")] {
+        s.ok("POST", &format!("/api/{t}"), As::Admin, Some(json!({ f: "x" }))).await;
+        assert_eq!(s.send("POST", &format!("/api/{t}"), As::Admin, Some(json!({ f: "x" }))).await.0, 409, "{t}.{f}");
+    }
+});
+
+both!(a_text_becomes_an_address_only_when_it_is_one, s, {
+    let c = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "code": "abc" }))).await;
+    let mut n = (*s.app.schema()).clone();
+    n.tables.get_mut("visits").unwrap().fields["code"] = toml::from_str("type = 'email'").unwrap();
+    let b = json!({ "schema": n });
+    assert_eq!(s.send("POST", "/admin/schema/apply", As::Admin, Some(b.clone())).await.0, 422);
+    s.ok("PATCH", &format!("/api/visits/{}", c["id"].as_str().unwrap()), As::Admin, Some(json!({ "code": "a@x.de" })))
+        .await;
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(b)).await;
+});
+
+both!(written_sql_reads_everything_and_runs_nothing, s, {
+    s.ok(
+        "POST",
+        "/api/visits",
+        As::Admin,
+        Some(json!({ "title": "v", "price": "1.50", "day": "2026-12-28", "done": true, "meta": { "a": 1 } })),
+    )
+    .await;
+    let q = async |sql: &str| s.send("POST", "/admin/sql", As::Admin, Some(json!({ "sql": sql }))).await;
+    let (st, r) = q("select * from visits").await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["columns"].as_array().unwrap().len(), r["rows"][0].as_array().unwrap().len());
+    let (_, r) = q("select title, id, title from visits").await;
+    assert_eq!((&r["rows"][0][0], &r["rows"][0][2]), (&json!("v"), &json!("v")));
+    for t in ["_accounts", "_sessions", "_codes", "_keys", "_state", "_webhooks", "_inbox", "_jobs", "_admins"] {
+        let (st, r) = q(&format!("select * from {t}")).await;
+        assert_eq!(st, 422, "{t}: {r}");
+        assert_eq!(q(&format!("select count(*) from visits where exists (select 1 from {t})")).await.0, 422, "{t}");
+    }
+    for t in crate::db::OPEN {
+        assert_eq!(q(&format!("select * from {t}")).await.0, 200, "{t}");
+    }
+    if matches!(s.app.db, crate::db::Db::Postgres(_)) {
+        let (_, r) = q("select price, day, done from visits").await;
+        assert_eq!(r["rows"], json!([["1.50", "2026-12-28", true]]));
+        for sql in [
+            "copy (select 1) to program 'true'",
+            "do $$ begin perform set_config('role', 'postgres', true); execute 'copy (select 1) to program ''true'''; end $$",
+        ] {
+            assert_eq!(q(sql).await.0, 422, "{sql}");
+        }
+    }
+});
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_is_not_in_the_team_can_still_leave() {
+    let s = Server::start(None).await;
+    let (_, t) = s.person("guest", "user", "red").await;
+    let call = |m: &str, path: &str, b: Value| {
+        s.http
+            .request(m.parse().unwrap(), format!("{}{path}", s.url))
+            .bearer_auth(&t)
+            .header("x-velesdb-admin", "1")
+            .json(&b)
+            .send()
+    };
+    assert_eq!(call("GET", "/auth/me", json!({})).await.unwrap().json::<Value>().await.unwrap()["admin"], Value::Null);
+    assert_eq!(call("GET", "/admin/overview", json!({})).await.unwrap().status(), 403);
+    let owner = json!({ "email": "owner@x.de", "password": "long enough" });
+    assert_eq!(call("POST", "/auth/sign-in", owner).await.unwrap().status(), 200);
+    assert_eq!(call("POST", "/auth/sign-out", json!({})).await.unwrap().status(), 204);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_may_need_a_second_factor() {
+    let s = Server::start(None).await;
+    let mut n = (*s.app.schema()).clone();
+    n.roles.get_mut("dispatcher").unwrap().mfa = true;
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    let (_, t) = s.person("dora", "dispatcher", "red").await;
+    assert_eq!(code(&s.get("visits", &[], As::Token(&t)).await.1), "mfa");
+    s.ok("GET", "/auth/me", As::Token(&t), None).await;
+    let (max, _) = s.person("max", "dispatcher", "red").await;
+    s.ok("PUT", &format!("/admin/team/{max}"), As::Admin, Some(json!({ "role": "viewer" }))).await;
+    let m = s.enter("max@x.de").await;
+    for path in ["/api/visits", "/auth/me"] {
+        let r = s.http.get(format!("{}{path}", s.url)).bearer_auth(&m).header("x-velesdb-as", "visitor");
+        assert_eq!(code(&r.send().await.unwrap().json().await.unwrap()), "mfa", "{path}");
+    }
+    let mut key = crate::passkey::tests::SoftKey::new();
+    let o = s.ok("POST", "/auth/passkeys/options", As::Token(&t), Some(json!({}))).await;
+    let a = key.create("127.0.0.1", &s.url, o["challenge"].as_str().unwrap());
+    s.ok("POST", "/auth/passkeys/add", As::Token(&t), Some(a)).await;
+    assert_eq!(s.get("visits", &[], As::Token(&t)).await.0, 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_hear_only_what_they_were_given() {
+    let s = Server::start(None).await;
+    let k = s.ok("POST", "/admin/keys", As::Admin, Some(json!({ "name": "k", "can": ["visits:read"] }))).await;
+    let k = k["key"].as_str().unwrap();
+    assert_eq!(s.send("GET", "/events?channels=room:1", As::Token(k), None).await.0, 403);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn letters_that_sign_in_are_for_owners() {
+    let s = Server::start(None).await;
+    let dev = s
+        .ok("POST", "/admin/people", As::Admin, Some(json!({ "email": "dev@x.de", "password": "long enough" })))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    s.ok("PUT", &format!("/admin/team/{dev}"), As::Admin, Some(json!({ "role": "developer" }))).await;
+    let t = s.enter("dev@x.de").await;
+    let call = |path: &str, m: &str, b: Value| {
+        let r = s
+            .http
+            .request(m.parse().unwrap(), format!("{}{path}", s.url))
+            .bearer_auth(&t)
+            .header("x-velesdb-admin", "1")
+            .json(&b);
+        async move { r.send().await.unwrap().status().as_u16() }
+    };
+    let body = json!({ "subject": "{{ link }}", "text": "x" });
+    assert_eq!(call("/admin/templates/link", "PUT", body.clone()).await, 403);
+    assert_eq!(call("/admin/templates/hello", "PUT", body).await, 204);
+    assert_eq!(call(&format!("/admin/people/{dev}"), "PATCH", json!({ "email": "owner2@x.de" })).await, 403);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_has_one_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = |data: &str| Config {
+        database: dir.path().join("t.db").to_str().unwrap().into(),
+        data: dir.path().join(data),
+        public_url: "http://x".into(),
+        test_services: false,
+        trust_proxy: false,
+        panel: None,
+    };
+    let app = App::open(config("a")).await.unwrap();
+    crate::functions::set_secret(&app, "TOKEN", "hush").await.unwrap();
+    let name = backup::create(&app, app.backups.as_ref()).await.unwrap();
+    assert!(App::open(config("b")).await.is_err());
+    let (db, data) = (dir.path().join("c.db"), dir.path().join("c"));
+    backup::restore(app.backups.as_ref(), &name, &backup::key(&app), db.to_str().unwrap(), &data).await.unwrap();
+    let copy = App::open(Config { database: db.to_str().unwrap().into(), ..config("c") }).await.unwrap();
+    assert_eq!(crate::functions::secret(&copy, "TOKEN").await.unwrap().as_deref(), Some("hush"));
+}

@@ -1,0 +1,1628 @@
+use crate::access;
+use crate::app::{App, Settings, audit_in};
+use crate::auth::{self, Client, Session};
+use crate::db::Who;
+use crate::error::{Error, Result};
+use crate::functions::{Can, Setup};
+use crate::http::{Body2, Caller, St};
+use crate::migrate::{self, Migration, Rename, RenameField};
+use crate::schema::{Schema, USERS};
+use crate::value::{Row, Val, iso, now_ms};
+use crate::{backup, crypto, track};
+use anyhow::Context;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+type Out = Result<Json<Value>>;
+
+pub fn router() -> Router<Arc<App>> {
+    Router::new()
+        .route("/admin/setup", get(setup_open).post(setup))
+        .route("/admin/overview", get(overview))
+        .route("/admin/schema", get(schema))
+        .route("/admin/schema/diff", post(schema_diff))
+        .route("/admin/schema/check", post(schema_check))
+        .route("/admin/schema/apply", post(schema_apply))
+        .route("/admin/migrations", get(migrations))
+        .route("/admin/migrations/undo", post(undo))
+        .route("/admin/changes", get(changes).post(change_open))
+        .route("/admin/changes/{name}", get(change_show).put(change_save).delete(change_drop))
+        .route("/admin/changes/{name}/apply", post(change_apply))
+        .route("/admin/access", get(matrix))
+        .route("/admin/rules/test", post(rules_test))
+        .route("/admin/rules/explain", post(rules_explain))
+        .route("/admin/rules/sql", get(rules_sql))
+        .route("/admin/people", get(people).post(person_add))
+        .route("/admin/people/{id}", get(person).patch(person_change).delete(person_drop))
+        .route("/admin/people/{id}/enter", post(person_enter))
+        .route("/admin/people/{id}/sign-out", post(person_sign_out))
+        .route("/admin/team", get(team))
+        .route("/admin/team/{id}", put(team_set).delete(team_drop))
+        .route("/admin/keys", get(keys).post(key_add))
+        .route("/admin/keys/{id}", delete(key_drop))
+        .route("/admin/settings", get(settings).patch(settings_set))
+        .route("/admin/secrets", get(secrets))
+        .route("/admin/secrets/{name}", put(secret_set).delete(secret_drop))
+        .route("/admin/logs", get(logs))
+        .route("/admin/audit", get(audit))
+        .route("/admin/jobs", get(jobs))
+        .route("/admin/jobs/{id}/retry", post(job_retry))
+        .route("/admin/inbox", get(inbox))
+        .route("/admin/send", post(send))
+        .route("/admin/templates", get(templates))
+        .route("/admin/templates/{name}", get(template).put(template_set).delete(template_drop))
+        .route("/admin/templates/{name}/preview", post(template_preview))
+        .route("/admin/webhooks", get(hooks).post(hook_add))
+        .route("/admin/webhooks/{id}", delete(hook_drop))
+        .route("/admin/functions", get(functions))
+        .route("/admin/functions/{name}", put(function_set).delete(function_drop))
+        .route("/admin/functions/{name}/run", post(function_run))
+        .route("/admin/files", get(files))
+        .route("/admin/backups", get(backups).post(backup_make))
+        .route("/admin/backups/key", get(backup_key))
+        .route("/admin/backups/{name}/check", post(backup_check))
+        .route("/admin/backups/{name}", delete(backup_drop))
+        .route("/admin/sql", post(sql))
+        .route("/admin/queries", get(queries))
+        .route("/admin/queries/{name}", put(query_set).delete(query_drop))
+        .route("/admin/boards", get(boards))
+        .route("/admin/boards/{name}", put(board_set).delete(board_drop))
+        .route("/admin/flags", get(flags))
+        .route("/admin/flags/{name}", put(flag_set).delete(flag_drop))
+        .route("/admin/advisor", get(advisor))
+        .route("/admin/analytics", get(analytics))
+        .route("/admin/analytics/funnel", post(funnel))
+        .route("/admin/analytics/retention", get(retention))
+        .route("/admin/ask", post(ask))
+        .route("/admin/codegen/{what}", get(codegen))
+        .route("/admin/import/{table}", post(import))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
+}
+
+/// `viewer` reads, `developer` changes the project, `owner` also people of the studio, keys, secrets and settings.
+pub fn admin<'a>(c: &'a Caller, need: &str) -> Result<&'a Session> {
+    let Caller::Admin { session, .. } = c else {
+        return Err(if matches!(c, Caller::Visitor(_)) {
+            Error::sign_in()
+        } else {
+            Error::forbidden("this is only for administrators")
+        });
+    };
+    let rank = |r: &str| ["viewer", "developer", "owner"].iter().position(|x| *x == r);
+    if rank(session.admin.as_deref().unwrap_or("")) >= rank(need) {
+        return Ok(session);
+    }
+    Err(Error::forbidden(format!("this needs the studio role {need}")))
+}
+
+pub fn careful<'a>(c: &'a Caller, need: &str) -> Result<&'a Session> {
+    let s = admin(c, need)?;
+    auth::need_sudo(s)?;
+    Ok(s)
+}
+
+fn rows(a: Vec<Vec<Val>>, names: &[&str]) -> Vec<Value> {
+    let list: Vec<String> = names.iter().map(ToString::to_string).collect();
+    a.into_iter()
+        .map(|r| {
+            let mut o = crate::db::row_of(&list, r);
+            for (k, v) in o.iter_mut() {
+                if (k == "at" || k.ends_with("_at") || k.ends_with("_until") || k == "last_seen")
+                    && let Some(ms) = v.as_i64()
+                {
+                    *v = iso(ms).into();
+                }
+            }
+            Value::Object(o)
+        })
+        .collect()
+}
+
+/// One page of a server table, newest first, by its own number.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PageQuery {
+    before: Option<i64>,
+    search: Option<String>,
+    status: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn page(app: &App, table: &str, cols: &[&str], q: &PageQuery, look: &[&str], cond: &str) -> Out {
+    let mut p: Vec<Val> = vec![q.before.unwrap_or(i64::MAX).into()];
+    let mut sql = format!("select {} from {table} where id < $1 and {cond}", cols.join(", "));
+    if let Some(s) = q.search.as_deref().filter(|s| !s.is_empty()) {
+        p.push(format!("%{}%", s.to_lowercase().replace('%', "")).into());
+        let any: Vec<String> = look.iter().map(|c| format!("lower(coalesce({c}, '')) like $2")).collect();
+        sql += &format!(" and ({})", any.join(" or "));
+    }
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let r = app.db.admin_read(&format!("{sql} order by id desc limit {limit}"), &p).await?;
+    let next = (r.len() as i64 == limit).then(|| r.last().map(|r| r[0].int())).flatten();
+    Ok(Json(json!({ "data": rows(r, cols), "next": next })))
+}
+
+/// The one-time token `serve` prints while the project has no owner.
+pub async fn setup_token(app: &App) -> Result<Option<String>> {
+    let owners = app.db.admin_read("select user_id from _admins limit 1", &[]).await?;
+    Ok(owners.is_empty().then(|| crypto::b64(&crypto::derive(&app.secret, "setup")[..15])))
+}
+
+async fn setup_open(State(app): St) -> Out {
+    Ok(Json(json!({ "needed": setup_token(&app).await?.is_some(), "name": app.settings().name })))
+}
+
+#[derive(Deserialize)]
+struct Setup1 {
+    token: String,
+    email: String,
+    password: String,
+    name: Option<String>,
+}
+
+async fn setup(State(app): St, c: Client, Body2(s): Body2<Setup1>) -> Result<Response> {
+    app.limit(format!("setup {}", c.ip), 10.0, 600_000.0)?;
+    let _one = app.migrating.lock().await;
+    let want = setup_token(&app).await?.ok_or_else(|| Error::conflict("done", "this project already has an owner"))?;
+    if !crypto::same(want.as_bytes(), s.token.trim().as_bytes()) {
+        return Err(Error::field("token", "is not the one the server printed"));
+    }
+    let id = make_owner(&app, &s.email, s.password).await?;
+    if let Some(n) = s.name.filter(|n| !n.trim().is_empty()) {
+        app.set_settings(Settings { name: n, ..(*app.settings()).clone() }).await?;
+    }
+    let e = auth::open_session(&app, &id, &c, "password", false, None).await?;
+    Ok(crate::http::entered(&app, e, true))
+}
+
+pub async fn make_owner(app: &App, email: &str, password: String) -> Result<String> {
+    let email = auth::good_email(email)?;
+    let f = Row::from_iter([("email".to_string(), email.into()), ("verified".into(), true.into())]);
+    let id = auth::add_user(app, f, Some(password), true).await?;
+    set_role(app, &id, "owner").await?;
+    Ok(id)
+}
+
+async fn set_role(app: &App, id: &str, role: &str) -> Result<()> {
+    if !["owner", "developer", "viewer"].contains(&role) {
+        return Err(Error::field("role", "is owner, developer or viewer"));
+    }
+    let mut tx = app.db.write(Who::Admin).await?;
+    if role != "owner" {
+        crate::http::keep_an_owner(&mut tx, id).await?;
+    }
+    tx.query(
+        "insert into _admins (user_id, role, created_at) values ($1, $2, $3) on conflict (user_id) do update set role = excluded.role",
+        &[id.into(), role.into(), now_ms().into()],
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn overview(State(app): St, c: Caller) -> Out {
+    admin(&c, "viewer")?;
+    let schema = app.schema();
+    let mut tables = Vec::new();
+    for t in schema.tables.keys() {
+        let n = app.db.admin_read(&format!("select count(*) from {}", crate::sql::ident(t)), &[]).await?[0][0].int();
+        tables.push(json!({ "name": t, "rows": n }));
+    }
+    let day = now_ms() - 86_400_000;
+    let one = |sql: &'static str| {
+        let app = app.clone();
+        async move { app.db.admin_read(sql, &[day.into()]).await.map(|r| r[0].clone()) }
+    };
+    let req = one("select count(*), coalesce(sum(case when status >= 500 then 1 else 0 end), 0), coalesce(avg(ms), 0.0) from _logs where at > $1 and method <> 'LOG'").await?;
+    let failed = one("select count(*) from _jobs where status = 'failed' and created_at > $1").await?;
+    let new = one("select count(*) from _accounts where created_at > $1").await?;
+    let hours = app
+        .db
+        .admin_read(
+            "select at / 3600000 * 3600000, count(*), sum(case when status >= 500 then 1 else 0 end) from _logs
+             where at > $1 and method <> 'LOG' group by 1 order by 1",
+            &[day.into()],
+        )
+        .await?;
+    let backup = app.state("backup").await?.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    Ok(Json(json!({
+        "name": app.settings().name, "panel": app.panel.is_some(), "version": env!("CARGO_PKG_VERSION"), "database": match app.db.dialect() { crate::sql::Dialect::Sqlite => "SQLite", crate::sql::Dialect::Postgres => "PostgreSQL" },
+        "started_at": iso(app.started), "tables": tables,
+        "requests": { "count": req[0].int(), "errors": req[1].int(), "ms": match &req[2] { Val::Float(f) => *f, v => v.int() as f64 } },
+        "hours": rows(hours, &["at", "requests", "errors"]), "failed_jobs": failed[0].int(), "new_people": new[0].int(), "backup": backup,
+    })))
+}
+
+async fn schema(State(app): St, c: Caller) -> Out {
+    admin(&c, "viewer")?;
+    let s = app.schema();
+    Ok(Json(json!({ "schema": *s, "toml": s.to_toml(), "hash": crypto::sha(s.to_toml()) })))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct Step {
+    name: String,
+    /// The schema to reach, as an object or as TOML. Or a ready migration.
+    schema: Option<Schema>,
+    toml: Option<String>,
+    migration: Option<String>,
+    rename_table: Vec<Rename>,
+    rename_field: Vec<RenameField>,
+    /// Why a table is opened to everybody. Needed when it is.
+    reason: String,
+}
+
+fn wrong(e: anyhow::Error) -> Error {
+    Error::new(StatusCode::UNPROCESSABLE_ENTITY, "migration", format!("{e:#}"))
+}
+
+fn migration_of(app: &App, s: &Step) -> Result<Migration> {
+    if let Some(m) = &s.migration {
+        return Migration::from_toml(m).map_err(wrong);
+    }
+    let to = match (&s.schema, &s.toml) {
+        (Some(s), _) => Schema::from_toml(&s.to_toml()).map_err(wrong)?,
+        (_, Some(t)) => Schema::from_toml(t).map_err(wrong)?,
+        _ => return Err(Error::bad("send schema, toml or migration")),
+    };
+    Migration::diff(&app.schema(), &to, s.rename_table.clone(), s.rename_field.clone()).map_err(wrong)
+}
+
+fn report(app: &App, m: &Migration) -> Result<Value> {
+    let old = app.schema();
+    let new = m.apply_to(&old).map_err(wrong)?;
+    Ok(json!({
+        "migration": m.to_toml(), "empty": m.is_empty(), "risky": m.is_risky(), "problems": new.problems(),
+        "wider": access::wider(&m.renamed(&old).map_err(wrong)?, &new), "schema": new.to_toml(),
+    }))
+}
+
+async fn schema_diff(State(app): St, c: Caller, Body2(s): Body2<Step>) -> Out {
+    admin(&c, "developer")?;
+    report(&app, &migration_of(&app, &s)?).map(Json)
+}
+
+/// Runs the migration for real and rolls it back, so what it says is what will happen.
+async fn schema_check(State(app): St, c: Caller, Body2(s): Body2<Step>) -> Out {
+    let who = admin(&c, "developer")?;
+    let m = migration_of(&app, &s)?;
+    raw_is_for_owners(&c, &m)?;
+    if !m.raw.is_empty() {
+        app.audit(&who.user, "schema.check", "", json!({ "migration": m.to_toml() })).await?;
+    }
+    let mut r = report(&app, &m)?;
+    if r["problems"].as_array().is_some_and(Vec::is_empty) {
+        let _one = app.migrating.lock().await;
+        match migrate::run(&app.db, &app.schema(), "check", &m, true).await {
+            Ok(o) => {
+                r["sql"] = json!(o.sql);
+                r["took_ms"] = o.took_ms.into();
+            }
+            Err(e) => r["error"] = format!("{e:#}").into(),
+        }
+    }
+    Ok(Json(r))
+}
+
+async fn schema_apply(State(app): St, c: Caller, Body2(s): Body2<Step>) -> Out {
+    let who = careful(&c, "developer")?;
+    let _one = app.migrating.lock().await;
+    let m = migration_of(&app, &s)?;
+    raw_is_for_owners(&c, &m)?;
+    let name = if s.name.is_empty() { migrate::stamped("studio") } else { s.name.clone() };
+    apply(&app, &who.user, &name, &m, &s.reason).await.map(Json)
+}
+
+fn raw_is_for_owners(c: &Caller, m: &Migration) -> Result<()> {
+    if m.raw.is_empty() { Ok(()) } else { careful(c, "owner").map(drop) }
+}
+
+/// The only way a schema changes on a running server.
+pub async fn apply(app: &App, who: &str, name: &str, m: &Migration, reason: &str) -> Result<Value> {
+    if m.is_empty() {
+        return Err(Error::bad("nothing changes"));
+    }
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) || name.len() > 100 {
+        return Err(Error::field("name", "is letters, digits, - and _"));
+    }
+    let old = app.schema();
+    let new = m.apply_to(&old).map_err(wrong)?;
+    let was = m.renamed(&old).map_err(wrong)?;
+    let open: Vec<Value> =
+        access::wider(&was, &new).into_iter().filter(|w| w["open"] == true && w["now"] == "always").collect();
+    if !open.is_empty() && reason.trim().is_empty() {
+        return Err(Error {
+            fields: open
+                .iter()
+                .map(|w| {
+                    (
+                        format!("{}.{}", w["table"].as_str().unwrap_or(""), w["action"].as_str().unwrap_or("")),
+                        "opens to everybody".to_string(),
+                    )
+                })
+                .collect(),
+            ..Error::new(StatusCode::UNPROCESSABLE_ENTITY, "reason", "this opens a table to everybody, say why")
+        });
+    }
+    // Lost data comes back only from a copy made before.
+    let kept = if m.loses(&old) { Some(backup::create(app, app.backups.as_ref()).await?) } else { None };
+    let o = migrate::run(&app.db, &old, name, m, false).await.map_err(wrong)?;
+    app.set_schema(o.schema);
+    app.audit(who, "schema.apply", name, json!({ "reason": reason, "backup": kept })).await?;
+    app.written.notify_waiters();
+    Ok(json!({ "name": name, "took_ms": o.took_ms, "backup": kept }))
+}
+
+const MIGRATIONS: [&str; 5] = ["name", "hash", "body", "at", "took_ms"];
+
+async fn migrations(State(app): St, c: Caller) -> Out {
+    admin(&c, "viewer")?;
+    let r = app.db.admin_read("select name, hash, body, at, took_ms from _migrations order by at desc", &[]).await?;
+    Ok(Json(json!({ "data": rows(r, &MIGRATIONS) })))
+}
+
+async fn undo(State(app): St, c: Caller) -> Out {
+    let who = careful(&c, "developer")?;
+    let _one = app.migrating.lock().await;
+    let sql = "select name, body, schema from _migrations order by at desc, name desc limit 1";
+    let r = app.db.admin_read(sql, &[]).await?.pop().ok_or_else(|| Error::bad("nothing to undo"))?;
+    let (m, before) =
+        (Migration::from_toml(&r[1].text()).map_err(wrong)?, Schema::from_toml(&r[2].text()).map_err(wrong)?);
+    let mut back = m.undo(&before, &app.schema()).map_err(wrong)?;
+    back.note = format!("Undo of {}", r[0].text());
+    let empty: Vec<String> = back.add_field.iter().map(|f| format!("{}.{}", f.table, f.name)).collect();
+    if !empty.is_empty() {
+        back.note += &format!(". Empty now: {}", empty.join(", "));
+    }
+    let mut done = apply(&app, &who.user, &migrate::stamped("undo"), &back, "undo").await?;
+    done["migration"] = back.to_toml().into();
+    Ok(Json(done))
+}
+
+const CHANGE: [&str; 6] = ["name", "title", "author", "status", "created_at", "updated_at"];
+
+async fn changes(State(app): St, c: Caller) -> Out {
+    admin(&c, "viewer")?;
+    let sql = format!("select {} from _changes order by updated_at desc limit 200", CHANGE.join(", "));
+    Ok(Json(json!({ "data": rows(app.db.admin_read(&sql, &[]).await?, &CHANGE) })))
+}
+
+#[derive(Deserialize)]
+struct Open {
+    name: String,
+    #[serde(default)]
+    title: String,
+}
+
+async fn change_open(State(app): St, c: Caller, Body2(o): Body2<Open>) -> Out {
+    let who = admin(&c, "developer")?;
+    if o.name.is_empty()
+        || o.name.len() > 60
+        || !o.name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err(Error::field("name", "is lowercase letters, digits and -"));
+    }
+    let s = app.schema().to_toml();
+    let now = now_ms();
+    app.db
+        .admin(
+            "insert into _changes (name, title, base, schema, author, status, created_at, updated_at) values ($1, $2, $3, $3, $4, 'open', $5, $5)",
+            &[o.name.clone().into(), o.title.into(), s.into(), who.user.clone().into(), now.into()],
+        )
+        .await?;
+    Ok(Json(json!({ "name": o.name })))
+}
+
+#[derive(Default, Deserialize, serde::Serialize)]
+#[serde(default)]
+struct Renames {
+    table: Vec<Rename>,
+    field: Vec<RenameField>,
+}
+
+struct ChangeSet {
+    renames: Renames,
+    base: Schema,
+    schema: Schema,
+    status: String,
+}
+
+async fn change(app: &App, name: &str) -> Result<ChangeSet> {
+    let r = app
+        .db
+        .admin_read("select base, schema, status, renames from _changes where name = $1", &[name.into()])
+        .await?
+        .pop();
+    let r = r.ok_or_else(Error::not_found)?;
+    Ok(ChangeSet {
+        base: Schema::from_toml(&r[0].text())?,
+        schema: Schema::from_toml(&r[1].text())?,
+        status: r[2].text(),
+        renames: serde_json::from_str(&r[3].text()).unwrap_or_default(),
+    })
+}
+
+/// Three-way merge by object. What both sides changed in different ways is a conflict for a person.
+fn rebase(c: &ChangeSet, main: &Schema) -> (Schema, Vec<String>) {
+    let mut out = main.clone();
+    let mut clash = Vec::new();
+    macro_rules! part {
+        ($at:expr, $base:expr, $mine:expr, $main:expr, $set:expr) => {
+            if $base != $mine && $mine != $main {
+                if $main == $base { $set } else { clash.push($at) }
+            }
+        };
+    }
+    for n in c.base.roles.keys().chain(c.schema.roles.keys()) {
+        let (b, m, x) = (c.base.roles.get(n), c.schema.roles.get(n), main.roles.get(n));
+        part!(format!("roles.{n}"), b, m, x, {
+            match m {
+                Some(r) => drop(out.roles.insert(n.clone(), r.clone())),
+                None => drop(out.roles.remove(n)),
+            }
+        });
+    }
+    for n in c.base.channels.keys().chain(c.schema.channels.keys()) {
+        let (b, m, x) = (c.base.channels.get(n), c.schema.channels.get(n), main.channels.get(n));
+        part!(format!("channels.{n}"), b, m, x, {
+            match m {
+                Some(r) => drop(out.channels.insert(n.clone(), r.clone())),
+                None => drop(out.channels.remove(n)),
+            }
+        });
+    }
+    for n in c.base.tables.keys().chain(c.schema.tables.keys()) {
+        let (b, m, x) = (c.base.tables.get(n), c.schema.tables.get(n), main.tables.get(n));
+        let (Some(b), Some(m), Some(x)) = (b, m, x) else {
+            part!(n.clone(), b, m, x, {
+                match m {
+                    Some(t) => drop(out.tables.insert(n.clone(), t.clone())),
+                    None => drop(out.tables.remove(n)),
+                }
+            });
+            continue;
+        };
+        let Some(t) = out.tables.get_mut(n) else { continue };
+        part!(format!("{n}.rules"), b.rules, m.rules, x.rules, t.rules.clone_from(&m.rules));
+        part!(format!("{n}.indexes"), b.indexes, m.indexes, x.indexes, t.indexes.clone_from(&m.indexes));
+        part!(format!("{n}.note"), b.note, m.note, x.note, t.note.clone_from(&m.note));
+        for f in b.fields.keys().chain(m.fields.keys()) {
+            let (bf, mf, xf) = (b.fields.get(f), m.fields.get(f), x.fields.get(f));
+            part!(format!("{n}.{f}"), bf, mf, xf, {
+                match mf {
+                    Some(v) => drop(t.fields.insert(f.clone(), v.clone())),
+                    None => drop(t.fields.shift_remove(f)),
+                }
+            });
+        }
+    }
+    clash.sort();
+    clash.dedup();
+    (out, clash)
+}
+
+async fn change_show(State(app): St, c: Caller, Path(name): Path<String>) -> Out {
+    admin(&c, "viewer")?;
+    let set = change(&app, &name).await?;
+    let main = app.schema();
+    let (to, clash) = rebase(&set, &main);
+    let m = if clash.is_empty() {
+        Migration::diff(&main, &to, set.renames.table.clone(), set.renames.field.clone())
+    } else {
+        Ok(Migration::default())
+    };
+    let mut r = report(&app, &m.map_err(wrong)?)?;
+    r["renames"] = json!(set.renames);
+    r["name"] = name.into();
+    r["status"] = set.status.into();
+    r["conflicts"] = json!(clash);
+    r["own"] = json!(set.schema);
+    Ok(Json(r))
+}
+
+async fn change_save(State(app): St, c: Caller, Path(name): Path<String>, Body2(s): Body2<Step>) -> Out {
+    admin(&c, "developer")?;
+    let to = match (&s.schema, &s.toml) {
+        (Some(s), _) => Schema::from_toml(&s.to_toml()).map_err(wrong)?,
+        (_, Some(t)) => Schema::from_toml(t).map_err(wrong)?,
+        _ => return Err(Error::bad("send schema or toml")),
+    };
+    let base = change(&app, &name).await?.base;
+    Migration::diff(&base, &to, s.rename_table.clone(), s.rename_field.clone()).map_err(wrong)?;
+    let renames = json!(Renames { table: s.rename_table, field: s.rename_field }).to_string();
+    let sql = "update _changes set schema = $1, renames = $2, updated_at = $3 where name = $4 and status = 'open' returning name";
+    if app.db.admin(sql, &[to.to_toml().into(), renames.into(), now_ms().into(), name.clone().into()]).await?.is_empty()
+    {
+        return Err(Error::not_found());
+    }
+    change_show(State(app), c, Path(name)).await
+}
+
+async fn change_drop(State(app): St, c: Caller, Path(name): Path<String>) -> Result<StatusCode> {
+    admin(&c, "developer")?;
+    app.db.admin("delete from _changes where name = $1", &[name.into()]).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Reason {
+    reason: String,
+}
+
+async fn change_apply(State(app): St, c: Caller, Path(name): Path<String>, Body2(r): Body2<Reason>) -> Out {
+    let who = careful(&c, "developer")?;
+    let _one = app.migrating.lock().await;
+    let set = change(&app, &name).await?;
+    if set.status != "open" {
+        return Err(Error::conflict("applied", "this change is already applied"));
+    }
+    let main = app.schema();
+    let (to, clash) = rebase(&set, &main);
+    if !clash.is_empty() {
+        return Err(Error {
+            fields: clash.into_iter().map(|c| (c, "was also changed on main".to_string())).collect(),
+            ..Error::conflict("conflict", "somebody changed the same things on main")
+        });
+    }
+    let m = Migration::diff(&main, &to, set.renames.table, set.renames.field).map_err(wrong)?;
+    let step = migrate::stamped(&name);
+    let out = apply(&app, &who.user, &step, &m, &r.reason).await?;
+    app.db
+        .admin(
+            "update _changes set status = 'applied', updated_at = $1 where name = $2",
+            &[now_ms().into(), name.into()],
+        )
+        .await?;
+    Ok(Json(out))
+}
+
+async fn matrix(State(app): St, c: Caller) -> Out {
+    admin(&c, "viewer")?;
+    Ok(Json(access::matrix(&app.schema())))
+}
+
+#[derive(Deserialize)]
+struct Toml {
+    toml: String,
+}
+
+async fn rules_test(State(app): St, c: Caller, Body2(t): Body2<Toml>) -> Out {
+    admin(&c, "developer")?;
+    let suite: access::Suite = toml::from_str(&t.toml).map_err(|e| Error::bad(e.to_string()))?;
+    let schema = app.schema();
+    let r = access::run_tests(&app.scope(&schema, None), &suite).await?;
+    Ok(Json(json!({ "ok": r.iter().all(|t| t["ok"] == true), "tests": r })))
+}
+
+#[derive(Deserialize)]
+struct Explain {
+    table: String,
+    id: String,
+    #[serde(rename = "do")]
+    what: crate::schema::Action,
+    /// Nobody means a visitor.
+    user: Option<String>,
+    next: Option<Row>,
+}
+
+async fn rules_explain(State(app): St, c: Caller, Body2(x): Body2<Explain>) -> Out {
+    admin(&c, "viewer")?;
+    let schema = app.schema();
+    let scope = app.scope(&schema, None);
+    let who = match &x.user {
+        Some(u) => app.auth_of(u, 0).await?.ok_or_else(|| Error::field("user", "does not exist"))?,
+        None => crate::sql::Auth::default(),
+    };
+    let mut tx = app.db.read(Who::Admin).await?;
+    let old = scope.get_in(&mut tx, &x.table, &x.id, None).await?.ok_or_else(Error::not_found)?;
+    let Some(rule) = scope.table(&x.table)?.rules.get(x.what) else {
+        return Ok(Json(json!({ "rule": null, "value": false, "parts": [] })));
+    };
+    let e = crate::expr::parse(rule).map_err(|e| Error::bad(e.to_string()))?;
+    let next: Row = old.clone().into_iter().chain(x.next.unwrap_or_default()).collect();
+    let next = (x.what == crate::schema::Action::Update).then_some(&next);
+    access::explain(&scope, &mut tx, &x.table, &e, &who, &old, next).await.map(Json)
+}
+
+async fn rules_sql(State(app): St, c: Caller) -> Out {
+    admin(&c, "viewer")?;
+    let role = if let crate::db::Db::Postgres(p) = &app.db { p.app_role.clone() } else { "app".into() };
+    Ok(Json(json!({ "sql": crate::ddl::policies(&app.schema(), &role)? })))
+}
+
+async fn people(State(app): St, c: Caller, Query(mut q): Query<crate::records::ListQuery>) -> Out {
+    admin(&c, "viewer")?;
+    q.count.get_or_insert_with(|| "about".into());
+    let schema = app.schema();
+    let mut out = app.scope(&schema, None).list(USERS, &q).await?;
+    let ids: Vec<Value> = out["data"].as_array().into_iter().flatten().map(|r| r["id"].clone()).collect();
+    let list = match app.db.dialect() {
+        crate::sql::Dialect::Sqlite => "(select value from json_each($1))",
+        crate::sql::Dialect::Postgres => "(select jsonb_array_elements_text($1::text::jsonb))",
+    };
+    let sql = format!(
+        "select a.user_id, a.last_seen, a.banned_until, case when a.totp is null then 0 else 1 end,
+         (select count(*) from _passkeys p where p.user_id = a.user_id), d.role
+         from _accounts a left join _admins d on d.user_id = a.user_id where a.user_id in {list}"
+    );
+    let extra = app.db.admin_read(&sql, &[Value::Array(ids).to_string().into()]).await?;
+    let extra = rows(extra, &["id", "last_seen", "banned_until", "totp", "passkeys", "studio"]);
+    for r in out["data"].as_array_mut().into_iter().flatten() {
+        r["account"] = extra.iter().find(|e| e["id"] == r["id"]).cloned().unwrap_or(Value::Null);
+    }
+    Ok(Json(out))
+}
+
+async fn person(State(app): St, c: Caller, Path(id): Path<String>) -> Out {
+    admin(&c, "viewer")?;
+    let schema = app.schema();
+    let user = app.scope(&schema, None).get(USERS, &id, None).await?;
+    let p: [Val; 1] = [id.clone().into()];
+    let acc = app
+        .db
+        .admin_read("select created_at, last_seen, banned_until, case when totp is null then 0 else 1 end from _accounts where user_id = $1", &p)
+        .await?;
+    let ses = app
+        .db
+        .admin_read("select id, created_at, seen_at, method, ip, agent from _sessions where user_id = $1 order by seen_at desc limit 50", &p)
+        .await?;
+    let ids = app.db.admin_read("select provider, email, created_at from _identities where user_id = $1", &p).await?;
+    let keys = app.db.admin_read("select id, name, created_at, used_at from _passkeys where user_id = $1", &p).await?;
+    Ok(Json(json!({
+        "user": user, "account": rows(acc, &["created_at", "last_seen", "banned_until", "totp"]).pop(),
+        "sessions": rows(ses, &["id", "created_at", "seen_at", "method", "ip", "agent"]),
+        "identities": rows(ids, &["provider", "email", "created_at"]), "passkeys": rows(keys, &["id", "name", "created_at", "used_at"]),
+    })))
+}
+
+async fn person_add(State(app): St, c: Caller, Body2(mut r): Body2<Row>) -> Out {
+    let who = admin(&c, "developer")?;
+    let password = r.shift_remove("password").and_then(|p| p.as_str().map(str::to_string)).filter(|p| !p.is_empty());
+    let invite = r.shift_remove("invite") == Some(true.into());
+    let id = auth::add_user(&app, r.clone(), password, true).await?;
+    app.audit(&who.user, "people.add", &id, json!({})).await?;
+    if invite && let Some(email) = r.get("email").and_then(Value::as_str) {
+        let email = auth::good_email(email)?;
+        let token = auth::put_code(&app, "link", Some(&id), Some(&email), "", 7 * 86_400_000).await?.0;
+        let link = format!("{}/auth/link?token={token}", app.config.public_url);
+        crate::mail::queue(&app, "mail", &email, "invite", &json!({ "link": link })).await?;
+    }
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn person_change(State(app): St, c: Caller, Path(id): Path<String>, Body2(mut r): Body2<Row>) -> Out {
+    // Whoever sets the address can reset the password.
+    let email = r.contains_key("email");
+    let who = if email { careful(&c, "developer")? } else { admin(&c, "developer")? };
+    shield(&app, who, &id).await?;
+    if email && who.user == id && who.admin.as_deref() != Some("owner") {
+        // Instances of a panel know people by the address.
+        return Err(Error::forbidden("only an owner can change the address of a person of the studio"));
+    }
+    let schema = app.schema();
+    let until = r.shift_remove("banned_until");
+    if until.as_ref().is_some_and(|u| !u.is_null()) || r.contains_key("email") {
+        crate::panel::dismiss(&app, &id).await?;
+    }
+    let mut tx = app.db.write(Who::Admin).await?;
+    if let Some(u) = &until {
+        let ms: Val = match u {
+            Value::Null => Val::Null,
+            v => {
+                let t = v
+                    .as_str()
+                    .and_then(|s| crate::value::norm_time(s).ok())
+                    .ok_or_else(|| Error::field("banned_until", "must be a time"))?;
+                t.parse::<jiff::Timestamp>().map_err(Error::internal)?.as_millisecond().into()
+            }
+        };
+        tx.query("update _accounts set banned_until = $1 where user_id = $2", &[ms, id.clone().into()]).await?;
+        tx.query("delete from _sessions where user_id = $1", &[id.clone().into()]).await?;
+    }
+    let row = crate::records::Scope { staff: true, ..app.scope(&schema, None) }
+        .update_in(&mut tx, USERS, &id, &r, None)
+        .await?;
+    let fields: Vec<&String> = r.keys().collect();
+    audit_in(&mut tx, &who.user, "people.change", &id, json!({ "fields": fields, "banned_until": until })).await?;
+    tx.commit().await?;
+    app.written.notify_waiters();
+    Ok(Json(Value::Object(row)))
+}
+
+/// A developer must not become an owner by taking over the account of one.
+async fn shield(app: &App, who: &Session, id: &str) -> Result<()> {
+    if who.admin.as_deref() == Some("owner") || who.user == id {
+        return Ok(());
+    }
+    let r = app.db.admin_read("select role from _admins where user_id = $1", &[id.into()]).await?;
+    if r.is_empty() { Ok(()) } else { Err(Error::forbidden("only an owner can change people of the studio")) }
+}
+
+async fn person_drop(State(app): St, c: Caller, Path(id): Path<String>) -> Result<StatusCode> {
+    let who = careful(&c, "developer")?;
+    shield(&app, who, &id).await?;
+    crate::http::remove_user(&app, &id).await?;
+    app.audit(&who.user, "people.delete", &id, json!({})).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Signs an administrator in as a person for an hour. The person sees it in the list of sessions.
+async fn person_enter(State(app): St, c: Caller, cl: Client, Path(id): Path<String>, Body2(r): Body2<Reason>) -> Out {
+    let who = careful(&c, "owner")?;
+    if r.reason.trim().is_empty() {
+        return Err(Error::field("reason", "is required"));
+    }
+    let staff = app.db.admin_read("select role from _admins where user_id = $1", &[id.clone().into()]).await?;
+    if !staff.is_empty() {
+        return Err(Error::forbidden("nobody can enter as a person of the studio"));
+    }
+    app.audit(&who.user, "people.enter", &id, json!({ "reason": r.reason })).await?;
+    let e = auth::open_session(&app, &id, &cl, "admin", false, Some(who.user.clone())).await?;
+    Ok(Json(json!(e)))
+}
+
+async fn person_sign_out(State(app): St, c: Caller, Path(id): Path<String>) -> Result<StatusCode> {
+    let who = admin(&c, "developer")?;
+    shield(&app, who, &id).await?;
+    app.db.admin("delete from _sessions where user_id = $1", &[id.clone().into()]).await?;
+    app.audit(&who.user, "people.sign-out", &id, json!({})).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn team(State(app): St, c: Caller) -> Out {
+    admin(&c, "viewer")?;
+    let sql = "select a.user_id, u.\"email\", u.\"name\", a.role, a.created_at, c.last_seen from _admins a
+               join \"users\" u on u.\"id\" = a.user_id join _accounts c on c.user_id = a.user_id order by a.created_at";
+    Ok(Json(
+        json!({ "data": rows(app.db.admin_read(sql, &[]).await?, &["id", "email", "name", "role", "created_at", "last_seen"]) }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct RoleOnly {
+    role: String,
+}
+
+async fn team_set(State(app): St, c: Caller, Path(id): Path<String>, Body2(r): Body2<RoleOnly>) -> Result<StatusCode> {
+    let who = careful(&c, "owner")?;
+    set_role(&app, &id, &r.role).await?;
+    crate::panel::dismiss(&app, &id).await?;
+    app.audit(&who.user, "team.set", &id, json!({ "role": r.role })).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn team_drop(State(app): St, c: Caller, Path(id): Path<String>) -> Result<StatusCode> {
+    let who = careful(&c, "owner")?;
+    crate::panel::dismiss(&app, &id).await?;
+    let mut tx = app.db.write(Who::Admin).await?;
+    crate::http::keep_an_owner(&mut tx, &id).await?;
+    tx.query("delete from _admins where user_id = $1", &[id.clone().into()]).await?;
+    audit_in(&mut tx, &who.user, "team.drop", &id, json!({})).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+const KEY: [&str; 8] = ["id", "name", "hint", "can", "created_at", "used_at", "expires_at", "revoked_at"];
+
+async fn keys(State(app): St, c: Caller) -> Out {
+    admin(&c, "viewer")?;
+    let r = app.db.admin_read(&format!("select {} from _keys order by created_at desc", KEY.join(", ")), &[]).await?;
+    let mut list = rows(r, &KEY);
+    for k in &mut list {
+        k["can"] = k["can"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
+    }
+    Ok(Json(json!({ "data": list })))
+}
+
+#[derive(Deserialize)]
+struct NewKey {
+    name: String,
+    can: Can,
+    days: Option<i64>,
+}
+
+async fn key_add(State(app): St, c: Caller, Body2(k): Body2<NewKey>) -> Out {
+    let who = careful(&c, "owner")?;
+    if k.name.trim().is_empty() {
+        return Err(Error::field("name", "is required"));
+    }
+    if k.can.0.is_empty() || k.can.0.iter().any(|c| c.split_once(':').is_none_or(|(w, a)| w.is_empty() || a.is_empty()))
+    {
+        return Err(Error::field("can", "is a list like visits:read"));
+    }
+    let (token, id, now) = (crypto::token("vk"), uuid::Uuid::now_v7().to_string(), now_ms());
+    app.db
+        .admin(
+            "insert into _keys (id, name, hash, hint, can, created_at, expires_at) values ($1, $2, $3, $4, $5, $6, $7)",
+            &[
+                id.clone().into(),
+                k.name.clone().into(),
+                crypto::sha(&token).into(),
+                token[..7].into(),
+                json!(k.can).to_string().into(),
+                now.into(),
+                k.days.map(|d| now + d.clamp(1, 3650) * 86_400_000).into(),
+            ],
+        )
+        .await?;
+    app.audit(&who.user, "key.add", &id, json!({ "name": k.name, "can": k.can })).await?;
+    Ok(Json(json!({ "id": id, "key": token })))
+}
+
+async fn key_drop(State(app): St, c: Caller, Path(id): Path<String>) -> Result<StatusCode> {
+    let who = admin(&c, "owner")?;
+    app.db
+        .admin(
+            "update _keys set revoked_at = $1 where id = $2 and revoked_at is null",
+            &[now_ms().into(), id.clone().into()],
+        )
+        .await?;
+    app.audit(&who.user, "key.revoke", &id, json!({})).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn settings(State(app): St, c: Caller) -> Out {
+    admin(&c, "viewer")?;
+    Ok(Json(json!({
+        "settings": *app.settings(), "providers": app.identities.keys().collect::<Vec<_>>(),
+        "services": { "files": app.blobs.name(), "backups": app.backups.name(),
+            "couriers": app.couriers.iter().map(|(k, c)| (k.to_string(), Value::from(c.name()))).collect::<serde_json::Map<_, _>>() },
+        "public_url": app.config.public_url,
+    })))
+}
+
+async fn settings_set(State(app): St, c: Caller, Body2(r): Body2<Row>) -> Out {
+    let who = careful(&c, "owner")?;
+    let mut v = json!(*app.settings());
+    for (k, x) in &r {
+        if v.get(k).is_none() {
+            return Err(Error::field(k, "does not exist"));
+        }
+        v[k] = x.clone();
+    }
+    let s: Settings = serde_json::from_value(v).map_err(|e| Error::bad(e.to_string()))?;
+    let days = [
+        ("session_days", s.session_days),
+        ("idle_days", s.idle_days),
+        ("log_days", s.log_days),
+        ("event_days", s.event_days),
+        ("track_days", s.track_days),
+    ];
+    if let Some((n, _)) = days.iter().find(|(_, d)| !(1..=3650).contains(d)) {
+        return Err(Error::field(n, "is from 1 to 3650"));
+    }
+    if !(1..=1024).contains(&s.file_limit_mb) {
+        return Err(Error::field("file_limit_mb", "is from 1 to 1024"));
+    }
+    if s.origins
+        .iter()
+        .any(|o| o == "*" || !(o.starts_with("https://") || o.starts_with("http://")) || o.matches('/').count() != 2)
+    {
+        return Err(Error::field("origins", "are addresses like https://app.example.com"));
+    }
+    app.set_settings(s).await?;
+    app.audit(&who.user, "settings.set", "", json!({ "fields": r.keys().collect::<Vec<_>>() })).await?;
+    settings(State(app), c).await
+}
+
+async fn secrets(State(app): St, c: Caller) -> Out {
+    admin(&c, "developer")?;
+    let r = app.db.admin_read("select key from _state where key like 'secret %' order by key", &[]).await?;
+    let names: Vec<String> = r.iter().map(|r| r[0].text()["secret ".len()..].to_string()).collect();
+    Ok(Json(json!({ "data": names })))
+}
+
+#[derive(Deserialize)]
+struct ValueOnly {
+    value: String,
+}
+
+async fn secret_set(
+    State(app): St,
+    c: Caller,
+    Path(n): Path<String>,
+    Body2(v): Body2<ValueOnly>,
+) -> Result<StatusCode> {
+    let who = careful(&c, "owner")?;
+    if n.is_empty() || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(Error::field("name", "is letters, digits and _"));
+    }
+    crate::functions::set_secret(&app, &n, &v.value).await?;
+    app.audit(&who.user, "secret.set", &n, json!({})).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn secret_drop(State(app): St, c: Caller, Path(n): Path<String>) -> Result<StatusCode> {
+    let who = careful(&c, "owner")?;
+    app.db.admin("delete from _state where key = $1", &[format!("secret {n}").into()]).await?;
+    app.audit(&who.user, "secret.drop", &n, json!({})).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn logs(State(app): St, c: Caller, Query(q): Query<PageQuery>) -> Out {
+    admin(&c, "viewer")?;
+    let cond = match q.status.as_deref() {
+        Some("errors") => "status >= 400",
+        Some("broken") => "status >= 500",
+        Some("functions") => "method = 'LOG'",
+        _ => "1 = 1",
+    };
+    page(
+        &app,
+        "_logs",
+        &["id", "at", "method", "path", "status", "ms", "user_id", "detail"],
+        &q,
+        &["path", "user_id", "detail"],
+        cond,
+    )
+    .await
+}
+
+async fn audit(State(app): St, c: Caller, Query(q): Query<PageQuery>) -> Out {
+    admin(&c, "viewer")?;
+    page(
+        &app,
+        "_audit",
+        &["id", "at", "actor", "action", "target", "detail"],
+        &q,
+        &["actor", "action", "target"],
+        "1 = 1",
+    )
+    .await
+}
+
+fn status_is(q: &PageQuery, known: &[&'static str]) -> String {
+    known.iter().find(|k| q.status.as_deref() == Some(**k)).map_or("1 = 1".into(), |k| format!("status = '{k}'"))
+}
+
+async fn jobs(State(app): St, c: Caller, Query(q): Query<PageQuery>) -> Out {
+    admin(&c, "viewer")?;
+    let cond = status_is(&q, &["ready", "running", "done", "failed"]);
+    page(
+        &app,
+        "_jobs",
+        &["id", "kind", "payload", "run_at", "tries", "max_tries", "status", "error", "created_at", "done_at"],
+        &q,
+        &["kind", "payload", "error"],
+        &cond,
+    )
+    .await
+}
+
+async fn job_retry(State(app): St, c: Caller, Path(id): Path<i64>) -> Result<StatusCode> {
+    admin(&c, "developer")?;
+    let sql =
+        "update _jobs set status = 'ready', tries = 0, run_at = $1 where id = $2 and status = 'failed' returning id";
+    if app.db.admin(sql, &[now_ms().into(), id.into()]).await?.is_empty() {
+        return Err(Error::not_found());
+    }
+    app.job_ready.notify_one();
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn inbox(State(app): St, c: Caller, Query(q): Query<PageQuery>) -> Out {
+    admin(&c, "developer")?;
+    let cond = status_is(&q, &["queued", "sent", "failed", "suppressed"]);
+    let cols = [
+        "id",
+        "at",
+        "channel",
+        "recipient",
+        "subject",
+        "body",
+        "html",
+        "template",
+        "status",
+        "error",
+        "tries",
+        "sent_at",
+    ];
+    let Json(mut r) = page(&app, "_inbox", &cols, &q, &["recipient", "subject"], &cond).await?;
+    for m in r["data"].as_array_mut().into_iter().flatten() {
+        if m["body"].as_str().is_some_and(|b| b.starts_with(crate::mail::SEALED)) {
+            m["body"] = Value::Null;
+        }
+    }
+    Ok(Json(r))
+}
+
+#[derive(Deserialize)]
+struct Send {
+    #[serde(default = "mail_channel")]
+    channel: String,
+    to: String,
+    template: String,
+    #[serde(default)]
+    params: Value,
+}
+fn mail_channel() -> String {
+    "mail".into()
+}
+
+async fn send(State(app): St, c: Caller, Body2(s): Body2<Send>) -> Result<StatusCode> {
+    match &c {
+        Caller::Key { can, .. } => can.need(&s.channel, "send")?,
+        _ => drop(admin(&c, "developer")?),
+    }
+    let params = if s.params.is_object() { s.params } else { json!({}) };
+    crate::mail::queue(&app, &s.channel, &s.to, &s.template, &params).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn templates(State(app): St, c: Caller) -> Out {
+    admin(&c, "viewer")?;
+    let r = app.db.admin_read("select name, subject, updated_at from _templates order by name", &[]).await?;
+    let mut list = rows(r, &["name", "subject", "updated_at"]);
+    for (n, s, _) in crate::mail::OWN {
+        if !list.iter().any(|t| t["name"] == n) {
+            list.push(json!({ "name": n, "subject": s, "updated_at": null }));
+        }
+    }
+    Ok(Json(json!({ "data": list })))
+}
+
+async fn template(State(app): St, c: Caller, Path(n): Path<String>) -> Out {
+    admin(&c, "viewer")?;
+    let t = crate::mail::template(&app, &n).await?;
+    Ok(Json(json!({ "name": n, "subject": t.subject, "text": t.text, "html": t.html })))
+}
+
+#[derive(Deserialize)]
+struct NewTemplate {
+    subject: String,
+    text: String,
+    #[serde(default)]
+    html: String,
+    #[serde(default)]
+    params: Value,
+}
+
+impl NewTemplate {
+    fn parts(&self) -> crate::mail::Template {
+        crate::mail::Template { subject: self.subject.clone(), text: self.text.clone(), html: self.html.clone() }
+    }
+}
+
+async fn template_set(
+    State(app): St,
+    c: Caller,
+    Path(n): Path<String>,
+    Body2(t): Body2<NewTemplate>,
+) -> Result<StatusCode> {
+    // With another text such a letter could carry its link elsewhere.
+    let who = admin(&c, if crate::mail::holds_key(&n) { "owner" } else { "developer" })?;
+    let mut env = minijinja::Environment::new();
+    for (k, v) in [("subject", &t.subject), ("text", &t.text), ("html", &t.html)] {
+        env.add_template_owned(k, v.clone()).map_err(|e| Error::field(k, format!("{e:#}")))?;
+    }
+    app.db
+        .admin(
+            "insert into _templates (name, subject, body, html, updated_at) values ($1, $2, $3, $4, $5)
+             on conflict (name) do update set subject = excluded.subject, body = excluded.body, html = excluded.html, updated_at = excluded.updated_at",
+            &[n.clone().into(), t.subject.into(), t.text.into(), t.html.into(), now_ms().into()],
+        )
+        .await?;
+    app.audit(&who.user, "template.set", &n, json!({})).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn template_drop(State(app): St, c: Caller, Path(n): Path<String>) -> Result<StatusCode> {
+    admin(&c, if crate::mail::holds_key(&n) { "owner" } else { "developer" })?;
+    app.db.admin("delete from _templates where name = $1", &[n.into()]).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn template_preview(State(app): St, c: Caller, Path(_): Path<String>, Body2(t): Body2<NewTemplate>) -> Out {
+    admin(&c, "developer")?;
+    let mut p = if t.params.is_object() { t.params.clone() } else { json!({}) };
+    p["app"] = app.settings().name.clone().into();
+    let m = crate::mail::render(&t.parts(), &p)?;
+    Ok(Json(json!(m)))
+}
+
+async fn hooks(State(app): St, c: Caller) -> Out {
+    admin(&c, "viewer")?;
+    let r = app
+        .db
+        .admin_read("select id, url, events, enabled, created_at from _webhooks order by created_at", &[])
+        .await?;
+    Ok(Json(json!({ "data": rows(r, &["id", "url", "events", "enabled", "created_at"]) })))
+}
+
+#[derive(Deserialize)]
+struct NewHook {
+    url: String,
+    events: Vec<String>,
+}
+
+async fn hook_add(State(app): St, c: Caller, Body2(h): Body2<NewHook>) -> Out {
+    let who = careful(&c, "developer")?;
+    if !reqwest::Url::parse(&h.url).is_ok_and(|u| u.scheme() == "https" && u.username().is_empty()) {
+        return Err(Error::field("url", "must start with https://"));
+    }
+    if h.events.is_empty() {
+        return Err(Error::field("events", "is a list like visits.update"));
+    }
+    let (id, secret) = (uuid::Uuid::now_v7().to_string(), crypto::token("wh"));
+    app.db
+        .admin(
+            "insert into _webhooks (id, url, events, secret, enabled, created_at) values ($1, $2, $3, $4, 1, $5)",
+            &[
+                id.clone().into(),
+                h.url.into(),
+                json!(h.events).to_string().into(),
+                crate::functions::seal(&app, &secret).into(),
+                now_ms().into(),
+            ],
+        )
+        .await?;
+    app.audit(&who.user, "webhook.add", &id, json!({})).await?;
+    Ok(Json(json!({ "id": id, "secret": secret })))
+}
+
+async fn hook_drop(State(app): St, c: Caller, Path(id): Path<String>) -> Result<StatusCode> {
+    let who = admin(&c, "developer")?;
+    app.db.admin("delete from _webhooks where id = $1", &[id.clone().into()]).await?;
+    app.audit(&who.user, "webhook.drop", &id, json!({})).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn functions(State(app): St, c: Caller) -> Out {
+    admin(&c, "viewer")?;
+    let r = app
+        .db
+        .admin_read("select name, config, length(wasm), version, updated_at from _functions order by name", &[])
+        .await?;
+    let mut list = rows(r, &["name", "config", "size", "version", "updated_at"]);
+    for f in &mut list {
+        f["config"] = f["config"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
+    }
+    Ok(Json(json!({ "data": list })))
+}
+
+#[derive(Deserialize)]
+struct NewFunction {
+    /// The module in base64. Empty keeps the stored one.
+    #[serde(default)]
+    wasm: String,
+    #[serde(default)]
+    config: Setup,
+}
+
+async fn function_set(
+    State(app): St,
+    c: Caller,
+    Path(n): Path<String>,
+    Body2(f): Body2<NewFunction>,
+) -> Result<StatusCode> {
+    let who = careful(&c, "developer")?;
+    use base64::Engine;
+    let wasm = if f.wasm.is_empty() {
+        let sql = "select wasm from _functions where name = $1";
+        let r = app.db.admin_read(sql, &[n.clone().into()]).await?.pop();
+        r.and_then(|r| crypto::unb64(&r[0].text())).ok_or_else(|| Error::field("wasm", "is required"))?
+    } else {
+        base64::engine::general_purpose::STANDARD
+            .decode(f.wasm.trim())
+            .ok()
+            .or_else(|| crypto::unb64(f.wasm.trim()))
+            .ok_or_else(|| Error::field("wasm", "must be base64"))?
+    };
+    crate::functions::save(&app, &n, wasm, &f.config).await?;
+    app.audit(&who.user, "function.set", &n, json!(f.config)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn function_drop(State(app): St, c: Caller, Path(n): Path<String>) -> Result<StatusCode> {
+    let who = admin(&c, "developer")?;
+    app.db.admin("delete from _functions where name = $1", &[n.clone().into()]).await?;
+    app.db.admin("delete from _schedules where name = $1", &[format!("fn:{n}").into()]).await?;
+    app.audit(&who.user, "function.drop", &n, json!({})).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn function_run(State(app): St, c: Caller, Path(n): Path<String>, Body2(input): Body2<Value>) -> Out {
+    admin(&c, "developer")?;
+    crate::functions::run(&app, &n, input).await.map(Json)
+}
+
+async fn files(State(app): St, c: Caller) -> Out {
+    admin(&c, "viewer")?;
+    let cols = ["id", "name", "mime", "size", "owner", "table_name", "record_id", "field", "created_at"];
+    let r =
+        app.db.admin_read(&format!("select {} from _files order by id desc limit 500", cols.join(", ")), &[]).await?;
+    let sum = app.db.admin_read("select count(*), cast(coalesce(sum(size), 0) as bigint) from _files", &[]).await?;
+    Ok(Json(json!({ "data": rows(r, &cols), "count": sum[0][0].int(), "size": sum[0][1].int() })))
+}
+
+async fn backups(State(app): St, c: Caller) -> Out {
+    admin(&c, "viewer")?;
+    let list: Vec<Value> =
+        backup::list(app.backups.as_ref()).await?.into_iter().map(|(n, s)| json!({ "name": n, "size": s })).collect();
+    Ok(Json(json!({ "data": list, "store": app.backups.name() })))
+}
+
+async fn backup_make(State(app): St, c: Caller) -> Out {
+    let who = admin(&c, "developer")?;
+    let name = backup::create(&app, app.backups.as_ref()).await?;
+    backup::made(&app, &name).await?;
+    app.audit(&who.user, "backup.make", &name, json!({})).await?;
+    Ok(Json(json!({ "name": name })))
+}
+
+async fn backup_key(State(app): St, c: Caller) -> Out {
+    let who = careful(&c, "owner")?;
+    app.audit(&who.user, "backup.key", "", json!({})).await?;
+    Ok(Json(json!({ "key": backup::key_text(&backup::key(&app)) })))
+}
+
+async fn backup_check(State(app): St, c: Caller, Path(n): Path<String>) -> Out {
+    admin(&c, "developer")?;
+    let r = backup::check(app.backups.as_ref(), &n, &backup::key(&app), &app.config.data).await;
+    let m = r.map_err(|e| Error::conflict("backup", format!("{e:#}")))?;
+    Ok(Json(json!({ "ok": true, "at": m.at, "rows": m.rows, "files": m.blobs.len() })))
+}
+
+async fn backup_drop(State(app): St, c: Caller, Path(n): Path<String>) -> Result<StatusCode> {
+    let who = careful(&c, "owner")?;
+    backup::remove(app.backups.as_ref(), &n).await.map_err(|e| Error::bad(e.to_string()))?;
+    app.audit(&who.user, "backup.drop", &n, json!({})).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct Sql {
+    sql: String,
+    #[serde(default)]
+    write: bool,
+}
+
+/// Raw SQL goes past all rules, so it is only for owners and developers, and changes need a fresh proof.
+async fn sql(State(app): St, c: Caller, Body2(q): Body2<Sql>) -> Out {
+    // Written SQL can make anybody an owner.
+    let who = if q.write { careful(&c, "owner")? } else { admin(&c, "developer")? };
+    let start = std::time::Instant::now();
+    let fail = |e: crate::db::DbError| Error::new(StatusCode::UNPROCESSABLE_ENTITY, "sql", e.to_string());
+    let mut tx = if q.write { app.db.write(Who::Admin).await? } else { app.db.read(Who::Reader).await? };
+    let a = tx.answer(q.sql.trim().trim_end_matches(';'), &[], 1001).await.map_err(fail)?;
+    if q.write {
+        tx.commit().await.map_err(fail)?;
+        app.written.notify_waiters();
+        app.audit(&who.user, "sql.write", "", json!({ "sql": q.sql.chars().take(4000).collect::<String>() })).await?;
+    }
+    let more = a.rows.len() > 1000;
+    let list: Vec<Vec<Value>> =
+        a.rows.into_iter().take(1000).map(|r| r.into_iter().map(crate::db::json_of).collect()).collect();
+    Ok(Json(json!({ "columns": a.columns, "rows": list, "more": more, "ms": start.elapsed().as_secs_f64() * 1000.0 })))
+}
+
+/// Saved queries: SQL of a developer behind an address, with checked parameters.
+async fn queries(State(app): St, c: Caller) -> Out {
+    admin(&c, "viewer")?;
+    let r =
+        app.db.admin_read("select name, sql, params, who, note, updated_at from _queries order by name", &[]).await?;
+    Ok(Json(json!({ "data": rows(r, &["name", "sql", "params", "who", "note", "updated_at"]) })))
+}
+
+#[derive(Deserialize)]
+struct NewQuery {
+    sql: String,
+    /// Names in the order of `$1`, `$2`…; `auth.id` is filled by the server.
+    #[serde(default)]
+    params: Vec<String>,
+    who: String,
+    #[serde(default)]
+    note: String,
+}
+
+async fn query_set(State(app): St, c: Caller, Path(n): Path<String>, Body2(q): Body2<NewQuery>) -> Result<StatusCode> {
+    let who = careful(&c, "developer")?;
+    let known = ["anyone", "user", "key"].contains(&q.who.as_str()) || app.schema().roles.contains_key(&q.who);
+    if !known {
+        return Err(Error::field("who", "is anyone, user, key or a role"));
+    }
+    app.db
+        .admin(
+            "insert into _queries (name, sql, params, who, note, updated_at) values ($1, $2, $3, $4, $5, $6)
+             on conflict (name) do update set sql = excluded.sql, params = excluded.params, who = excluded.who, note = excluded.note, updated_at = excluded.updated_at",
+            &[n.clone().into(), q.sql.into(), json!(q.params).to_string().into(), q.who.clone().into(), q.note.into(), now_ms().into()],
+        )
+        .await?;
+    app.audit(&who.user, "query.set", &n, json!({ "who": q.who })).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn query_drop(State(app): St, c: Caller, Path(n): Path<String>) -> Result<StatusCode> {
+    admin(&c, "developer")?;
+    app.db.admin("delete from _queries where name = $1", &[n.into()]).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn run_saved(
+    State(app): St,
+    c: Caller,
+    Path(n): Path<String>,
+    Query(given): Query<std::collections::HashMap<String, String>>,
+) -> Out {
+    let r =
+        app.db.admin_read("select sql, params, who from _queries where name = $1", &[n.clone().into()]).await?.pop();
+    let r = r.ok_or_else(Error::not_found)?;
+    let who = r[2].text();
+    let ok = match &c {
+        Caller::Admin { .. } => true,
+        Caller::Key { can, .. } => can.allows(&n, "query"),
+        _ => who == "anyone" || c.person().is_some_and(|a| a.id.is_some() && (who == "user" || who == a.role)),
+    };
+    if !ok {
+        return Err(Error::not_found());
+    }
+    let names: Vec<String> = serde_json::from_str(&r[1].text()).unwrap_or_default();
+    let mut params = Vec::new();
+    for p in &names {
+        params.push(match p.as_str() {
+            "auth.id" => c.person().and_then(|a| a.id.clone()).into(),
+            "auth.role" => c.person().map(|a| a.role.clone()).into(),
+            p => given.get(p).ok_or_else(|| Error::field(p, "is required"))?.clone().into(),
+        });
+    }
+    let mut tx = app.db.read(Who::Reader).await?;
+    let a = tx.answer(&r[0].text(), &params, 1000).await?;
+    let list: Vec<Row> = a.rows.into_iter().map(|r| crate::db::row_of(&a.columns, r)).collect();
+    Ok(Json(json!({ "data": list })))
+}
+
+async fn boards(State(app): St, c: Caller) -> Out {
+    admin(&c, "viewer")?;
+    let mut list = rows(
+        app.db.admin_read("select name, body, updated_at from _boards order by name", &[]).await?,
+        &["name", "body", "updated_at"],
+    );
+    for b in &mut list {
+        b["body"] = b["body"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
+    }
+    Ok(Json(json!({ "data": list })))
+}
+
+async fn board_set(State(app): St, c: Caller, Path(n): Path<String>, Body2(v): Body2<Value>) -> Result<StatusCode> {
+    admin(&c, "developer")?;
+    let sql = "insert into _boards (name, body, updated_at) values ($1, $2, $3) on conflict (name) do update set body = excluded.body, updated_at = excluded.updated_at";
+    app.db.admin(sql, &[n.into(), v.to_string().into(), now_ms().into()]).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn board_drop(State(app): St, c: Caller, Path(n): Path<String>) -> Result<StatusCode> {
+    admin(&c, "developer")?;
+    app.db.admin("delete from _boards where name = $1", &[n.into()]).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn flags(State(app): St, c: Caller) -> Out {
+    admin(&c, "viewer")?;
+    let r = app.db.admin_read("select name, rule, note, enabled from _flags order by name", &[]).await?;
+    Ok(Json(json!({ "data": rows(r, &["name", "rule", "note", "enabled"]) })))
+}
+
+#[derive(Deserialize)]
+struct NewFlag {
+    rule: String,
+    #[serde(default)]
+    note: String,
+    enabled: bool,
+}
+
+async fn flag_set(State(app): St, c: Caller, Path(n): Path<String>, Body2(f): Body2<NewFlag>) -> Result<StatusCode> {
+    let who = admin(&c, "developer")?;
+    crate::sql::alone(&app.schema(), app.db.dialect(), &crate::sql::Auth::default(), &f.rule, &mut vec![])
+        .map_err(|e| Error::field("rule", e))?;
+    app.db
+        .admin(
+            "insert into _flags (name, rule, note, enabled) values ($1, $2, $3, $4)
+             on conflict (name) do update set rule = excluded.rule, note = excluded.note, enabled = excluded.enabled",
+            &[n.clone().into(), f.rule.into(), f.note.into(), i64::from(f.enabled).into()],
+        )
+        .await?;
+    app.audit(&who.user, "flag.set", &n, json!({ "enabled": f.enabled })).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn flag_drop(State(app): St, c: Caller, Path(n): Path<String>) -> Result<StatusCode> {
+    admin(&c, "developer")?;
+    app.db.admin("delete from _flags where name = $1", &[n.into()]).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// What is worth fixing, each with the thing it is about.
+async fn advisor(State(app): St, c: Caller) -> Out {
+    admin(&c, "viewer")?;
+    let schema = app.schema();
+    let mut out = Vec::new();
+    for (tn, t) in &schema.tables {
+        for a in crate::schema::Action::ALL {
+            if access::verdict(&schema, t.rules.get(a), None) == access::Verdict::Always {
+                let level = if a == crate::schema::Action::Read { "warning" } else { "danger" };
+                out.push(json!({ "level": level, "kind": "open", "at": tn, "action": a.name() }));
+            }
+        }
+        for (n, _) in t.fields.iter().filter(|(_, f)| f.personal && !f.hidden && f.read.is_none()) {
+            if access::verdict(&schema, t.rules.read.as_deref(), None) == access::Verdict::Always {
+                out.push(json!({ "level": "danger", "kind": "personal_open", "at": format!("{tn}.{n}") }));
+            }
+        }
+    }
+    let slow = app
+        .db
+        .admin_read(
+            "select path, count(*), avg(ms) from _logs where at > $1 and method <> 'LOG' and path not like '/admin/%' group by path having avg(ms) > 300 order by 3 desc limit 10",
+            &[(now_ms() - 86_400_000).into()],
+        )
+        .await?;
+    out.extend(slow.iter().map(
+        |r| json!({ "level": "warning", "kind": "slow", "at": r[0].text(), "count": r[1].int(), "ms": r[2].int() }),
+    ));
+    if app.state("backup").await?.is_none() {
+        out.push(json!({ "level": "warning", "kind": "no_backup", "at": "backups" }));
+    }
+    let weak = app
+        .db
+        .admin_read(
+            "select u.\"email\" from _admins a join \"users\" u on u.\"id\" = a.user_id join _accounts c on c.user_id = a.user_id
+             where c.totp is null and not exists (select 1 from _passkeys p where p.user_id = a.user_id)",
+            &[],
+        )
+        .await?;
+    out.extend(weak.iter().map(|r| json!({ "level": "warning", "kind": "no_mfa", "at": r[0].text() })));
+    Ok(Json(json!({ "data": out })))
+}
+
+#[derive(Deserialize)]
+struct Span {
+    days: Option<i64>,
+}
+
+async fn analytics(State(app): St, c: Caller, Query(s): Query<Span>) -> Out {
+    admin(&c, "viewer")?;
+    track::overview(&app, s.days.unwrap_or(30)).await.map(Json)
+}
+async fn funnel(State(app): St, c: Caller, Body2(f): Body2<track::Funnel>) -> Out {
+    admin(&c, "viewer")?;
+    track::funnel(&app, &f).await.map(Json)
+}
+async fn retention(State(app): St, c: Caller, Query(s): Query<Span>) -> Out {
+    admin(&c, "viewer")?;
+    track::retention(&app, s.days.unwrap_or(56) / 7).await.map(Json)
+}
+
+#[derive(Deserialize)]
+struct Question {
+    text: String,
+}
+
+async fn ask(State(app): St, c: Caller, Body2(q): Body2<Question>) -> Out {
+    admin(&c, "developer")?;
+    if !app.settings().ai {
+        return Err(Error::forbidden("AI is off in the settings"));
+    }
+    // Only the schema goes to the model, never rows.
+    let prompt = format!("Schema:\n{}\n\nQuestion:\n{}", app.schema().to_toml(), q.text);
+    Ok(Json(json!({ "text": app.model.complete(&prompt).await? })))
+}
+
+async fn codegen(State(app): St, c: Caller, Path(what): Path<String>) -> Result<Response> {
+    admin(&c, "viewer")?;
+    let s = app.schema();
+    Ok(crate::codegen::by_name(&s, &what, &app.settings().name, &app.config.public_url)
+        .ok_or_else(Error::not_found)?
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct Import {
+    /// Rows as objects. The studio and the command line turn CSV into them.
+    rows: Vec<Row>,
+    #[serde(default)]
+    skip_bad: bool,
+}
+
+async fn import(State(app): St, c: Caller, Path(t): Path<String>, Body2(i): Body2<Import>) -> Out {
+    let who = if t == USERS { careful(&c, "developer")? } else { admin(&c, "developer")? };
+    let schema = app.schema();
+    let scope = c.scope(&app, &schema);
+    let mut errors = Vec::new();
+    let mut good = 0;
+    let mut tx = app.db.write(Who::Admin).await?;
+    for (k, r) in i.rows.iter().enumerate() {
+        tx.batch("savepoint row_").await?;
+        let done = match r.get("id").and_then(Value::as_str) {
+            Some(id) if scope.get_in(&mut tx, &t, id, Some("id")).await?.is_some() => {
+                let mut r = r.clone();
+                r.retain(|k, _| !crate::schema::SYSTEM_FIELDS.contains(&k.as_str()));
+                scope.update_in(&mut tx, &t, id, &r, None).await
+            }
+            _ => scope.create_in(&mut tx, &t, r).await,
+        };
+        match done {
+            Ok(_) => {
+                good += 1;
+                tx.batch("release savepoint row_").await?;
+            }
+            Err(e) => {
+                tx.batch("rollback to savepoint row_").await?;
+                if errors.len() < 100 {
+                    errors.push(json!({ "row": k + 1, "message": e.message, "fields": e.fields }));
+                }
+            }
+        }
+    }
+    let ok = errors.is_empty() || i.skip_bad;
+    if ok {
+        audit_in(&mut tx, &who.user, "import", &t, json!({ "rows": good })).await?;
+        tx.commit().await?;
+        app.written.notify_waiters();
+    }
+    Ok(Json(json!({ "saved": if ok { good } else { 0 }, "errors": errors })))
+}
+
+/// Applies migrations from a folder that this database does not have yet, in the order of their names.
+pub async fn apply_folder(app: &App, dir: &std::path::Path, trial: bool) -> anyhow::Result<Vec<String>> {
+    let mut files: Vec<_> = match std::fs::read_dir(dir) {
+        Ok(d) => {
+            d.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "toml")).collect()
+        }
+        Err(_) => return Ok(vec![]),
+    };
+    files.sort();
+    let known = app.db.admin_read("select name, hash from _migrations", &[]).await?;
+    let mut done = Vec::new();
+    for f in files {
+        let name = f.file_stem().and_then(|s| s.to_str()).context("a bad file name")?.to_string();
+        let m = Migration::from_toml(&std::fs::read_to_string(&f)?).with_context(|| format!("{}", f.display()))?;
+        if let Some(k) = known.iter().find(|k| k[0].text() == name) {
+            anyhow::ensure!(k[1].text() == crypto::sha(m.to_toml()), "{name} was changed after it was applied");
+            continue;
+        }
+        if m.is_empty() {
+            tracing::warn!("{name} is empty, skipped");
+            continue;
+        }
+        let _one = app.migrating.lock().await;
+        if trial {
+            migrate::run(&app.db, &app.schema(), &name, &m, true).await.with_context(|| name.clone())?;
+            done.push(name);
+            break;
+        }
+        apply(app, "cli", &name, &m, "file").await.map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+        done.push(name);
+    }
+    Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changes_merge_by_object_and_clash_only_on_the_same_one() {
+        let s = |x: &str| Schema::from_toml(&format!("[tables.v.fields]\na = {{ type = \"text\" }}\n{x}")).unwrap();
+        let set = ChangeSet {
+            base: s(""),
+            schema: s("b = { type = \"int\" }"),
+            status: "open".into(),
+            renames: Renames::default(),
+        };
+        let (to, clash) = rebase(&set, &s("c = { type = \"int\" }"));
+        assert!(clash.is_empty());
+        assert!(to.tables["v"].fields.contains_key("b") && to.tables["v"].fields.contains_key("c"));
+        let (_, clash) = rebase(&set, &s("b = { type = \"text\" }"));
+        assert_eq!(clash, ["v.b"]);
+        let (_, same) = rebase(&set, &s("b = { type = \"int\" }"));
+        assert!(same.is_empty());
+    }
+}
