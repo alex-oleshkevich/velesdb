@@ -79,8 +79,10 @@ export function createClient(url: string, options: { token?: string; fetch?: typ
         createMany: (rows: Tables[T]["create"][]): Promise<{ data: Row<T>[] }> => send("POST", at, rows),
         update: (id: string, row: Tables[T]["update"], ifUpdatedAt?: string): Promise<Row<T>> =>
           send("PATCH", one(id), row, ifUpdatedAt ? { "if-match": `"${ifUpdatedAt}"` } : {}),
-        upsert: (id: string, row: Tables[T]["create"]): Promise<Row<T>> => send("PUT", one(id), row),
-        delete: (id: string): Promise<null> => send("DELETE", one(id)),
+        upsert: (id: string, row: Tables[T]["create"], ifUpdatedAt?: string): Promise<Row<T>> =>
+          send("PUT", one(id), row, ifUpdatedAt ? { "if-match": `"${ifUpdatedAt}"` } : {}),
+        delete: (id: string, ifUpdatedAt?: string): Promise<null> =>
+          send("DELETE", one(id), undefined, ifUpdatedAt ? { "if-match": `"${ifUpdatedAt}"` } : {}),
         group: (q: { by?: string; show?: string; filter?: string }): Promise<{ data: Record<string, Json>[] }> =>
           send("GET", `${at}/group` + query(q)),
         /** Calls back on every change the person may see. Gives a function that stops it. */

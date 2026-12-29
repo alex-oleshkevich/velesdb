@@ -534,7 +534,7 @@ async fn apply(scope: &Scope<'_>, tx: &mut crate::db::Tx, s: &Step) -> Result<Va
         "create" => scope.create_in(tx, &s.table, row()?).await?.into(),
         "update" => scope.update_in(tx, &s.table, id()?, row()?, s.if_updated_at.as_deref()).await?.into(),
         "delete" => {
-            scope.delete_in(tx, &s.table, id()?).await?;
+            scope.delete_in(tx, &s.table, id()?, s.if_updated_at.as_deref()).await?;
             json!({ "id": s.id })
         }
         "upsert" => {
@@ -544,6 +544,8 @@ async fn apply(scope: &Scope<'_>, tx: &mut crate::db::Tx, s: &Step) -> Result<Va
             let known = if blind { None } else { scope.get_in(tx, &s.table, id()?, Some("id")).await? };
             if known.is_some() {
                 scope.update_in(tx, &s.table, id()?, row()?, s.if_updated_at.as_deref()).await?.into()
+            } else if s.if_updated_at.is_some() {
+                return Err(crate::records::changed());
             } else {
                 let mut row = row()?.clone();
                 row.insert("id".into(), id()?.into());
@@ -595,8 +597,8 @@ async fn upsert(
     change(&app, &c, vec![step("upsert", t, Some(id), Some(r), Some(&h))]).await.map(|mut v| Json(v.remove(0)))
 }
 
-async fn remove(State(app): St, c: Caller, Path((t, id)): Path<(String, String)>) -> Result<StatusCode> {
-    change(&app, &c, vec![step("delete", t, Some(id), None, None)]).await.map(|_| StatusCode::NO_CONTENT)
+async fn remove(State(app): St, c: Caller, h: HeaderMap, Path((t, id)): Path<(String, String)>) -> Result<StatusCode> {
+    change(&app, &c, vec![step("delete", t, Some(id), None, Some(&h))]).await.map(|_| StatusCode::NO_CONTENT)
 }
 
 async fn batch(State(app): St, c: Caller, Body2(steps): Body2<Vec<Step>>) -> Result<Json<Value>> {
@@ -799,7 +801,7 @@ pub async fn remove_user(app: &App, id: &str) -> Result<()> {
     let address = crate::panel::address(app, id).await?;
     let schema = app.schema();
     let mut tx = app.db.write(Who::Admin).await?;
-    Scope { staff: true, ..app.scope(&schema, None) }.delete_in(&mut tx, USERS, id).await?;
+    Scope { staff: true, ..app.scope(&schema, None) }.delete_in(&mut tx, USERS, id, None).await?;
     tx.commit().await?;
     app.written.notify_waiters();
     if let Some(e) = address {

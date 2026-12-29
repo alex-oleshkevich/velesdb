@@ -5,7 +5,7 @@
 | `GET /api/{table}` | list: `filter`, `search`, `sort=-created_at,title`, `select=id,customer.name,photos.url`, `limit`, `after`, `before`, `page`, `offset`, `count=none\|about\|exact` |
 | `GET /api/{table}/{id}` | one row |
 | `POST /api/{table}` | a row, or a list of rows in one transaction |
-| `PATCH /api/{table}/{id}` | change; `If-Match: "<updated_at>"` refuses when somebody was first |
+| `PATCH /api/{table}/{id}` | change. `If-Match: "<updated_at>"` here, in `PUT` and in `DELETE` answers 412 when the row is changed or gone |
 | `PUT /api/{table}/{id}` | create or change |
 | `DELETE /api/{table}/{id}` | delete |
 | `PATCH`, `DELETE /api/{table}?filter=` | up to 1000 rows |

@@ -143,7 +143,7 @@ async fn serve(app: &App, name: &str, setup: &Setup, ask: &Json) -> Result<Json>
             let row = match what {
                 "create" => Json::Object(scope.create_in(&mut tx, table, &body()?).await?),
                 "update" => Json::Object(scope.update_in(&mut tx, table, id, &body()?, None).await?),
-                _ => scope.delete_in(&mut tx, table, id).await.map(|()| Json::Null)?,
+                _ => scope.delete_in(&mut tx, table, id, None).await.map(|()| Json::Null)?,
             };
             tx.commit().await?;
             app.written.notify_waiters();

@@ -1667,6 +1667,30 @@ both!(a_deleted_person_leaves_nothing_behind, s, {
     }
 });
 
+both!(an_old_version_neither_deletes_nor_brings_back, s, {
+    let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "a" }))).await;
+    let id = v["id"].as_str().unwrap();
+    let old = v["updated_at"].as_str().unwrap().to_string();
+    let send = async |method: &str, seen: &str| {
+        let r = s
+            .http
+            .request(method.parse().unwrap(), format!("{}/api/visits/{id}", s.url))
+            .bearer_auth(&s.owner)
+            .header("x-velesdb-admin", "1")
+            .header("if-match", format!("\"{seen}\""))
+            .json(&json!({ "title": "back" }));
+        r.send().await.unwrap().status().as_u16()
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let new = s.ok("PATCH", &format!("/api/visits/{id}"), As::Admin, Some(json!({ "title": "b" }))).await;
+    let new = new["updated_at"].as_str().unwrap();
+    assert_eq!((send("DELETE", &old).await, send("DELETE", "nonsense").await), (412, 412));
+    assert_eq!(s.titles("true", As::Admin).await, ["b"]);
+    assert_eq!(send("DELETE", new).await, 204);
+    assert_eq!((send("PUT", new).await, send("DELETE", new).await), (412, 412));
+    assert!(s.titles("true", As::Admin).await.is_empty());
+});
+
 both!(two_saves_at_once_do_not_both_win, s, {
     let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "start" }))).await;
     let save = |title: &'static str| {

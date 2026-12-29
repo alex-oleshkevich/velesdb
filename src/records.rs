@@ -86,6 +86,13 @@ fn shown(col: &str, t: Ty, d: Dialect) -> String {
     }
 }
 
+pub fn changed() -> Error {
+    Error {
+        status: StatusCode::PRECONDITION_FAILED,
+        ..Error::conflict("changed", "somebody changed this row after you read it")
+    }
+}
+
 impl<'a> Scope<'a> {
     pub fn who(&self) -> Who<'a> {
         self.person.map_or(Who::Admin, Who::Person)
@@ -726,10 +733,7 @@ impl<'a> Scope<'a> {
         if let Some(want) = unless_changed
             && seen.get("updated_at").and_then(Json::as_str) != Some(want)
         {
-            return Err(Error {
-                status: StatusCode::PRECONDITION_FAILED,
-                ..Error::conflict("changed", "somebody changed this row after you read it")
-            });
+            return Err(changed());
         }
         // Rules see fields the caller cannot. On Postgres this is still the transaction of the caller.
         let old = whole.get_in(tx, table, id, None).await?.unwrap_or(seen);
@@ -781,7 +785,7 @@ impl<'a> Scope<'a> {
             .ok_or_else(|| Error::forbidden("you could not read the row after this change"))
     }
 
-    pub async fn delete_in(&self, tx: &mut Tx, table: &str, id: &str) -> Result<()> {
+    pub async fn delete_in(&self, tx: &mut Tx, table: &str, id: &str, unless_changed: Option<&str>) -> Result<()> {
         let t = self.table(table)?;
         if self.person.is_some() {
             if table == USERS {
@@ -804,9 +808,23 @@ impl<'a> Scope<'a> {
         let mut params = Vec::new();
         let rule = self.rls(table, Action::Delete, &mut params)?.map(|r| format!(" and {r}")).unwrap_or_default();
         params.push(id.into());
-        let sql =
-            format!("delete from {0} as t where t.\"id\" = ${1}{rule} returning \"id\"", ident(table), params.len());
-        match tx.query(&sql, &params).await?.is_empty() {
+        let mut same = String::new();
+        if let Some(seen) = unless_changed {
+            params.push(crate::value::norm_time(seen).map_err(|_| changed())?.into());
+            let cast = if tx.dialect() == Dialect::Postgres { "::timestamptz" } else { "" };
+            same = format!(" and t.\"updated_at\" = ${}{cast}", params.len());
+        }
+        let at = params.len() - usize::from(unless_changed.is_some());
+        let sql = format!("delete from {} as t where t.\"id\" = ${at}{same}{rule} returning \"id\"", ident(table));
+        let none = tx.query(&sql, &params).await?.is_empty();
+        if none && unless_changed.is_some() {
+            let same = same.replace(&format!("${}", params.len()), "$2");
+            let sql = format!("select 1 from {} as t where t.\"id\" = $1{same}", ident(table));
+            if tx.query(&sql, &params[at - 1..]).await?.is_empty() {
+                return Err(changed());
+            }
+        }
+        match none {
             true if self.person.is_some() => Err(Error::forbidden("the delete rule does not allow this")),
             true => Err(Error::not_found()),
             false => match person {
