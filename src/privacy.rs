@@ -50,8 +50,8 @@ impl Leaving {
         tx.query("delete from _codes where user_id = $1 or email = $2", &[id.into(), email.into()]).await?;
         tx.query("delete from _track where person = $1", &[id.into()]).await?;
         tx.query("update _audit set detail = '{}' where target = $1", &[id.into()]).await?;
-        tx.query("update _logs set user_id = null where user_id = $1 or user_id like '% as ' || $1", &[id.into()])
-            .await?;
+        let own = "user_id = $1 or user_id like '% as ' || $1 or user_id like $1 || ' as %'";
+        tx.query(&format!("update _logs set user_id = null where {own}"), &[id.into()]).await?;
         tx.query("delete from _idempotency where key like $1 || ':%'", &[id.into()]).await?;
         // The last events stay for a minute: listeners must learn that the rows are gone, and that needs the rules.
         let now = "select seq from _events where seq > $1 and action = 'delete'";
