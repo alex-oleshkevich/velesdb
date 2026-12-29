@@ -120,9 +120,16 @@ async fn write_logs(db: Db, mut lines: mpsc::Receiver<LogLine>) {
     while lines.recv_many(&mut some, 200).await > 0 {
         let done: Result<()> = async {
             let mut tx = db.write(Who::Admin).await?;
-            for l in &some {
+            for l in &mut some {
+                // This runs after the request: whoever deleted their account in it is gone by now.
+                let who = l[5].opt().unwrap_or_default();
+                for id in who.split(" as ").filter(|p| !p.is_empty() && !p.starts_with("key:") && *p != "visitor") {
+                    if tx.query("select 1 from \"users\" where \"id\" = $1", &[id.into()]).await?.is_empty() {
+                        l[5] = Val::Null;
+                    }
+                }
                 let sql = "insert into _logs (at, method, path, status, ms, user_id, detail) values ($1, $2, $3, $4, $5, $6, '')";
-                tx.query(sql, l).await?;
+                tx.query(sql, &l[..]).await?;
             }
             Ok(tx.commit().await?)
         }

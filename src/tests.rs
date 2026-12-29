@@ -1673,6 +1673,14 @@ both!(a_deleted_person_leaves_nothing_behind, s, {
     s.letter("zoe@x.de", "link").await;
     s.ok("PATCH", &format!("/api/users/{id}"), As::Admin, Some(json!({ "name": "Zoe Zebra" }))).await;
     s.ok("DELETE", "/auth/me", As::Token(&t), None).await;
+    let last = "select count(*) from _logs where method = 'DELETE' and path = '/auth/me'";
+    for _ in 0..200 {
+        if s.count(last).await == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(s.count(last).await, 1);
     let clean = "update _jobs set run_at = 0 where kind = 'forget'";
     s.app.db.admin(clean, &[]).await.unwrap();
     s.app.job_ready.notify_one();
