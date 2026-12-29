@@ -23,6 +23,7 @@ mod mcp;
 mod migrate;
 mod panel;
 mod passkey;
+mod privacy;
 mod records;
 mod schema;
 mod services;

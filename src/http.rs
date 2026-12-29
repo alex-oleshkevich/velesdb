@@ -27,6 +27,11 @@ const COOKIE: &str = "velesdb_session";
 #[derive(Clone)]
 pub enum Caller {
     Visitor(Auth),
+    /// An administrator who looks as somebody else, by the header `x-velesdb-as`.
+    As {
+        auth: Auth,
+        session: Session,
+    },
     Person {
         auth: Auth,
         session: Session,
@@ -45,7 +50,7 @@ pub enum Caller {
 impl Caller {
     pub fn person(&self) -> Option<&Auth> {
         match self {
-            Caller::Visitor(a) | Caller::Person { auth: a, .. } => Some(a),
+            Caller::Visitor(a) | Caller::Person { auth: a, .. } | Caller::As { auth: a, .. } => Some(a),
             Caller::Key { .. } | Caller::Admin { .. } => None,
         }
     }
@@ -77,6 +82,7 @@ impl Caller {
         match self {
             Caller::Visitor(_) => "visitor".into(),
             Caller::Key { id, .. } => format!("key:{id}"),
+            Caller::As { auth, session } => format!("{} as {}", session.user, auth.id.as_deref().unwrap_or("visitor")),
             Caller::Person { session, .. } | Caller::Admin { session, .. } => match &session.via {
                 Some(v) => format!("{v} as {}", session.user),
                 None => session.user.clone(),
@@ -152,7 +158,8 @@ async fn who(app: &App, h: &HeaderMap, method: &Method, path: &str) -> Result<Ca
     }
     let Some(session) = auth::session(app, token).await? else {
         // A stale cookie must not lock a visitor out of what is open to everyone.
-        return if bearer.is_some() { Err(Error::sign_in()) } else { Ok(Caller::Visitor(Auth::default())) };
+        let studio = h.contains_key("x-velesdb-admin") && !path.starts_with("/auth/") && path != "/admin/setup";
+        return if bearer.is_some() || studio { Err(Error::sign_in()) } else { Ok(Caller::Visitor(Auth::default())) };
     };
     let me = app.auth_of(&session.user, session.sudo_at).await?.ok_or_else(Error::sign_in)?;
     let flag = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -180,7 +187,7 @@ async fn who(app: &App, h: &HeaderMap, method: &Method, path: &str) -> Result<Ca
         } else {
             app.auth_of(&who, 0).await?.ok_or_else(Error::not_found)?
         };
-        return Ok(Caller::Visitor(auth));
+        return Ok(Caller::As { auth, session });
     }
     if flag("x-velesdb-admin").is_some() && !(account && session.admin.is_none()) {
         if session.admin.is_none() {
@@ -215,7 +222,8 @@ fn client(app: &App, h: &HeaderMap, e: &axum::http::Extensions) -> Client {
     let text = |n: &str| h.get(n).and_then(|v| v.to_str().ok());
     let direct = e.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_string());
     // The last address is the one our own proxy wrote, earlier ones are whatever the client sent.
-    let proxied = text("x-forwarded-for").filter(|_| app.config.trust_proxy).and_then(|v| v.rsplit(',').next());
+    let last = h.get_all("x-forwarded-for").iter().next_back().and_then(|v| v.to_str().ok());
+    let proxied = last.filter(|_| app.config.trust_proxy).and_then(|v| v.rsplit(',').next());
     Client {
         ip: proxied.map(|s| s.trim().to_string()).or(direct).unwrap_or_default(),
         agent: text("user-agent").unwrap_or("").into(),
@@ -311,30 +319,37 @@ async fn around(State(app): St, mut req: Request, next: Next) -> Response {
     let origin = req.headers().get(header::ORIGIN).cloned();
     let open =
         origin.as_ref().and_then(|o| o.to_str().ok()).is_some_and(|o| s.origins.iter().any(|a| a == o || a == "*"));
-    let caller = match who(&app, req.headers(), &method, &path).await {
-        Ok(c) => c,
-        Err(e) => return finish(&app, e.into_response(), origin.filter(|_| open)),
-    };
-    let name = caller.name();
+    let net = client(&app, req.headers(), req.extensions()).net();
+    let caller = who(&app, req.headers(), &method, &path).await;
+    let name = caller.as_ref().map_or("visitor".into(), Caller::name);
     let studio = path.starts_with("/admin")
         || path.starts_with("/panel")
         || path.starts_with("/auth")
         || path.starts_with("/studio");
+    // Guessing tokens counts too, and has its own count: a page with an old token must not stop its neighbours.
+    let limit = match &caller {
+        Err(_) => app.limit(format!("refused {net}"), 100.0, 60_000.0),
+        Ok(Caller::Visitor(_)) => app.limit(format!("all {net}"), 600.0, 10_000.0),
+        Ok(_) => app.limit(format!("all {name}"), 600.0, 10_000.0),
+    };
     let refused = if method == Method::OPTIONS {
         Some(StatusCode::NO_CONTENT.into_response())
+    } else if let Err(e) = limit {
+        Some(e.into_response())
     } else if !s.closed.is_empty() && !studio {
         Some(Error::new(StatusCode::SERVICE_UNAVAILABLE, "closed", s.closed.clone()).into_response())
-    } else if s.read_only && !studio && !matches!(method, Method::GET | Method::HEAD) {
+    } else if s.read_only && (!studio || path == "/auth/me") && !matches!(method, Method::GET | Method::HEAD) {
         Some(Error::new(StatusCode::SERVICE_UNAVAILABLE, "read_only", "only reading works now").into_response())
     } else {
-        let ip = client(&app, req.headers(), req.extensions()).ip;
-        let key = if matches!(caller, Caller::Visitor(_)) { format!("all {ip}") } else { format!("all {name}") };
-        app.limit(key, 600.0, 10_000.0).err().map(IntoResponse::into_response)
+        None
     };
-    req.extensions_mut().insert(caller);
-    let res = match refused {
-        Some(r) => r,
-        None => next.run(req).await,
+    let res = match (refused, caller) {
+        (Some(r), _) => r,
+        (None, Err(e)) => e.into_response(),
+        (None, Ok(c)) => {
+            req.extensions_mut().insert(c);
+            next.run(req).await
+        }
     };
     let status = i64::from(res.status().as_u16());
     let ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -379,7 +394,12 @@ async fn once(State(app): St, caller: Caller, req: Request, next: Next) -> Resul
     let (parts, body) = req.into_parts();
     let body = axum::body::to_bytes(body, 4 * 1024 * 1024).await.map_err(|e| Error::bad(e.to_string()))?;
     let what = crate::crypto::sha([parts.method.as_str().as_bytes(), parts.uri.to_string().as_bytes(), &body].concat());
-    let key = crate::crypto::sha(format!("{} {key}", caller.name()));
+    // Visitors have no name of their own. The name stays readable, so the answers can go together with the person.
+    let whose = match &caller {
+        Caller::Visitor(_) => client(&app, &parts.headers, &parts.extensions).net(),
+        c => c.name(),
+    };
+    let key = format!("{whose}:{}", crate::crypto::sha(key));
     let mine = app
         .db
         .admin(
@@ -514,13 +534,18 @@ async fn apply(scope: &Scope<'_>, tx: &mut crate::db::Tx, s: &Step) -> Result<Va
         "create" => scope.create_in(tx, &s.table, row()?).await?.into(),
         "update" => scope.update_in(tx, &s.table, id()?, row()?, s.if_updated_at.as_deref()).await?.into(),
         "delete" => {
-            scope.delete_in(tx, &s.table, id()?).await?;
+            scope.delete_in(tx, &s.table, id()?, s.if_updated_at.as_deref()).await?;
             json!({ "id": s.id })
         }
         "upsert" => {
-            let known = Scope { person: None, ..*scope }.get_in(tx, &s.table, id()?, Some("id")).await?;
+            // Looked for as the caller: a row they cannot see answers like any other id that is taken.
+            let blind =
+                scope.person.is_some() && scope.schema.tables.get(&s.table).is_some_and(|t| t.rules.read.is_none());
+            let known = if blind { None } else { scope.get_in(tx, &s.table, id()?, Some("id")).await? };
             if known.is_some() {
                 scope.update_in(tx, &s.table, id()?, row()?, s.if_updated_at.as_deref()).await?.into()
+            } else if s.if_updated_at.is_some() {
+                return Err(crate::records::changed());
             } else {
                 let mut row = row()?.clone();
                 row.insert("id".into(), id()?.into());
@@ -572,8 +597,8 @@ async fn upsert(
     change(&app, &c, vec![step("upsert", t, Some(id), Some(r), Some(&h))]).await.map(|mut v| Json(v.remove(0)))
 }
 
-async fn remove(State(app): St, c: Caller, Path((t, id)): Path<(String, String)>) -> Result<StatusCode> {
-    change(&app, &c, vec![step("delete", t, Some(id), None, None)]).await.map(|_| StatusCode::NO_CONTENT)
+async fn remove(State(app): St, c: Caller, h: HeaderMap, Path((t, id)): Path<(String, String)>) -> Result<StatusCode> {
+    change(&app, &c, vec![step("delete", t, Some(id), None, Some(&h))]).await.map(|_| StatusCode::NO_CONTENT)
 }
 
 async fn batch(State(app): St, c: Caller, Body2(steps): Body2<Vec<Step>>) -> Result<Json<Value>> {
@@ -690,6 +715,9 @@ async fn link_confirm(State(app): St, c: Client, Body2(l): Body2<Login>) -> Resu
 }
 async fn verify(State(app): St, who: Caller, c: Client, Body2(l): Body2<Login>) -> Result<StatusCode> {
     let me = who.signed_in().ok().filter(|(_, s)| s.via.is_none()).map(|(_, s)| s.user.as_str());
+    if let Some(me) = me.filter(|_| l.token.is_empty() && l.code.is_empty()) {
+        return auth::ask_verify(&app, me, &c).await.map(|()| StatusCode::ACCEPTED);
+    }
     auth::use_verify(&app, l.proof(), me, l.password.clone(), &c).await.map(|()| StatusCode::NO_CONTENT)
 }
 async fn reset_ask(State(app): St, c: Client, Body2(l): Body2<Login>) -> Result<StatusCode> {
@@ -712,6 +740,7 @@ async fn sign_out(State(app): St, c: Caller, Body2(l): Body2<Login>) -> Result<R
     } else {
         app.db.admin("delete from _sessions where id = $1", &[s.id.clone().into()]).await?;
     }
+    app.rights.send_replace(());
     Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, set_cookie(&app, "", 0))]).into_response())
 }
 
@@ -772,7 +801,7 @@ pub async fn remove_user(app: &App, id: &str) -> Result<()> {
     let address = crate::panel::address(app, id).await?;
     let schema = app.schema();
     let mut tx = app.db.write(Who::Admin).await?;
-    Scope { staff: true, ..app.scope(&schema, None) }.delete_in(&mut tx, USERS, id).await?;
+    Scope { staff: true, ..app.scope(&schema, None) }.delete_in(&mut tx, USERS, id, None).await?;
     tx.commit().await?;
     app.written.notify_waiters();
     if let Some(e) = address {
@@ -783,11 +812,16 @@ pub async fn remove_user(app: &App, id: &str) -> Result<()> {
 
 /// The last owner stays, or nobody could enter the studio.
 pub async fn keep_an_owner(tx: &mut crate::db::Tx, without: &str) -> Result<()> {
+    // Two owners who remove each other would both count the other one. SQLite has one writer.
+    if tx.dialect() == crate::sql::Dialect::Postgres {
+        tx.query("select 1 from _admins where role = 'owner' order by user_id for update", &[]).await?;
+    }
     let r = tx
         .query(
-            "select (select count(*) from _admins where role = 'owner' and user_id <> $1),
+            "select (select count(*) from _admins a join _accounts c on c.user_id = a.user_id
+                     where a.role = 'owner' and a.user_id <> $1 and (c.banned_until is null or c.banned_until < $2)),
                     (select count(*) from _admins where role = 'owner' and user_id = $1)",
-            &[without.into()],
+            &[without.into(), now_ms().into()],
         )
         .await?;
     if r[0][0].int() == 0 && r[0][1].int() > 0 {
@@ -802,6 +836,7 @@ async fn sessions(State(app): St, c: Caller) -> Result<Json<Value>> {
 async fn session_end(State(app): St, c: Caller, Path(id): Path<String>) -> Result<StatusCode> {
     let (_, s) = c.signed_in()?;
     app.db.admin("delete from _sessions where id = $1 and user_id = $2", &[id.into(), s.user.clone().into()]).await?;
+    app.rights.send_replace(());
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -907,7 +942,7 @@ async fn oauth_back(
 
 /// Trades a token of an outside service, like Clerk, for a session here.
 async fn external(State(app): St, c: Client, Path(p): Path<String>, Body2(l): Body2<Login>) -> Result<Response> {
-    app.limit(format!("external {}", c.ip), 30.0, 60_000.0)?;
+    app.limit(format!("external {}", c.net()), 30.0, 60_000.0)?;
     let idp = app.identities.get(&p).ok_or_else(Error::not_found)?;
     let who =
         idp.verify(&l.token).await.map_err(|e| Error::new(StatusCode::UNAUTHORIZED, "provider", e.to_string()))?;
@@ -987,7 +1022,11 @@ async fn download(
         if !good || until < now_ms() {
             return Err(Error::new(StatusCode::GONE, "expired", "this link does not work any more"));
         }
-        crate::files::find(&app, &id).await?
+        let f = crate::files::find(&app, &id).await?;
+        if f.dropped {
+            return Err(Error::new(StatusCode::GONE, "expired", "this link does not work any more"));
+        }
+        f
     } else {
         if let Caller::Key { can, .. } = &c {
             can.need("files", "read")?;

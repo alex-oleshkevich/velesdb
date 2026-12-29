@@ -289,9 +289,13 @@ impl Schema {
     pub fn problems(&self) -> Vec<Problem> {
         let mut out = Vec::new();
         let mut bad = |at: String, p: &str| out.push(Problem { at, problem: p.into() });
-        for r in self.roles.keys() {
+        for (r, role) in &self.roles {
             if !valid_name(r) {
                 bad(format!("roles.{r}"), "names are up to 28 lowercase letters, digits and _");
+            }
+            let odd = |c: char| !(c.is_ascii_alphanumeric() || "_-.:*".contains(c));
+            if role.can.iter().any(|c| c.is_empty() || c.contains(odd)) {
+                bad(format!("roles.{r}.can"), "is a list like visits:assign");
             }
         }
         for c in self.channels.keys() {
@@ -322,6 +326,9 @@ impl Schema {
                     (k, Some(_)) if k != Kind::Link => bad(at.clone(), "only a link has `to`"),
                     _ => {}
                 }
+                if f.hidden && f.required && f.default.is_none() && t.rules.create.is_some() {
+                    bad(at.clone(), "people cannot fill a hidden field, so it needs a default or must not be required");
+                }
                 if f.kind == Kind::Link && f.required && f.on_delete == OnDelete::Clear {
                     bad(at.clone(), "a required link cannot be cleared on delete");
                 }
@@ -340,7 +347,7 @@ impl Schema {
                 if let Some(d) = &f.default
                     && let Err(e) = crate::value::check(f, d)
                 {
-                    bad(at.clone(), &format!("default {e}"));
+                    bad(format!("{at}.default"), &e.to_string());
                 }
             }
             for ix in &t.indexes {

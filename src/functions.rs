@@ -21,6 +21,24 @@ impl Can {
             .iter()
             .any(|c| c.split_once(':').is_some_and(|(w, a)| (w == what || w == "*") && (a == action || a == "*")))
     }
+    /// A permission with a mistake in it would be taken and allow nothing.
+    pub fn check(&self, schema: &crate::schema::Schema) -> Result<()> {
+        for c in &self.0 {
+            let (what, action) = c.split_once(':').unwrap_or_default();
+            let ok = match action {
+                "read" | "write" => schema.tables.contains_key(what) || ["*", "files", "channels"].contains(&what),
+                "send" => ["*", "mail", "sms", "push"].contains(&what),
+                "use" => ["*", "ai"].contains(&what),
+                "query" | "call" | "*" => what == "*" || crate::schema::valid_name(what),
+                _ => false,
+            };
+            if !ok {
+                let how = "names nothing here. Say read, write, send, use, query, call or * of a thing that exists";
+                return Err(Error::field("can", format!("{c} {how}")));
+            }
+        }
+        Ok(())
+    }
     pub fn need(&self, what: &str, action: &str) -> Result<()> {
         if self.allows(what, action) {
             return Ok(());
@@ -125,7 +143,7 @@ async fn serve(app: &App, name: &str, setup: &Setup, ask: &Json) -> Result<Json>
             let row = match what {
                 "create" => Json::Object(scope.create_in(&mut tx, table, &body()?).await?),
                 "update" => Json::Object(scope.update_in(&mut tx, table, id, &body()?, None).await?),
-                _ => scope.delete_in(&mut tx, table, id).await.map(|()| Json::Null)?,
+                _ => scope.delete_in(&mut tx, table, id, None).await.map(|()| Json::Null)?,
             };
             tx.commit().await?;
             app.written.notify_waiters();
@@ -248,6 +266,7 @@ pub async fn save(app: &App, name: &str, wasm: Vec<u8>, setup: &Setup) -> Result
     if !crate::schema::valid_name(name) {
         return Err(Error::field("name", "is up to 28 lowercase letters, digits and _"));
     }
+    setup.can.check(&app.schema())?;
     compile(&wasm)?;
     let now = now_ms();
     let mut tx = app.db.write(Who::Admin).await?;

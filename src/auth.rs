@@ -9,6 +9,7 @@ use crate::sql::Auth;
 use crate::value::{Row, Val, iso, now_ms};
 use serde::Serialize;
 use serde_json::{Value as Json, json};
+use std::sync::Arc;
 
 pub const SUDO_MS: i64 = 10 * 60_000;
 const MINUTE: i64 = 60_000;
@@ -31,6 +32,20 @@ pub struct Session {
 pub struct Client {
     pub ip: String,
     pub agent: String,
+}
+
+impl Client {
+    /// What limits count: one home usually has a whole /64 of IPv6.
+    pub fn net(&self) -> String {
+        match self.ip.parse::<std::net::IpAddr>().map(|a| a.to_canonical()) {
+            Ok(std::net::IpAddr::V6(a)) => {
+                let [a, b, c, d, ..] = a.segments();
+                format!("{a:x}:{b:x}:{c:x}:{d:x}::/64")
+            }
+            Ok(a) => a.to_string(),
+            Err(_) => self.ip.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -68,10 +83,10 @@ pub fn good_password(p: &str) -> Result<()> {
     ];
     let n = p.chars().count();
     if n < 8 {
-        return Err(Error::field("password", "must be at least 8 letters"));
+        return Err(Error::field("password", "must be at least 8 characters"));
     }
     if n > 256 {
-        return Err(Error::field("password", "must be at most 256 letters"));
+        return Err(Error::field("password", "must be at most 256 characters"));
     }
     if COMMON.contains(&p.to_lowercase().as_str()) {
         return Err(Error::field("password", "is on every list of stolen passwords"));
@@ -98,6 +113,9 @@ pub fn may_join(app: &App, email: &str) -> Result<()> {
     let s = app.settings();
     if !s.sign_up {
         return Err(Error::forbidden("new accounts are closed"));
+    }
+    if s.read_only || !s.closed.is_empty() {
+        return Err(Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "read_only", "only reading works now"));
     }
     let domain = email.rsplit('@').next().unwrap_or("");
     if !s.mail_domains.is_empty() && !s.mail_domains.iter().any(|d| d.eq_ignore_ascii_case(domain)) {
@@ -147,32 +165,43 @@ pub async fn add_user(app: &App, mut fields: Row, password: Option<String>, trus
     Ok(id)
 }
 
-pub async fn sign_up(app: &App, mut fields: Row, c: &Client) -> Result<Entry> {
-    app.limit(format!("sign-up {}", c.ip), 10.0, 3_600_000.0)?;
-    if !app.settings().password {
-        return Err(Error::forbidden("signing in by password is off"));
-    }
+pub async fn sign_up(app: &Arc<App>, mut fields: Row, c: &Client) -> Result<Entry> {
+    app.limit(format!("sign-up {}", c.net()), 10.0, 3_600_000.0)?;
+    need_passwords(app)?;
     let password = fields.shift_remove("password").and_then(|p| p.as_str().map(str::to_string));
     let password = password.ok_or_else(|| Error::field("password", "is required"))?;
     let email = good_email(fields.get("email").and_then(Json::as_str).unwrap_or(""))?;
     may_join(app, &email)?;
     good_password(&password)?;
     fields.insert("email".into(), email.clone().into());
-    let id = add_user(app, fields, Some(password), false).await?;
-    send_code(app, "verify", Some(&id), &email, "", DAY).await?;
-    if app.settings().verify_email {
-        return Err(Error::new(axum::http::StatusCode::ACCEPTED, "verify", "a letter to confirm the address is sent"));
+    let sent = || Error::new(axum::http::StatusCode::ACCEPTED, "verify", "a letter to confirm the address is sent");
+    let quiet = app.settings().verify_email;
+    let id = match add_user(app, fields, Some(password), false).await {
+        // The answer must not tell a stranger that the address is known; its owner gets a way in instead.
+        Err(e) if quiet && e.status == axum::http::StatusCode::CONFLICT && e.fields.contains_key("email") => {
+            let known = user_by_email(app, &email).await?;
+            if known.is_some() && app.limit(format!("letter {email}"), 15.0, 3_600_000.0).is_ok() {
+                later(app, "reset", known, email, 30 * MINUTE);
+            }
+            return Err(sent());
+        }
+        r => r?,
+    };
+    if quiet {
+        later(app, "verify", Some(id), email, DAY);
+        return Err(sent());
     }
+    send_code(app, "verify", Some(&id), &email, "", DAY).await?;
     enter(app, &id, c, "password", false).await
 }
 
 pub async fn sign_in(app: &App, email: &str, password: String, c: &Client) -> Result<Entry> {
     let email = email.trim().to_lowercase();
-    app.limit(format!("sign-in {}", c.ip), 30.0, 600_000.0)?;
-    app.limit(format!("sign-in {email}"), 10.0, 600_000.0)?;
-    if !app.settings().password {
-        return Err(Error::forbidden("signing in by password is off"));
-    }
+    app.limit(format!("sign-in {}", c.net()), 30.0, 600_000.0)?;
+    // Per address and network, so that a stranger cannot lock the person out. The total stops many networks.
+    app.limit(format!("sign-in {email} {}", c.net()), 10.0, 600_000.0)?;
+    app.limit(format!("sign-in {email}"), 100.0, 600_000.0)?;
+    need_passwords(app)?;
     let id = user_by_email(app, &email).await?;
     let acc = match &id {
         Some(id) => account(app, id).await?,
@@ -269,8 +298,10 @@ pub async fn session(app: &App, token: &str) -> Result<Option<Session>> {
         .admin_read(
             "select s.id, s.user_id, s.sudo_at, s.mfa, a.role, s.via, s.seen_at, c.banned_until, s.expires_at, s.method
              from _sessions s join _accounts c on c.user_id = s.user_id left join _admins a on a.user_id = s.user_id
-             where s.hash = $1",
-            &[crypto::sha(token).into()],
+             where s.hash = $1 and (s.via is null or exists (
+                 select 1 from _admins o join _accounts b on b.user_id = o.user_id
+                 where o.user_id = s.via and o.role = 'owner' and (b.banned_until is null or b.banned_until < $2)))",
+            &[crypto::sha(token).into(), now.into()],
         )
         .await?
         .pop();
@@ -314,9 +345,6 @@ pub async fn put_code(
     let now = now_ms();
     let mut tx = app.db.write(Who::Admin).await?;
     tx.query("delete from _codes where expires_at < $1", &[now.into()]).await?;
-    if let Some(e) = email {
-        tx.query("delete from _codes where kind = $1 and email = $2", &[kind.into(), e.into()]).await?;
-    }
     let short = email.map(|e| short_hash(app, kind, e, &code));
     let data = json!({ "data": data, "short": short }).to_string();
     tx.query(
@@ -355,21 +383,25 @@ pub async fn take_code(app: &App, kind: &str, token: &str) -> Result<Code> {
     code_of(r)
 }
 
+fn expired() -> Error {
+    Error::new(axum::http::StatusCode::GONE, "expired", "this link or code does not work any more")
+}
+
 fn code_of(r: Option<Vec<Val>>) -> Result<Code> {
     let r = r.filter(|r| r[3].int() > now_ms());
-    let r = r.ok_or_else(|| {
-        Error::new(axum::http::StatusCode::GONE, "expired", "this link or code does not work any more")
-    })?;
+    let r = r.ok_or_else(expired)?;
     let data: Json = serde_json::from_str(&r[2].text()).unwrap_or(Json::Null);
     Ok(Code { user: r[0].opt(), email: r[1].opt(), data: data["data"].as_str().unwrap_or("").into() })
 }
 
-/// The six digits typed by hand. Five wrong tries burn the code.
+/// The six digits typed by hand, from the last letter only. Five wrong tries burn the digits; the link lives on.
 async fn take_short(app: &App, kind: &str, email: &str, code: &str) -> Result<Code> {
     let mut tx = app.db.write(Who::Admin).await?;
     let r = tx
         .query(
-            "update _codes set tries = tries + 1 where kind = $1 and email = $2 returning user_id, email, data, expires_at, tries, hash",
+            "update _codes set tries = tries + 1 where hash = (
+                 select hash from _codes where kind = $1 and email = $2 order by created_at desc, hash limit 1
+             ) returning user_id, email, data, expires_at, tries, hash",
             &[kind.into(), email.into()],
         )
         .await?
@@ -379,26 +411,53 @@ async fn take_short(app: &App, kind: &str, email: &str, code: &str) -> Result<Co
         let d: Json = serde_json::from_str(&r[2].text()).unwrap_or(Json::Null);
         r[4].int() <= 5 && d["short"].as_str().is_some_and(|s| crypto::same(s.as_bytes(), want.as_bytes()))
     });
-    if let Some(r) = r.as_ref().filter(|r| hit || r[4].int() >= 5) {
+    if let Some(r) = r.as_ref().filter(|_| hit) {
         tx.query("delete from _codes where hash = $1", &[r[5].clone()]).await?;
     }
     tx.commit().await?;
     code_of(r.filter(|_| hit))
 }
 
+/// The team of the studio goes to the studio, everybody else to the app of the project, when it is known.
+pub async fn letter_link(app: &App, kind: &str, user: Option<&str>, token: &str) -> Result<String> {
+    let s = app.settings();
+    let staff = "select 1 from _admins where user_id = $1";
+    let home = if s.app_url.is_empty() || !app.db.admin_read(staff, &[user.unwrap_or("").into()]).await?.is_empty() {
+        &app.config.public_url
+    } else {
+        &s.app_url
+    };
+    Ok(format!("{home}/auth/{kind}?token={token}"))
+}
+
 /// Writes the letter `kind` with a link and a code in it.
 pub async fn send_code(app: &App, kind: &str, user: Option<&str>, email: &str, data: &str, live_ms: i64) -> Result<()> {
     let (token, code) = put_code(app, kind, user, Some(email), data, live_ms).await?;
-    let link = format!("{}/auth/{kind}?token={token}", app.config.public_url);
+    let link = letter_link(app, kind, user, &token).await?;
     crate::mail::queue(app, "mail", email, kind, &json!({ "link": link, "code": code, "minutes": live_ms / MINUTE }))
         .await
 }
 
+/// Sends after the answer: the time it takes would tell that the address is known.
+fn later(app: &Arc<App>, kind: &'static str, id: Option<String>, email: String, live_ms: i64) {
+    let app = app.clone();
+    tokio::spawn(async move {
+        if let Err(e) = send_code(&app, kind, id.as_deref(), &email, "", live_ms).await {
+            tracing::error!("the letter {kind} was not sent: {}", e.message);
+        }
+    });
+}
+
+fn may_write(app: &App, email: &str, c: &Client) -> Result<()> {
+    app.limit(format!("letter {}", c.net()), 20.0, 3_600_000.0)?;
+    app.limit(format!("letter {email} {}", c.net()), 3.0, 900_000.0)?;
+    app.limit(format!("letter {email}"), 15.0, 3_600_000.0)
+}
+
 /// Answers the same whether the address is known or not.
-pub async fn ask_link(app: &App, email: &str, c: &Client) -> Result<()> {
+pub async fn ask_link(app: &Arc<App>, email: &str, c: &Client) -> Result<()> {
     let email = good_email(email)?;
-    app.limit(format!("letter {}", c.ip), 20.0, 3_600_000.0)?;
-    app.limit(format!("letter {email}"), 5.0, 900_000.0)?;
+    may_write(app, &email, c)?;
     if !app.settings().link {
         return Err(Error::forbidden("signing in by a letter is off"));
     }
@@ -406,7 +465,8 @@ pub async fn ask_link(app: &App, email: &str, c: &Client) -> Result<()> {
     if id.is_none() && may_join(app, &email).is_err() {
         return Ok(());
     }
-    send_code(app, "link", id.as_deref(), &email, "", 15 * MINUTE).await
+    later(app, "link", id, email, 15 * MINUTE);
+    Ok(())
 }
 
 pub enum Proof<'a> {
@@ -415,13 +475,20 @@ pub enum Proof<'a> {
 }
 
 async fn take(app: &App, kind: &str, p: Proof<'_>, c: &Client) -> Result<Code> {
-    match p {
-        Proof::Token(t) => take_code(app, kind, t).await,
+    let code = match p {
+        Proof::Token(t) => match take_code(app, kind, t).await {
+            Err(_) if kind == "link" => take_code(app, "invite", t).await?,
+            r => r?,
+        },
         Proof::Code { email, code } => {
-            app.limit(format!("code {}", c.ip), 30.0, 600_000.0)?;
-            take_short(app, kind, &email.trim().to_lowercase(), code.trim()).await
+            app.limit(format!("code {}", c.net()), 30.0, 600_000.0)?;
+            take_short(app, kind, &email.trim().to_lowercase(), code.trim()).await?
         }
-    }
+    };
+    // One used letter ends the others like it.
+    let sql = "delete from _codes where kind = $1 and email = $2";
+    app.db.admin(sql, &[kind.into(), code.email.clone().into()]).await?;
+    Ok(code)
 }
 
 pub async fn use_link(app: &App, p: Proof<'_>, c: &Client) -> Result<Entry> {
@@ -439,8 +506,35 @@ pub async fn use_link(app: &App, p: Proof<'_>, c: &Client) -> Result<Entry> {
 }
 
 /// The first proof of an address drops every way in made before it: somebody else could have signed up with it.
+/// A second factor needs a proven address, see `may_harden`, so whoever has one is the real person already.
 pub async fn prove_email(app: &App, id: &str) -> Result<()> {
-    if is_verified(app, id).await? { Ok(()) } else { drop_ways_in(app, id).await }
+    if is_verified(app, id).await? {
+        return Ok(());
+    }
+    let acc = account(app, id).await?.ok_or_else(wrong)?;
+    if factors(app, id, &acc).await?.is_empty() {
+        return drop_ways_in(app, id).await;
+    }
+    let sql = "update \"users\" set \"verified\" = $1 where \"id\" = $2";
+    app.db.admin(sql, &[true.into(), id.into()]).await?;
+    Ok(())
+}
+
+/// Adding a second factor waits for a proven address: the letter that proves it would remove the factor.
+pub async fn may_harden(app: &App, id: &str) -> Result<()> {
+    let sql = "select 1 from \"users\" where \"id\" = $1 and \"email\" is not null and \"verified\" <> $2";
+    if app.db.admin_read(sql, &[id.into(), true.into()]).await?.is_empty() {
+        return Ok(());
+    }
+    Err(Error::new(axum::http::StatusCode::FORBIDDEN, "verify", "confirm your address first"))
+}
+
+pub async fn ask_verify(app: &App, id: &str, c: &Client) -> Result<()> {
+    let r = app.db.admin_read("select \"email\", \"verified\" from \"users\" where \"id\" = $1", &[id.into()]).await?;
+    let email = r.first().filter(|r| !r[1].truthy()).and_then(|r| r[0].opt());
+    let email = email.ok_or_else(|| Error::conflict("verified", "there is no address to confirm"))?;
+    may_write(app, &email, c)?;
+    send_code(app, "verify", Some(id), &email, "", DAY).await
 }
 
 /// Leaves an account its owner enters only by proving the address again.
@@ -453,6 +547,7 @@ pub async fn drop_ways_in(app: &App, id: &str) -> Result<()> {
         tx.query(&format!("delete from {t} where user_id = $1"), &[id.into()]).await?;
     }
     tx.commit().await?;
+    app.rights.send_replace(());
     Ok(())
 }
 
@@ -469,7 +564,7 @@ pub async fn use_verify(app: &App, p: Proof<'_>, me: Option<&str>, password: Str
         if password.is_empty() {
             return Err(Error::field("password", "is required"));
         }
-        app.limit(format!("sign-in {}", c.ip), 30.0, 600_000.0)?;
+        app.limit(format!("sign-in {}", c.net()), 30.0, 600_000.0)?;
         app.limit(format!("verify {}", owner.as_deref().unwrap_or("")), 10.0, 600_000.0)?;
         let hash = match &owner {
             Some(id) => account(app, id).await?.and_then(|a| a[0].opt()),
@@ -490,21 +585,30 @@ pub async fn use_verify(app: &App, p: Proof<'_>, me: Option<&str>, password: Str
     Ok(())
 }
 
-pub async fn ask_reset(app: &App, email: &str, c: &Client) -> Result<()> {
+fn need_passwords(app: &App) -> Result<()> {
+    if app.settings().password { Ok(()) } else { Err(Error::forbidden("signing in by password is off")) }
+}
+
+pub async fn ask_reset(app: &Arc<App>, email: &str, c: &Client) -> Result<()> {
+    need_passwords(app)?;
     let email = good_email(email)?;
-    app.limit(format!("letter {}", c.ip), 20.0, 3_600_000.0)?;
-    app.limit(format!("letter {email}"), 5.0, 900_000.0)?;
-    match user_by_email(app, &email).await? {
-        Some(id) => send_code(app, "reset", Some(&id), &email, "", 30 * MINUTE).await,
-        None => Ok(()),
+    may_write(app, &email, c)?;
+    if let Some(id) = user_by_email(app, &email).await? {
+        later(app, "reset", Some(id), email, 30 * MINUTE);
     }
+    Ok(())
 }
 
 /// Sets a new password and ends every session: the old password may be in other hands.
 pub async fn reset(app: &App, p: Proof<'_>, password: String, c: &Client) -> Result<Entry> {
+    need_passwords(app)?;
     good_password(&password)?;
     let code = take(app, "reset", p, c).await?;
     let id = code.user.ok_or_else(wrong)?;
+    // The letter proves the address it went to, and the account may have another one since.
+    if code.email.is_none() || user_by_email(app, code.email.as_deref().unwrap_or("")).await?.as_ref() != Some(&id) {
+        return Err(expired());
+    }
     prove_email(app, &id).await?;
     set_password(app, &id, password, None).await?;
     enter(app, &id, c, "reset", false).await
@@ -517,6 +621,7 @@ pub async fn set_password(app: &App, id: &str, password: String, keep: Option<&s
     tx.query("update _accounts set password = $1 where user_id = $2", &[hash.into(), id.into()]).await?;
     tx.query("delete from _sessions where user_id = $1 and id <> $2", &[id.into(), keep.unwrap_or("").into()]).await?;
     tx.commit().await?;
+    app.rights.send_replace(());
     Ok(())
 }
 
@@ -589,6 +694,7 @@ pub async fn use_mfa(app: &App, ticket: &str, code: &str, c: &Client) -> Result<
 /// Starts an authenticator app. It works only after the first right code.
 pub async fn totp_start(app: &App, me: &Auth) -> Result<Json> {
     let id = me.id.as_deref().ok_or_else(Error::sign_in)?;
+    may_harden(app, id).await?;
     let secret = crypto::random::<20>();
     let sealed = crypto::b64(&crypto::seal(&totp_key(app), &secret));
     let ticket = put_code(app, "totp", Some(id), None, &sealed, 15 * MINUTE).await?.0;
@@ -666,11 +772,16 @@ pub async fn sudo(app: &App, s: &Session, password: Option<String>, code: Option
     }
     app.limit(format!("sudo {}", s.user), 5.0, 300_000.0)?;
     let acc = account(app, &s.user).await?.ok_or_else(wrong)?;
-    let has_totp = acc[1] != Val::Null;
+    let ways = factors(app, &s.user, &acc).await?;
+    if ways.is_empty() && acc[0] == Val::Null {
+        return Err(Error::forbidden(
+            "this account has no password yet: set one by \"Forgot password\" or ask an owner for a link",
+        ));
+    }
     let ok = match (password, code) {
-        (_, Some(c)) if has_totp => second_factor(app, &s.user, c).await?,
+        (_, Some(c)) if ways.contains(&"totp") => second_factor(app, &s.user, c).await?,
         // With a second factor the password alone is not enough.
-        (Some(p), None) if !has_totp => crypto::check_password(p, acc[0].opt()).await,
+        (Some(p), None) if ways.is_empty() => crypto::check_password(p, acc[0].opt()).await,
         _ => false,
     };
     if !ok {

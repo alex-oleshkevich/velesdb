@@ -38,6 +38,7 @@ pub fn register(c: &rusqlite::Connection) -> rusqlite::Result<()> {
             serde_json::from_str(&a.get::<String>(2)?).map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
         Ok(Some(in_polygon(x, y, &shape)))
     })?;
+    c.create_scalar_function("lower", 1, flags, |a| Ok(a.get::<Option<String>>(0)?.map(|s| s.to_lowercase())))?;
     c.create_scalar_function("velesdb_convert", 3, FunctionFlags::SQLITE_UTF8, |a| {
         use rusqlite::types::ValueRef;
         let fail = |e: String| rusqlite::Error::UserFunctionError(e.into());

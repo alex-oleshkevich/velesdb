@@ -159,8 +159,11 @@ fn rule_sql(s: &Schema, table: &str, e: &expr::Expr, record: &str, next: Option<
 fn linked_columns(s: &Schema) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
     for (tn, t) in &s.tables {
-        let rules = Action::ALL.iter().filter_map(|a| t.rules.get(*a));
-        for src in rules.chain(t.fields.values().flat_map(|f| [&f.read, &f.write]).flatten().map(String::as_str)) {
+        let rules = Action::ALL.iter().filter_map(|a| t.rules.get(*a)).map(|r| (r, false));
+        let write = t.fields.values().filter_map(|f| f.write.as_deref()).map(|r| (r, false));
+        // A field rule also guards the field when a filter reaches it through a link, then `record` is a linked row.
+        let read = t.fields.values().filter_map(|f| f.read.as_deref()).map(|r| (r, true));
+        for (src, linked) in rules.chain(write).chain(read) {
             let Ok(e) = expr::parse(src) else { continue };
             e.walk(&mut |e| {
                 let expr::Expr::Path(p) = e else { return };
@@ -170,7 +173,7 @@ fn linked_columns(s: &Schema) -> Vec<(String, String, String)> {
                 let mut table = tn.clone();
                 for (k, name) in p[1..].iter().enumerate() {
                     let Some(f) = s.tables.get(&table).and_then(|t| t.field(name)) else { return };
-                    if k > 0 {
+                    if k > 0 || linked {
                         for c in columns(name, &f) {
                             let kind = column_type(&f, Dialect::Postgres).replace(" collate \"C\"", "");
                             let item = (table.clone(), c, kind);

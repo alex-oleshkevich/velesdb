@@ -21,6 +21,9 @@ pub struct File {
     pub record: Option<String>,
     pub field: Option<String>,
     pub created_at: String,
+    /// Waits for the sweep.
+    #[serde(skip)]
+    pub dropped: bool,
 }
 
 const COLUMNS: &str = "id, name, mime, size, sha256, owner, table_name, record_id, field, created_at";
@@ -37,6 +40,7 @@ fn file(r: &[Val]) -> File {
         record: r[7].opt(),
         field: r[8].opt(),
         created_at: crate::value::iso(r[9].int()),
+        dropped: r[9].int() == 0 && r[7].opt().is_none(),
     }
 }
 

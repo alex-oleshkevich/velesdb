@@ -32,7 +32,7 @@ pub async fn take(State(app): St, caller: Caller, c: Client, Body2(hits): Body2<
     if !app.settings().analytics {
         return Err(Error::not_found());
     }
-    app.limit(format!("track {}", c.ip), 200.0, 60_000.0)?;
+    app.limit(format!("track {}", c.net()), 200.0, 60_000.0)?;
     if hits.len() > 50 {
         return Err(Error::bad("at most 50 events at once"));
     }

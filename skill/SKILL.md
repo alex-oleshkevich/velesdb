@@ -1,6 +1,6 @@
 ---
 name: velesdb
-description: Work with a velesdb project. Use when changing its schema, access rules, migrations or generated types, or when calling its API.
+description: Work with a velesdb project. Use when changing its schema, access rules, migrations or generated types, when calling its API, or when writing a function for its server.
 ---
 
 # velesdb
@@ -19,3 +19,4 @@ A table without a rule is closed. Never write `true` as a rule to make an error 
 - Rules and filters: [references/rules.md](references/rules.md)
 - Migrations: [references/migrations.md](references/migrations.md)
 - API: [references/api.md](references/api.md)
+- Functions on the server: [references/functions.md](references/functions.md)
