@@ -32,6 +32,7 @@ const SYSTEM: [(&str, &str); 16] = [
     ("_changes", "name"),
     ("_boards", "name"),
 ];
+const HISTORY: &str = "_history";
 const INSTANCES: (&str, &str) = ("_instances", "id");
 const PART: usize = 4 * 1024 * 1024;
 
@@ -146,6 +147,21 @@ pub async fn create(app: &App, store: &dyn BlobStore) -> Result<String> {
             w.line(&Json::Object(r)).await?;
         }
     }
+    w.line(&json!({ "system": HISTORY })).await?;
+    let (mut after, mut n) = (Val::Int(0), 0);
+    loop {
+        let sql = format!("select * from {HISTORY} where id > $1 order by id limit 2000");
+        let a = tx.answer(&sql, &[after.clone()], usize::MAX).await?;
+        let Some(last) = a.rows.last() else { break };
+        after = last[a.columns.iter().position(|c| c == "id").context("a table without id")?].clone();
+        n += a.rows.len() as u64;
+        for r in a.rows {
+            let mut r = crate::db::row_of(&a.columns, r);
+            r.remove("id");
+            w.line(&Json::Object(r)).await?;
+        }
+    }
+    rows.insert(HISTORY.into(), n);
     let state = "select key, value from _state where key like 'secret %' or key = 'panel'";
     let state = tx.query(state, &[]).await?.into_iter().map(|r| (r[0].text(), r[1].text())).collect();
     drop(tx);
@@ -223,6 +239,9 @@ async fn load(
             tx.batch(&format!("alter table {} disable trigger user", ident(t))).await?;
         }
     }
+    if d == Dialect::Sqlite {
+        migrate::drop_triggers(&mut tx).await?;
+    }
     tx.query("delete from _migrations", &[]).await?;
     let mut table = (String::new(), false);
     let mut rows: BTreeMap<String, u64> = BTreeMap::new();
@@ -245,7 +264,11 @@ async fn load(
             let mut params = Vec::new();
             let (mut cols, mut vals) = (Vec::new(), Vec::new());
             if table.1 {
-                ensure!(SYSTEM.iter().chain([&INSTANCES]).any(|s| s.0 == table.0), "unknown table {}", table.0);
+                ensure!(
+                    table.0 == HISTORY || SYSTEM.iter().chain([&INSTANCES]).any(|s| s.0 == table.0),
+                    "unknown table {}",
+                    table.0
+                );
                 for (k, v) in &v {
                     cols.push(ident(k));
                     params.push(match v {
@@ -303,7 +326,11 @@ async fn load(
     } else {
         let broken = tx.query("select \"table\" from pragma_foreign_key_check limit 1", &[]).await?;
         ensure!(broken.is_empty(), "rows of {} link to rows that do not exist", broken[0][0].text());
-        tx.batch("delete from _events").await?;
+        // Rows came without the triggers that keep the index of `search`.
+        for (_, make, gone) in ddl::finds(&schema, d) {
+            tx.batch(&(gone + &make)).await?;
+        }
+        tx.batch(&ddl::sqlite_events(&schema)).await?;
     }
     let settings = m.settings.iter().map(|s| ("settings", s));
     for (k, v) in settings.chain(m.state.iter().map(|(k, v)| (k.as_str(), v))) {

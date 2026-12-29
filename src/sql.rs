@@ -740,6 +740,22 @@ pub fn rule_problems(s: &Schema) -> Vec<Problem> {
             }
         }
     }
+    for (tn, t) in &s.tables {
+        let Some(f) = &t.options.expire else { continue };
+        let mut c = Compiler {
+            schema: s,
+            dialect: Dialect::Sqlite,
+            auth: AuthSrc::Values(&nobody),
+            params: Params::Bound(&mut Vec::new()),
+            bypass: true,
+            veil: false,
+            can: None,
+        };
+        let env = Env { table: tn.clone(), record: Some(Base::Alias("t".into())), next: None, filter: true };
+        if let Err(problem) = c.parse_condition(f, &env) {
+            out.push(Problem { at: format!("{tn}.options.expire"), problem });
+        }
+    }
     for (n, c) in &s.channels {
         for (what, rule) in [("listen", &c.listen), ("say", &c.say)] {
             if let Some(Err(problem)) = rule.as_ref().map(|r| alone(s, Dialect::Sqlite, &nobody, r, &mut Vec::new())) {

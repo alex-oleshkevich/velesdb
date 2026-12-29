@@ -281,6 +281,24 @@ impl<'a> Scope<'a> {
         }
         if let Some(s) = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let t = self.table(table)?;
+            let by_words = &t.options.search;
+            if !by_words.is_empty()
+                && !(self.veil && by_words.iter().any(|n| t.fields.get(n).is_none_or(|f| f.personal)))
+            {
+                let words: Vec<String> = s
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .take(16)
+                    .map(str::to_lowercase)
+                    .collect();
+                out.push(if words.is_empty() {
+                    "(1=0)".into()
+                } else {
+                    let (sql, q) = crate::ddl::find(table, &words, self.db.dialect());
+                    sql.replacen('$', &self.compiler(params).bind(q.into(), Ty::Text), 1)
+                });
+                return Ok(out);
+            }
             let mut any = Vec::new();
             for (n, f) in &t.fields {
                 let open = self.visible(t, n).is_some() && !(self.veil && f.personal);
@@ -749,6 +767,19 @@ impl<'a> Scope<'a> {
         let open = if self.person.is_none() { self.reach(table).is_ok() } else { t.rules.read.is_some() };
         let seen = if open { self.get_in(tx, table, &id, None).await? } else { None };
         Ok(seen.unwrap_or_else(|| Row::from_iter([("id".to_string(), id.into())])))
+    }
+
+    /// Puts a deleted row back as it was. Its files were never let go.
+    pub async fn bring_back(&self, tx: &mut Tx, table: &str, row: &Row) -> Result<Row> {
+        let mut row = row.clone();
+        row.insert("updated_at".into(), iso(now_ms()).into());
+        let mut params = Vec::new();
+        let (cols, vals): (Vec<_>, Vec<_>) = self.stored(table, &row, &mut params)?.into_iter().unzip();
+        let sql = format!("insert into {} ({}) values ({})", ident(table), cols.join(", "), vals.join(", "));
+        tx.query(&sql, &params).await?;
+        let id = row["id"].as_str().unwrap_or_default();
+        crate::files::claim(tx, self.table(table)?, table, id, &row, None).await?;
+        self.get_in(tx, table, id, None).await?.ok_or_else(Error::not_found)
     }
 
     async fn shield(&self, tx: &mut Tx, table: &str, id: &str) -> Result<()> {

@@ -411,8 +411,8 @@ screens.data = async ([t, id], q) => {
         if (Object.values(def.fields).some((f) => f.type === 'files')) for (const x of (await get('/admin/files', { record: id })).data) info.set(x.id, x);
         const files = Object.entries(def.fields).filter(([, f]) => f.type === 'files').flatMap(([n]) => (r[n] || []).map((x) => [n, x]));
         const view = q.view || 'fields';
-        side = html`${sec(html`<span class="cut">${known || mono(id)}</span>`, ib('copy', 'Copy id', { do: 'copy', v: id }), ib('x', 'Close', { href: `#${base}${keep}` }))}<div class="tabs" style="padding:6px 6px 6px 0">${[['fields', 'Fields'], ['related', 'Related'], ['json', 'JSON']].map(([k, l]) => html`<a class="${view === k ? 'on' : ''}" href="#${base}/${enc(id)}${query({ ...q, view: k })}">${l}</a>`)}</div>
-${view === 'json' ? code(JSON.stringify(r, null, 2), 'json') : view === 'related' ? html`${files.length > 0 && sec('Files')}${files.map(([n, x]) => html`<a class="set" href="/files/${enc(x)}" target="_blank" rel="noopener"><span>${info.get(x)?.name || mono(x.slice(0, 13))}</span><span class="faint">${n}</span></a>`)}${from(t, id)}` : can('developer') && !q.as ? form(Object.entries(def.fields).map(([n, f]) => field(n, f, seen(f, r[n]), own, info)), 'Save', { extra: html`${btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>` }) : kv(Object.entries(fields).map(([n, f]) => [n, cell(f, r[n], n, own[f.to])]))}`;
+        side = html`${sec(html`<span class="cut">${known || mono(id)}</span>`, ib('copy', 'Copy id', { do: 'copy', v: id }), ib('x', 'Close', { href: `#${base}${keep}` }))}<div class="tabs" style="padding:6px 6px 6px 0">${[['fields', 'Fields'], ['related', 'Related'], ...(def.options?.history ? [['history', 'History']] : []), ['json', 'JSON']].map(([k, l]) => html`<a class="${view === k ? 'on' : ''}" href="#${base}/${enc(id)}${query({ ...q, view: k })}">${l}</a>`)}</div>
+${view === 'json' ? code(JSON.stringify(r, null, 2), 'json') : view === 'history' ? await versions(t, r) : view === 'related' ? html`${files.length > 0 && sec('Files')}${files.map(([n, x]) => html`<a class="set" href="/files/${enc(x)}" target="_blank" rel="noopener"><span>${info.get(x)?.name || mono(x.slice(0, 13))}</span><span class="faint">${n}</span></a>`)}${from(t, id)}` : can('developer') && !q.as ? form(Object.entries(def.fields).map(([n, f]) => field(n, f, seen(f, r[n]), own, info)), 'Save', { extra: html`${btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>` }) : kv(Object.entries(fields).map(([n, f]) => [n, cell(f, r[n], n, own[f.to])]))}`;
         on.save = async (v) => {
             const row = values(def, v, r);
             if (!Object.keys(row).length) return toast('No changes');
@@ -427,12 +427,13 @@ ${view === 'json' ? code(JSON.stringify(r, null, 2), 'json') : view === 'related
             forget();
             draw();
         };
+        on.restore = back;
         on.drop = () => sure(`Delete ${known || id}`, 'Delete', () => api('DELETE', `/api/${enc(t)}/${enc(id)}`)).then((ok) => ok && (toast('Deleted'), go(base + keep)));
     }
     const asName = q.as && (q.as === 'visitor' ? 'visitor' : await person(q.as));
     return {
         title: t, sec: 'data', at: base, tabs: tabs(t, 'data'), detail: !!id, back: id ? base + keep : 'tables', w: 380, side, on,
-        acts: [can('developer') && !q.as && btn('Import', { i: 'upload', do: 'import' }), btn('Export', { i: 'download', do: 'export' }), can('developer') && !q.as && t !== 'users' && btn('New', { i: 'plus', k: 'p', href: `#${base}/new${keep}` })],
+        acts: [can('developer') && !q.as && btn('Import', { i: 'upload', do: 'import' }), btn('Export', { i: 'download', do: 'export' }), (def.options?.trash || def.options?.history) && t !== 'users' && btn('Trash', { i: 'trash-2', href: `#trash/${enc(t)}` }), can('developer') && !q.as && t !== 'users' && btn('New', { i: 'plus', k: 'p', href: `#${base}/new${keep}` })],
         bar: check.size
             ? html`<b>${check.size} selected</b>${can('developer') && html`${btn('Change', { i: 'pencil', do: 'changeMany' })}${btn('Delete', { i: 'trash-2', k: 'd', do: 'dropMany' })}`}${btn('Cancel', { k: 'g', do: 'uncheck' })}`
             : html`<form data-form="filter" class="expr ${wrong ? 'wrong' : ''}">${icon('list-filter')}<input name="filter" aria-label="Filter" value="${q.filter}" placeholder='status == "open"' spellcheck="false"></form><form data-form="filter" class="in" style="width:170px;flex:none">${icon('search')}<input name="search" aria-label="Search" placeholder="Search" value="${q.search}"></form>${btn(q.as ? `As ${asName}` : 'As admin', { i: 'eye', k: q.as ? 'a' : '', do: q.as ? 'unas' : 'as' })}`,
@@ -443,6 +444,34 @@ ${view === 'json' ? code(JSON.stringify(r, null, 2), 'json') : view === 'related
 };
 
 /* fields */
+const back = (el) =>
+    post(`/admin/history/${el.dataset.v}/restore`).then(() => (toast('Restored'), forget(), draw()), (e) => toast(Object.entries(e.fields || {}).map((x) => x.join(' ')).join(', ') || e.message, true));
+const actor = (w) => (!w ? 'server' : /^[0-9a-f-]{36}$/.test(w) ? html`<a class="link" href="#people/${enc(w)}">${mono(w.slice(0, 13))}</a>` : w);
+async function versions(t, r) {
+    const l = (await get('/admin/history', { table: t, record: r.id })).data;
+    await label('users', l.map((h) => h.who)).then((f) => l.forEach((h) => (h.name = f(h.who))));
+    const fields = project.schema.tables[t].fields;
+    let now = r;
+    return l.length ? l.map((h) => {
+        const diff = h.was ? Object.keys(fields).filter((n) => JSON.stringify(h.was[n] ?? null) !== JSON.stringify(now[n] ?? null)) : [];
+        const after = now;
+        if (h.was) now = h.was;
+        return html`${sec(html`${{ insert: 'Created', update: 'Changed', delete: 'Deleted' }[h.action]} <span class="faint">${when(h.at)} ${h.name || actor(h.who)}</span>`, h.was && diff.length > 0 && can('developer') && btn('Restore', { i: 'undo-2', k: 'g', do: 'restore', v: h.id }))}${kv(diff.map((n) => [n, closed(fields[n]) ? veil() : html`<s class="faint">${cell(fields[n], h.was[n], n)}</s> ${cell(fields[n], after[n], n)}`]))}`;
+    }) : none('No versions yet');
+}
+screens.trash = async ([t], q) => {
+    const def = project.schema.tables[t];
+    if (!def) return { title: t, sec: 'data', main: none('No such table') };
+    const l = await get('/admin/history', { table: t, trash: true, before: q.before });
+    await label('users', l.data.map((h) => h.who)).then((f) => l.data.forEach((h) => (h.name = f(h.who))));
+    const top = titleOf(t);
+    return {
+        title: 'Trash', sec: 'data', at: `data/${enc(t)}`, back: `data/${enc(t)}`,
+        on: { restore: back, next: () => turnTo({ before: l.next }) },
+        main: grid([{ h: t, m: 't', v: (h) => (top && h.was?.[top]) || mono(h.record) }, { h: 'Deleted', m: 's', v: (h) => when(h.at) }, { h: 'Who', v: (h) => h.name || actor(h.who) }, { h: '', r: true, m: 'e', v: (h) => can('developer') && btn('Restore', { i: 'undo-2', do: 'restore', v: h.id }) }], l.data, { none: none('Trash is empty') }),
+        foot: l.next && html`<span class="sp"></span>${btn('Next', { do: 'next' })}`,
+    };
+};
 const state = (t, n) => {
     const a = project.schema.tables[t]?.fields[n];
     const b = schema().tables[t]?.fields[n];
@@ -468,6 +497,7 @@ screens.fields = async ([t, n]) => {
     const def = schema().tables[t];
     if (!def) return { title: t, sec: 'data', main: none('No such table') };
     const base = `fields/${enc(t)}`;
+    const o = def.options || {};
     const f = n && n !== 'new' ? def.fields[n] : { type: 'text' };
     const [at, typed] = screens.fields.typed || [];
     const was = (k, v) => (at === `${t}.${n}` && k in typed ? typed[k] : v);
@@ -509,6 +539,16 @@ screens.fields = async ([t, n]) => {
             ask('New index', [{ name: 'fields', label: 'Fields', ph: 'customer, starts_at' }, { name: 'unique', label: 'Unique', type: 'bool' }], 'Add', (v) =>
                 edit((s) => (s.tables[t].indexes ??= []).push({ fields: v.fields.split(',').map((x) => x.trim()).filter(Boolean), unique: v.unique })),
             ).then((ok) => ok && draw()),
+        options: () =>
+            ask('Options', [
+                { name: 'search', label: 'Full-text search in', value: (o.search || []).join(', '), ph: 'title, note' },
+                { name: 'trash', label: 'Keep deleted records, days', type: 'number', value: o.trash },
+                { name: 'history', label: 'Keep old versions, days', type: 'number', value: o.history },
+                { name: 'expire', label: 'Delete records when', value: o.expire, ph: 'status == "done" && created_at < ago("90d")' },
+            ].filter((x) => t !== 'users' || x.name !== 'trash'), 'Save', (v) => {
+                const next = Object.fromEntries(Object.entries({ search: list(v.search), trash: Number(v.trash) || 0, history: Number(v.history) || 0, expire: v.expire.trim() }).filter(([, x]) => (Array.isArray(x) ? x.length : x)));
+                return edit((s) => (s.tables[t].options = next), null, Object.fromEntries(['search', 'trash', 'history', 'expire'].map((k) => [`${t}.options.${k}`, k])));
+            }).then((ok) => ok && draw()),
         dropIndex: async (el) => (await edit((s) => s.tables[t].indexes.splice(el.dataset.v, 1)), draw()),
     };
     const lim = ['text', 'int', 'float', 'decimal', 'choices', 'files'].includes(kind);
@@ -551,7 +591,7 @@ screens.fields = async ([t, n]) => {
             [{ h: 'Fields', m: 't', v: (x) => mono(x.fields.join(', ')) }, { h: '', m: 's', v: (x) => x.unique && tag('unique') }, { h: '', r: true, m: 'e', v: (x, k) => can('developer') && ib('trash-2', 'Delete index', { do: 'dropIndex', v: k }) }],
             def.indexes || [],
             { none: html`` },
-        )}`,
+        )}${sec('Options', can('developer') && btn('Edit', { i: 'pencil', k: 'g', do: 'options' }))}${kv([['Full-text search', o.search ? mono(o.search.join(', ')) : 'Off'], ...(t === 'users' ? [] : [['Trash', o.trash ? many(o.trash, 'day') : 'Off']]), ['History', o.history ? many(o.history, 'day') : 'Off'], ['Delete when', o.expire ? mono(o.expire) : 'Never']])}`,
     };
 };
 

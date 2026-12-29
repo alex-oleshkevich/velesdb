@@ -86,7 +86,7 @@ impl Caller {
         }
     }
     /// Whoever sets the address of an account can reset its password, so it is as careful as deleting one.
-    fn may_touch(&self, table: &str, row: Option<&Row>, delete: bool) -> Result<()> {
+    pub fn may_touch(&self, table: &str, row: Option<&Row>, delete: bool) -> Result<()> {
         match self {
             Caller::Admin { session, .. } if takes_account(table, row, delete) => auth::need_sudo(session),
             _ => Ok(()),
@@ -567,6 +567,7 @@ async fn change(app: &App, c: &Caller, steps: Vec<Step>) -> Result<Vec<Value>> {
         gone.extend(crate::panel::address(app, s.id.as_deref().unwrap_or("")).await?);
     }
     let mut tx = app.db.write(scope.who()).await?;
+    tx.by(&c.name()).await?;
     let mut out = Vec::new();
     for (k, s) in steps.iter().enumerate() {
         let done = apply(&scope, &mut tx, s).await;
@@ -678,6 +679,7 @@ async fn many(app: &App, c: &Caller, table: String, filter: &str, row: Option<Ro
     let schema = app.schema();
     let scope = c.scope(app, &schema);
     let mut tx = app.db.write(scope.who()).await?;
+    tx.by(&c.name()).await?;
     let ids = scope.ids(&mut tx, &table, filter).await?;
     let what = if row.is_some() { "update" } else { "delete" };
     let mut gone = Vec::new();

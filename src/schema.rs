@@ -48,6 +48,31 @@ pub struct Table {
     pub fields: IndexMap<String, Field>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub indexes: Vec<Index>,
+    #[serde(default, skip_serializing_if = "Options::is_empty")]
+    pub options: Options,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Options {
+    /// Fields `search` looks into by words. Without them it looks for a part of a text in every field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub search: Vec<String>,
+    /// Days a deleted row can be brought back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trash: Option<i64>,
+    /// Days old versions of a row are kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<i64>,
+    /// A filter. Rows it finds are deleted every hour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expire: Option<String>,
+}
+
+impl Options {
+    pub fn is_empty(&self) -> bool {
+        *self == Options::default()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -366,6 +391,25 @@ impl Schema {
                 if ix.fields.is_empty() {
                     bad(tn.clone(), "an index without fields");
                 }
+            }
+            for n in &t.options.search {
+                let fine = |f: &Field| {
+                    matches!(f.kind, Kind::Text | Kind::Email | Kind::Url | Kind::Choice)
+                        && !f.hidden
+                        && f.read.is_none()
+                };
+                // SQLite keeps this name for itself.
+                if n == "rank" || !t.fields.get(n).is_some_and(fine) {
+                    bad(format!("{tn}.options.search"), &format!("{n} is not an open field with text"));
+                }
+            }
+            for (n, d) in [("trash", t.options.trash), ("history", t.options.history)] {
+                if d.is_some_and(|d| !(1..=3650).contains(&d)) {
+                    bad(format!("{tn}.options.{n}"), "is from 1 to 3650 days");
+                }
+            }
+            if tn == USERS && t.options.trash.is_some() {
+                bad(format!("{tn}.options.trash"), "a deleted person is gone for good");
             }
         }
         if let Some(u) = self.tables.get(USERS) {

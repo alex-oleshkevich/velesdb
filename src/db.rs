@@ -83,6 +83,8 @@ pub struct Lite {
     readers: Readers,
     /// Apart from `readers`: a statement the server prepared would skip the checks of written SQL.
     written: Readers,
+    /// Who writes now, for the history.
+    who: Arc<StdMutex<String>>,
 }
 
 struct Readers {
@@ -160,6 +162,8 @@ fn open_lite(path: &Path, mode: Mode) -> rusqlite::Result<rusqlite::Connection> 
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         // SQL of a developer runs here too, and a pragma would turn writing on.
         c.authorizer(Some(move |a: AuthContext<'_>| match a.action {
+            // The index of `search` asks for it.
+            AuthAction::Pragma { pragma_name: "data_version", pragma_value: None } => Authorization::Allow,
             AuthAction::Pragma { .. } | AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
             AuthAction::Read { table_name: t, .. }
                 if mode == Mode::Written && t.starts_with('_') && !OPEN.contains(&t) =>
@@ -190,10 +194,17 @@ impl Db {
         // SQLite gives its side files the rights of the main one.
         std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(&path)?;
         let writer = open_lite(&path, Mode::Write)?;
+        let who = Arc::new(StdMutex::new(String::new()));
+        let name = who.clone();
+        let flags =
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8 | rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS;
+        writer
+            .create_scalar_function("velesdb_who", 0, flags, move |_| Ok(name.lock().expect("not poisoned").clone()))?;
         Ok(Db::Sqlite(Arc::new(Lite {
             writer: Arc::new(Mutex::new(writer)),
             readers: Readers::open(&path, Mode::Read)?,
             written: Readers::open(&path, Mode::Written)?,
+            who,
         })))
     }
 
@@ -221,7 +232,10 @@ impl Db {
     pub async fn write(&self, who: Who<'_>) -> Result<Tx> {
         match self {
             Db::Sqlite(l) => {
-                let mut tx = Tx::Write { conn: l.writer.clone().lock_owned().await, open: false };
+                let mut tx = Tx::Write { conn: l.writer.clone().lock_owned().await, open: false, who: l.who.clone() };
+                if let Tx::Write { who, .. } = &tx {
+                    who.lock().expect("not poisoned").clear();
+                }
                 tx.batch("begin immediate").await?;
                 if let Tx::Write { open, .. } = &mut tx {
                     *open = true;
@@ -381,6 +395,7 @@ pub enum Tx {
     Write {
         conn: OwnedMutexGuard<rusqlite::Connection>,
         open: bool,
+        who: Arc<StdMutex<String>>,
     },
     Pg {
         conn: Option<deadpool_postgres::Object>,
@@ -396,7 +411,7 @@ impl Drop for Tx {
                     home.lock().expect("not poisoned").push(c);
                 }
             }
-            Tx::Write { conn, open } => {
+            Tx::Write { conn, open, .. } => {
                 if *open {
                     let _ = conn.execute_batch("rollback");
                 }
@@ -671,6 +686,16 @@ impl Tx {
     pub async fn without_links(&mut self) -> Result<()> {
         if let Tx::Write { .. } = self {
             self.batch("commit; pragma foreign_keys=off; begin immediate").await?;
+        }
+        Ok(())
+    }
+
+    /// Whose name the history gets for what this transaction writes.
+    pub async fn by(&mut self, name: &str) -> Result<()> {
+        match self {
+            Tx::Write { who, .. } => name.clone_into(&mut who.lock().expect("not poisoned")),
+            Tx::Pg { .. } => drop(self.query("select set_config('velesdb.who', $1, true)", &[name.into()]).await?),
+            Tx::Read { .. } => {}
         }
         Ok(())
     }

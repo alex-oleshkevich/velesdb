@@ -144,6 +144,62 @@ pub fn indexes(name: &str, t: &Table) -> Vec<(String, String)> {
     out
 }
 
+fn find_name(table: &str) -> String {
+    format!("_find_{table}")
+}
+
+/// The words of a row on Postgres. The cap keeps a long text below the limit of `tsvector`.
+fn words(t: &Table) -> String {
+    let all: Vec<String> = t.options.search.iter().map(|n| format!("coalesce({}, '')", ident(n))).collect();
+    format!(
+        "to_tsvector('simple'::regconfig, regexp_replace(lower(left({}, 200000) collate \"und-x-icu\"), '[^[:alnum:]]+', ' ', 'g'))",
+        all.join(" || ' ' || ")
+    )
+}
+
+/// What `search` looks into, as name, text and the way to drop it.
+pub fn finds(s: &Schema, d: Dialect) -> Vec<(String, String, String)> {
+    let with = s.tables.iter().filter(|(_, t)| !t.options.search.is_empty());
+    with.map(|(tn, t)| {
+        let n = ident(&find_name(tn));
+        let cols: Vec<String> = t.options.search.iter().map(|c| ident(c)).collect();
+        match d {
+            Dialect::Postgres => (
+                tn.clone(),
+                format!("create index {n} on {} using gin ({});\n", ident(tn), words(t)),
+                format!("drop index if exists {n};\n"),
+            ),
+            Dialect::Sqlite => (
+                tn.clone(),
+                format!(
+                    "create virtual table {n} using fts5({}, content={}, tokenize='unicode61 remove_diacritics 0', prefix='2 3');
+insert into {n} ({n}) values ('rebuild');\n",
+                    cols.join(", "),
+                    quote(tn)
+                ),
+                format!("drop table if exists {n};\n"),
+            ),
+        }
+    })
+    .collect()
+}
+
+/// A search in words of the caller, every one of them the beginning of a word in the row.
+pub fn find(table: &str, words: &[String], d: Dialect) -> (String, String) {
+    let n = find_name(table);
+    match d {
+        // The rows are found first and the rules look at them after: under rules Postgres would not use the index.
+        Dialect::Postgres => (
+            format!("t.\"id\" in (select f from velesdb.{}($) f)", ident(&n)),
+            words.iter().map(|w| format!("'{w}':*")).collect::<Vec<_>>().join(" & "),
+        ),
+        Dialect::Sqlite => (
+            format!("t.rowid in (select rowid from {0} where {0} match $)", ident(&n)),
+            words.iter().map(|w| format!("\"{w}\"*")).collect::<Vec<_>>().join(" "),
+        ),
+    }
+}
+
 fn rule_sql(s: &Schema, table: &str, e: &expr::Expr, record: &str, next: Option<&str>) -> Res<String> {
     rule_of(s, table, e, record, next, AuthSrc::Session)
 }
@@ -287,7 +343,7 @@ pub fn policies(s: &Schema, app_role: &str) -> Res<String> {
     execute format('drop trigger %I on public.%I', p.tgname, p.relname);
   end loop;
   for p in select f.oid::regprocedure::text as name from pg_proc f join pg_namespace n on n.oid = f.pronamespace
-    where n.nspname = 'velesdb' and (proname like '%.%' or proname like 'check:%') loop
+    where n.nspname = 'velesdb' and (proname like '%.%' or proname like 'check:%' or proname like '\\_find\\_%') loop
     execute 'drop function ' || p.name;
   end loop;
 end $$;
@@ -317,6 +373,21 @@ end $$;
              revoke all on {tq} from public, {role};\n\
              create trigger velesdb_event after insert or update or delete on {tq} for each row execute function velesdb.event();\n"
         );
+        if let Some(acts) = kept(t) {
+            out += &format!(
+                "create trigger velesdb_keep after {} on {tq} for each row execute function velesdb.keep();\n",
+                acts.join(" or ")
+            );
+        }
+        if !t.options.search.is_empty() {
+            let f = format!("velesdb.{}", ident(&find_name(tn)));
+            out += &format!(
+                "create function {f}(q text) returns setof text language sql stable security definer set search_path = pg_catalog, pg_temp \
+                 as $f$ select \"id\" from public.{tq} where {} @@ to_tsquery('simple'::regconfig, q) $f$;\n\
+                 revoke all on function {f}(text) from public; grant execute on function {f}(text) to {role};\n",
+                words(t)
+            );
+        }
         let rule = |a: Action| t.rules.get(a).map(expr::parse).transpose().map_err(|e| anyhow::anyhow!("{tn}: {e}"));
         if let Some(e) = rule(Action::Read)? {
             out += &format!("grant select on {tq} to {role};\n");
@@ -381,6 +452,15 @@ create trigger velesdb_check before update on {tq} for each row execute function
     Ok(out + &views(s, app_role)?)
 }
 
+/// Changes of a table that leave the row as it was in `_history`.
+fn kept(t: &Table) -> Option<&'static [&'static str]> {
+    match (t.options.history, t.options.trash) {
+        (Some(_), _) => Some(&["insert", "update", "delete"]),
+        (None, Some(_)) => Some(&["delete"]),
+        _ => None,
+    }
+}
+
 /// Triggers of SQLite that write the journal of changes.
 pub fn sqlite_events(s: &Schema) -> String {
     let mut out = String::new();
@@ -399,11 +479,33 @@ pub fn sqlite_events(s: &Schema) -> String {
             let body = whole(alias);
             let before = if act == "update" { whole("old") } else { "null".into() };
             let trigger = ident(&format!("velesdb_{tn}_{act}"));
+            let keep = if kept(t).is_some_and(|l| l.contains(&act)) {
+                let was = if act == "delete" { &body } else { &before };
+                format!(
+                    "  insert into _history (at, table_name, record_id, action, who, body) values (cast(unixepoch('subsec') * 1000 as integer), {}, {alias}.id, '{act}', velesdb_who(), {was});\n",
+                    quote(tn)
+                )
+            } else {
+                String::new()
+            };
+            let find = find_name(tn);
+            let find = ident(&find);
+            let list =
+                |alias: &str| -> String { t.options.search.iter().map(|c| format!(", {alias}{}", ident(c))).collect() };
+            let (names, old, new) = (list(""), list("old."), list("new."));
+            let gone = format!("  insert into {find} ({find}, rowid{names}) values ('delete', old.rowid{old});\n");
+            let here = format!("  insert into {find} (rowid{names}) values (new.rowid{new});\n");
+            let index = match act {
+                _ if names.is_empty() => String::new(),
+                "insert" => here,
+                "delete" => gone,
+                _ => gone + &here,
+            };
             out += &format!(
                 "drop trigger if exists {trigger};
 create trigger {trigger} after {act} on {} begin
   insert into _events (table_name, record_id, action, body, before, at) values ({}, {alias}.id, '{act}', {body}, {before}, cast(unixepoch('subsec') * 1000 as integer));
-end;\n",
+{keep}{index}end;\n",
                 ident(tn),
                 quote(tn)
             );
@@ -476,6 +578,9 @@ create table if not exists _flags (name text primary key, rule text not null, no
 create table if not exists _queries (
   name text primary key, sql text not null, params text not null, who text not null, note text not null, updated_at bigint not null);
 create table if not exists _boards (name text primary key, body text not null, updated_at bigint not null);
+create table if not exists _history (
+  id KEY, at bigint not null, table_name text not null, record_id text not null, action text not null, who text not null, body text);
+create index if not exists _history_record on _history (table_name, record_id, id);
 create table if not exists _track (
   id KEY, at bigint not null, name text not null, person text, session text, path text, referrer text, props text not null);
 create index if not exists _track_at on _track (name, at);
@@ -510,6 +615,15 @@ declare r record; begin
   return null;
 end $f$;
 revoke all on function velesdb.event() from public;
+create or replace function velesdb.keep() returns trigger language plpgsql security definer set search_path = pg_catalog, pg_temp as $f$
+declare r record; begin
+  if tg_op = 'DELETE' then r := old; else r := new; end if;
+  insert into public._history (at, table_name, record_id, action, who, body)
+    values ((extract(epoch from clock_timestamp()) * 1000)::bigint, tg_table_name, r.id, lower(tg_op),
+      coalesce(current_setting('velesdb.who', true), ''), case when tg_op <> 'INSERT' then to_jsonb(old)::text end);
+  return null;
+end $f$;
+revoke all on function velesdb.keep() from public;
 drop function if exists velesdb.claim_files(text, text, text, text, boolean);
 create or replace function velesdb.claim_files(tab text, rec text, fld text, ids text, everything boolean, closed boolean) returns boolean
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $f$
