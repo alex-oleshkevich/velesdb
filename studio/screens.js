@@ -1028,9 +1028,11 @@ const makeInstance = ({ memory_mb, cpus, origins, file_limit_mb, sign_up, analyt
         cpus: cpus ? Number(cpus) : null,
         settings: { origins: list(origins), file_limit_mb: Number(file_limit_mb), sign_up, analytics },
     });
+/** The proxy of Uncloud drops requests while a service comes or goes. */
+const instances = () => get('/panel/instances').catch((e) => (e.status ? Promise.reject(e) : new Promise((ok) => setTimeout(ok, 1500)).then(() => get('/panel/instances'))));
 const DOING = { start: 'Starting', restart: 'Restarting', stop: 'Stopping', remove: 'Removing' };
 screens.instances = async ([id]) => {
-    const l = await get('/panel/instances');
+    const l = await instances();
     const it = l.data.find((x) => x.id === id);
     clearTimeout(waking);
     if (l.data.some((r) => r.busy)) waking = setTimeout(wake, 2000);

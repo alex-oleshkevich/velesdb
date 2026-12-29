@@ -1,0 +1,37 @@
+# The panel as a service of the Uncloud cluster it manages:
+#   PANEL_HOST=panel.example.com PANEL_IMAGE=velesdb-panel:1 VELESDB_IMAGE=velesdb:1 PANEL_MACHINE=one \
+#   UNCLOUD_GID=987 uc deploy -f deploy/panel.yaml
+# The socket gives full control of the cluster. UNCLOUD_GID is the group `uncloud` on that machine.
+services:
+  velesdb-panel:
+    image: ${PANEL_IMAGE:?}
+    user: "65532:${UNCLOUD_GID:?}"
+    environment:
+      VELESDB_URL: https://${PANEL_HOST:?}
+      VELESDB_TRUST_PROXY: "true"
+      VELESDB_HOSTS: default
+      VELESDB_INSTANCES: https://{name}.${PANEL_HOST}
+      VELESDB_IMAGE: ${VELESDB_IMAGE:?}
+      UNCLOUD_CONFIG: /etc/uncloud.yaml
+    volumes:
+      - data:/data
+      - /run/uncloud:/run/uncloud:ro
+    configs:
+      - source: uncloud
+        target: /etc/uncloud.yaml
+        mode: 0444
+    cap_drop: [ALL]
+    init: true
+    mem_limit: 256m
+    x-ports: ["${PANEL_HOST}:8091/https"]
+    x-machines: ["${PANEL_MACHINE:?}"]
+configs:
+  uncloud:
+    content: |
+      current_context: default
+      contexts:
+        default:
+          connections:
+            - unix: /run/uncloud/uncloud.sock
+volumes:
+  data: { name: velesdb-panel-data }
