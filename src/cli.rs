@@ -939,10 +939,24 @@ fn separator(src: &str) -> char {
     [';', '\t', ','].into_iter().max_by_key(|c| count(*c)).unwrap_or(',')
 }
 
+/// Takes away one `'` before a formula at the start and after `;`, a tab or a new line.
+fn unmarked(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut starts = true;
+    for (k, c) in s.char_indices() {
+        let mark = c == '\'' && starts && s[k..].trim_start_matches('\'').starts_with(['=', '+', '-', '@']);
+        if !mark {
+            out.push(c);
+        }
+        starts = matches!(c, ';' | '\t' | '\r' | '\n') || (starts && c == '"');
+    }
+    out
+}
+
 fn typed(kind: Option<crate::schema::Kind>, s: &str, comma: bool) -> Value {
     use crate::schema::Kind;
     // The export of the studio marks texts that a spreadsheet would run.
-    let s = s.strip_prefix('\'').filter(|r| r.trim_start_matches('\'').starts_with(['=', '+', '-', '@'])).unwrap_or(s);
+    let s = &unmarked(s);
     let numeric = matches!(kind, Some(Kind::Int | Kind::Float | Kind::Decimal));
     let number = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || "-., ".contains(c));
     let plain = s.replace(['.', ' '], "").replace(',', ".");
@@ -1111,6 +1125,7 @@ mod unit {
         assert_eq!(cell(Kind::Choices, "a; b"), json!(["a", "b"]));
         assert_eq!(cell(Kind::Bool, "TRUE"), json!(true));
         assert_eq!(cell(Kind::Text, "'=1+1"), json!("=1+1"));
+        assert_eq!(cell(Kind::Text, "a;'=1;\"''-b\n'+c it's"), json!("a;=1;\"'-b\n+c it's"));
     }
 
     #[test]

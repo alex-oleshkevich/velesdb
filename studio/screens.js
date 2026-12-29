@@ -240,9 +240,10 @@ const values = (t, form, old) => {
 };
 const csvCell = (v) => {
     let s = v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
-    // A spreadsheet runs such a text as a formula. The import takes the mark away again.
-    if (typeof v === 'string' && /^'*[=+@\t\r-]/.test(s) && Number.isNaN(Number(s))) s = `'${s}`;
-    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    // A spreadsheet runs such a text as a formula, and in Europe it also cuts cells at `;`, inside quotes too.
+    // The import takes the marks away again.
+    if (Number.isNaN(Number(s))) s = s.replace(/(^|[;\t\r\n])("*)(?='*[=+@-])/g, "$1$2'");
+    return /[",;\t\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 };
 /** Excel in most of Europe writes `;` between cells and a comma in numbers. */
 const separator = (src) => {
@@ -251,7 +252,7 @@ const separator = (src) => {
 };
 const typedCell = (f, s, comma) => {
     if (s === '') return null;
-    s = s.replace(/^'(?='*[=+@\t\r-])/, '');
+    s = s.replace(/(^|[;\t\r\n])("*)'(?='*[=+@-])/g, '$1$2');
     const t = f?.type;
     if (RIGHT.includes(t)) {
         const n = comma && /^-?[\d. ]*,\d+$/.test(s) ? s.replace(/[. ]/g, '').replace(',', '.') : s;

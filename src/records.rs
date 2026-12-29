@@ -776,6 +776,13 @@ impl<'a> Scope<'a> {
             for t in ["_codes", "_sessions"] {
                 tx.query(&format!("delete from {t} where user_id = $1"), &[id.into()]).await?;
             }
+            // Nor may a password or a passkey of whoever had the account before outlive the proof of the new address.
+            // People of the studio are changed only by an owner, who would lock themselves out.
+            let unproven = row["email"] != Json::Null && row["verified"] != true;
+            let staff = "select 1 from _admins where user_id = $1";
+            if unproven && tx.query(staff, &[id.into()]).await?.is_empty() {
+                crate::auth::drop_ways_in_tx(tx, id).await?;
+            }
         }
         if self.reach(table).is_err() {
             return Ok(Row::from_iter([("id".to_string(), id.into())]));
