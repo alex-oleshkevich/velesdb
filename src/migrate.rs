@@ -231,7 +231,14 @@ impl Migration {
         }
         for f in &self.change_field {
             let t = s.tables.get_mut(&f.table).with_context(|| format!("no table {}", f.table))?;
-            *t.fields.get_mut(&f.name).with_context(|| format!("no field {}.{}", f.table, f.name))? = f.field.clone();
+            let was = t.fields.get_mut(&f.name).with_context(|| format!("no field {}.{}", f.table, f.name))?;
+            ensure!(
+                f.field.computed.is_none() || was.computed.is_some(),
+                "{}.{} holds values, so it cannot become computed, add a new field",
+                f.table,
+                f.name
+            );
+            *was = f.field.clone();
         }
         for f in &self.drop_field {
             let t = s.tables.get_mut(&f.table).with_context(|| format!("no table {}", f.table))?;
@@ -355,7 +362,9 @@ fn cast(from: &Field, to: &Field, col: &str) -> Res<String> {
         Kind::Date => format!("left({text}, 10)::date"),
         Kind::Json => format!("to_jsonb({c})"),
         Kind::Choices => format!("jsonb_build_array({text})"),
-        Kind::Text | Kind::Email | Kind::Url | Kind::Choice | Kind::Link => text,
+        Kind::Text | Kind::Email | Kind::Url | Kind::Choice | Kind::Link | Kind::Time | Kind::Uuid | Kind::Markdown => {
+            text
+        }
         Kind::Point | Kind::Files => bail!("a field cannot become a {:?}, add a new one", to.kind),
     })
 }
@@ -390,8 +399,7 @@ pub fn convert(from: &Field, to: &Field, v: &Val) -> Result<Val, String> {
         Kind::Point | Kind::Files => return Err(bad(())),
         _ => text().into(),
     };
-    let loose = Field { required: false, min: None, max: None, choices: vec![], ..to.clone() };
-    encode(&loose, &new).map(|mut v| v.swap_remove(0)).map_err(|e| format!("{} {e}", text()))
+    encode(&to.loose(), &new).map(|mut v| v.swap_remove(0)).map_err(|e| format!("{} {e}", text()))
 }
 
 /// SQL of a migration, part by part.
@@ -426,7 +434,7 @@ pub fn plan(old: &Schema, m: &Migration, new: &Schema, d: Dialect) -> Res<Vec<St
     for t in &m.add_table {
         out.push(ddl::create_table(new, &t.name, &new.tables[&t.name], d));
     }
-    for f in &m.add_field {
+    for f in m.add_field.iter().filter(|f| f.field.computed.is_none()) {
         // Not required yet: `raw` may fill it first. SQLite cannot add a link with a default, the rebuild does.
         let loose = Field { required: false, to: None, ..f.field.clone() };
         out.extend(ddl::add_field(new, &f.table, &f.name, &loose, d));
@@ -447,6 +455,16 @@ pub fn plan(old: &Schema, m: &Migration, new: &Schema, d: Dialect) -> Res<Vec<St
 
 fn reshape_postgres(mid: &Schema, m: &Migration, new: &Schema, out: &mut Vec<String>) -> Res<()> {
     let d = Dialect::Postgres;
+    // A computed column holds the types of the columns it reads, so it goes first and comes back last.
+    let touched = rebuilt(m);
+    for (tn, t) in mid.tables.iter().filter(|(tn, _)| touched.contains(tn)) {
+        for (n, _) in t.fields.iter().filter(|(_, f)| f.computed.is_some()) {
+            let stays = new.tables.get(tn).and_then(|t| t.fields.get(n)).is_some_and(|f| f.computed.is_none());
+            let act = if stays { "alter" } else { "drop" };
+            let end = if stays { " drop expression" } else { "" };
+            out.push(format!("alter table {} {act} column {}{end};\n", ident(tn), ident(n)));
+        }
+    }
     for f in &m.add_field {
         if f.field.required {
             for c in columns(&f.name, &f.field) {
@@ -456,6 +474,9 @@ fn reshape_postgres(mid: &Schema, m: &Migration, new: &Schema, out: &mut Vec<Str
     }
     for f in &m.change_field {
         let was = mid.tables[&f.table].field(&f.name).context("checked by apply_to")?;
+        if f.field.computed.is_some() {
+            continue;
+        }
         let (a, b) = (columns(&f.name, &was), columns(&f.name, &f.field));
         ensure!(a.len() == b.len(), "{}.{} cannot become a {:?}, add a new field", f.table, f.name, f.field.kind);
         for c in &b {
@@ -475,8 +496,16 @@ fn reshape_postgres(mid: &Schema, m: &Migration, new: &Schema, out: &mut Vec<Str
     }
     for f in &m.drop_field {
         let was = mid.tables[&f.table].field(&f.name).context("checked by apply_to")?;
+        if was.computed.is_some() {
+            continue;
+        }
         for c in columns(&f.name, &was) {
             out.push(format!("alter table {} drop column {};\n", ident(&f.table), ident(&c)));
+        }
+    }
+    for (tn, t) in new.tables.iter().filter(|(tn, _)| touched.contains(tn)) {
+        for (n, f) in t.fields.iter().filter(|(_, f)| f.computed.is_some()) {
+            out.extend(ddl::add_field(new, tn, n, f, d));
         }
     }
     Ok(())
@@ -485,7 +514,12 @@ fn reshape_postgres(mid: &Schema, m: &Migration, new: &Schema, out: &mut Vec<Str
 fn rebuilt(m: &Migration) -> Vec<&String> {
     let mut names: Vec<&String> = m.change_field.iter().map(|f| &f.table).collect();
     names.extend(m.drop_field.iter().map(|f| &f.table));
-    names.extend(m.add_field.iter().filter(|f| f.field.required || f.field.to.is_some()).map(|f| &f.table));
+    names.extend(
+        m.add_field
+            .iter()
+            .filter(|f| f.field.required || f.field.to.is_some() || f.field.computed.is_some())
+            .map(|f| &f.table),
+    );
     names.sort();
     names.dedup();
     names
@@ -497,7 +531,7 @@ fn rebuild_sqlite(mid: &Schema, m: &Migration, new: &Schema, out: &mut Vec<Strin
         let (Some(t), Some(was)) = (new.tables.get(tn), mid.tables.get(tn)) else { continue };
         let copy = format!("_new_{tn}");
         let (mut into, mut from) = (Vec::new(), Vec::new());
-        for (n, f) in t.all_fields() {
+        for (n, f) in t.all_fields().filter(|(_, f)| f.computed.is_none()) {
             for c in columns(&n, &f) {
                 into.push(ident(&c));
                 from.push(match was.field(&n) {

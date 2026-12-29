@@ -301,7 +301,10 @@ async fn load(
                     let f = t.field(k).with_context(|| format!("unknown field {}.{k}", table.0))?;
                     // Old rows may break limits that were set after them.
                     let kind = if matches!(f.kind, Kind::Email | Kind::Url) { Kind::Text } else { f.kind };
-                    let loose = Field { kind, required: false, min: None, max: None, choices: vec![], ..f.clone() };
+                    if f.computed.is_some() {
+                        continue;
+                    }
+                    let loose = Field { kind, ..f.loose() };
                     let enc = encode(&loose, v).map_err(|e| anyhow::anyhow!("{}.{k} {e}", table.0))?;
                     for (col, val) in columns(k, &f).into_iter().zip(enc) {
                         cols.push(ident(&col));

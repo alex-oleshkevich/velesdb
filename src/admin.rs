@@ -1936,15 +1936,17 @@ async fn import(State(app): St, c: Caller, Path(t): Path<String>, Body2(i): Body
     let mut good = 0;
     let mut tx = app.db.write(Who::Admin).await?;
     tx.by(&who.user).await?;
+    let made = |n: &str| schema.tables.get(&t).and_then(|t| t.fields.get(n)).is_some_and(|f| f.made_here());
     for (k, r) in i.rows.iter().enumerate() {
+        let mut r = r.clone();
+        r.retain(|n, _| !made(n));
         tx.batch("savepoint row_").await?;
         let done = match r.get("id").and_then(Value::as_str) {
             Some(id) if scope.get_in(&mut tx, &t, id, Some("id")).await?.is_some() => {
-                let mut r = r.clone();
                 r.retain(|k, _| !crate::schema::SYSTEM_FIELDS.contains(&k.as_str()));
                 scope.update_in(&mut tx, &t, id, &r, None).await
             }
-            _ => scope.create_in(&mut tx, &t, r).await,
+            _ => scope.create_in(&mut tx, &t, &r).await,
         };
         match done {
             Ok(_) => {

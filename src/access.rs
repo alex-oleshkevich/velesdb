@@ -160,7 +160,9 @@ pub async fn probe(scope: &Scope<'_>) -> Result<Vec<Json>> {
     let mut out = Vec::new();
     for (tn, t) in &scope.schema.tables {
         let open = |n: &str| {
-            t.fields.get(n).is_some_and(|f| !f.hidden && f.write.is_none() && f.kind != crate::schema::Kind::Files)
+            t.fields.get(n).is_some_and(|f| {
+                !f.hidden && !f.made_here() && f.write.is_none() && f.kind != crate::schema::Kind::Files
+            })
         };
         let filled = |r: &Row| -> Row {
             r.iter().filter(|(n, v)| open(n) && !v.is_null()).map(|(n, v)| (n.clone(), v.clone())).collect()
@@ -206,6 +208,23 @@ pub fn unveils(old: &Schema, new: &Schema) -> Option<String> {
             let indexed = now.indexes.iter().any(|i| i.fields.contains(n) && !t.indexes.contains(i));
             if indexed || now.fields.get(n).is_some_and(|x| plain(x) != plain(f)) {
                 return Some(format!("{tn}.{n}"));
+            }
+        }
+    }
+    // Whoever writes a row learns from a check of one field about another.
+    for (tn, t) in &new.tables {
+        let Some(old) = old.tables.get(tn) else { continue };
+        for (n, f) in &t.fields {
+            let (Some(src), was) = (&f.check, old.fields.get(n).and_then(|f| f.check.as_ref())) else { continue };
+            let mut asks = false;
+            if let Ok(e) = expr::parse(src) {
+                e.walk(&mut |e| {
+                    let of = |p: &Vec<String>| p.get(1).and_then(|n| old.fields.get(n)).is_some_and(|f| f.personal);
+                    asks |= matches!(e, Expr::Path(p) if of(p));
+                });
+            }
+            if asks && was != Some(src) {
+                return Some(format!("{tn}.{n}.check"));
             }
         }
     }

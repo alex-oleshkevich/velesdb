@@ -66,7 +66,7 @@ fn seen(t: &Table) -> impl Iterator<Item = (String, Field)> + '_ {
 /// Fields a person may send. Those rules look at are set by administrators only.
 fn sent(s: &Schema, name: &str, t: &Table) -> Vec<(String, Field)> {
     let trusted = if name == USERS { s.trusted_user_fields() } else { vec![] };
-    seen(t).filter(|(n, _)| system_field(n).is_none() && !trusted.contains(n)).collect()
+    seen(t).filter(|(n, f)| system_field(n).is_none() && !f.made_here() && !trusted.contains(n)).collect()
 }
 
 fn nullable(f: &Field) -> bool {
@@ -160,11 +160,17 @@ pub fn zod(s: &Schema) -> String {
                 Kind::Choices if !d.choices.is_empty() => format!("z.array(z.enum([{}]))", quoted(&d)),
                 Kind::Choices | Kind::Files => "z.array(z.string())".into(),
                 Kind::Point => "point".into(),
-                Kind::Link => "z.string().uuid()".into(),
-                Kind::Text => if d.required && d.min.is_none() { "z.string().min(1)" } else { "z.string()" }.into(),
+                Kind::Link | Kind::Uuid => "z.string().uuid()".into(),
+                Kind::Time => "z.string().regex(/^([01]\\d|2[0-3]):[0-5]\\d(:[0-5]\\d)?$/)".into(),
+                Kind::Text | Kind::Markdown => {
+                    if d.required && d.min.is_none() { "z.string().min(1)" } else { "z.string()" }.into()
+                }
             };
-            if matches!(d.kind, Kind::Int | Kind::Float | Kind::Text | Kind::Choices | Kind::Files) {
+            if matches!(d.kind, Kind::Int | Kind::Float | Kind::Text | Kind::Markdown | Kind::Choices | Kind::Files) {
                 limits(&mut z);
+            }
+            if let Some(p) = &d.pattern {
+                let _ = write!(z, ".regex(new RegExp({}, \"u\"))", json!(format!("^(?:{p})$")));
             }
             if !d.required {
                 z += ".nullable()";
@@ -366,10 +372,14 @@ fn json_schema(f: &Field) -> Value {
         Kind::Url => json!({ "type": "string", "format": "uri" }),
         Kind::Datetime => json!({ "type": "string", "format": "date-time" }),
         Kind::Date => json!({ "type": "string", "format": "date" }),
-        Kind::Link => json!({ "type": "string", "format": "uuid" }),
+        Kind::Link | Kind::Uuid => json!({ "type": "string", "format": "uuid" }),
+        Kind::Time => json!({ "type": "string", "pattern": "^([01]\\d|2[0-3]):[0-5]\\d(:[0-5]\\d)?$" }),
         Kind::Decimal => json!({ "type": "string", "format": "decimal" }),
-        Kind::Text => json!({ "type": "string" }),
+        Kind::Text | Kind::Markdown => json!({ "type": "string" }),
     };
+    if let Some(p) = &f.pattern {
+        v["pattern"] = format!("^(?:{p})$").into();
+    }
     if !f.note.is_empty() {
         v["description"] = f.note.clone().into();
     }
@@ -477,11 +487,12 @@ pub fn seed(s: &Schema, per_table: usize) -> Vec<(String, serde_json::Map<String
         for n in 0..per_table {
             let mut row = serde_json::Map::new();
             row.insert("id".into(), id(tn, n).into());
-            for (name, f) in &s.tables[*tn].fields {
+            // ponytail: values do not follow a `pattern` or a `check`, such a table needs a seed written by hand.
+            for (name, f) in s.tables[*tn].fields.iter().filter(|(_, f)| !f.made_here()) {
                 let small = f.min.unwrap_or(0.0).max(0.0) as i64 + n as i64;
                 let top = f.max.map_or(small, |m| small.min(m as i64));
                 let v: Value = match f.kind {
-                    Kind::Text => {
+                    Kind::Text | Kind::Markdown => {
                         let t = format!("{} {}", camel(name), n + 1);
                         f.max.map_or(t.clone(), |m| t.chars().take(m as usize).collect()).into()
                     }
@@ -493,6 +504,8 @@ pub fn seed(s: &Schema, per_table: usize) -> Vec<(String, serde_json::Map<String
                     Kind::Bool => (n % 2 == 0).into(),
                     Kind::Datetime => crate::value::iso(1_798_761_600_000 + n as i64 * 3_600_000).into(),
                     Kind::Date => crate::value::iso(1_798_761_600_000 + n as i64 * 86_400_000)[..10].into(),
+                    Kind::Time => format!("{:02}:00:00", n % 24).into(),
+                    Kind::Uuid => id(name, n).into(),
                     Kind::Json => json!({ "n": n }),
                     Kind::Choice => f.choices[n % f.choices.len()].clone().into(),
                     Kind::Choices => f.choices.iter().take(1).cloned().collect::<Vec<_>>().into(),

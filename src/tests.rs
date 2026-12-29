@@ -2645,3 +2645,105 @@ both!(a_person_leaves_no_versions_and_old_rows_expire, s, {
     let l = s.ok("GET", "/admin/history?table=visits&trash=true", As::Admin, None).await;
     assert_eq!(l["data"].as_array().unwrap().len(), 1, "what went with the person is not in the trash: {l}");
 });
+
+both!(fields_check_and_fill_themselves, s, {
+    let (anna, token) = s.person("anna", "user", "red").await;
+    let old = json!({ "title": "Old", "price": "10.50", "hours": 2, "assignee": anna });
+    let old = s.ok("POST", "/api/visits", As::Admin, Some(old)).await["id"].as_str().unwrap().to_string();
+    let mut n = (*s.app.schema()).clone();
+    let t = n.tables.get_mut("visits").unwrap();
+    t.rules.update = Some("record.assignee == auth.id && next.total < 1000 || auth.role == 'dispatcher'".into());
+    let add = [
+        ("opens", json!({ "type": "time" })),
+        ("ends", json!({ "type": "time", "check": "record.ends > record.opens" })),
+        ("ref", json!({ "type": "uuid", "auto": "create" })),
+        ("touched", json!({ "type": "datetime", "auto": "update" })),
+        ("total", json!({ "type": "float", "computed": "record.price * record.hours" })),
+        ("label", json!({ "type": "text", "computed": "lower(record.title) + ' / ' + record.status", "unique": true })),
+        ("text", json!({ "type": "markdown" })),
+        ("sku", json!({ "type": "text", "pattern": "[A-Z]{2}\\d+" })),
+    ];
+    for (k, f) in add {
+        t.fields.insert(k.into(), serde_json::from_value(f).unwrap());
+    }
+    for (k, f) in [
+        ("x", json!({ "type": "float", "computed": "record.nope" })),
+        ("x", json!({ "type": "text", "computed": "record.price * 2" })),
+        ("x", json!({ "type": "text", "computed": "record.customer.phone" })),
+        ("x", json!({ "type": "text", "computed": "record.note" })),
+        ("x", json!({ "type": "bool", "computed": "record.starts_at < now()" })),
+        ("x", json!({ "type": "bool", "computed": "record.starts_at < '2026-01-01'" })),
+        ("x", json!({ "type": "bool", "computed": "record.total > 5" })),
+        ("x", json!({ "type": "text", "check": "record.customer.phone == '1'" })),
+        ("x", json!({ "type": "text", "check": "auth.id != null" })),
+        ("x", json!({ "type": "text", "pattern": "(" })),
+        ("x", json!({ "type": "int", "auto": "create" })),
+    ] {
+        let mut n = n.clone();
+        n.tables.get_mut("visits").unwrap().fields.insert(k.into(), serde_json::from_value(f.clone()).unwrap());
+        let (st, v) = s.send("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+        assert!(st >= 400 && st < 500, "{f}: {st} {v}");
+    }
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+
+    let path = format!("/api/visits/{old}");
+    let v = s.ok("GET", &path, As::Token(&token), None).await;
+    assert_eq!((&v["total"], &v["label"], &v["ref"]), (&json!(21.0), &json!("old / open"), &Value::Null), "{v}");
+    for (b, field) in [
+        (json!({ "total": 5 }), "total"),
+        (json!({ "ref": anna }), "ref"),
+        (json!({ "opens": "10:00", "ends": "09:59" }), "ends"),
+        (json!({ "opens": "soon" }), "opens"),
+        (json!({ "sku": "AB12c" }), "sku"),
+    ] {
+        for who in [As::Admin, As::Token(&token)] {
+            let (st, v) = s.send("PATCH", &path, who, Some(b.clone())).await;
+            assert!(st == 422 && v["error"]["fields"][field].is_string(), "{b}: {st} {v}");
+        }
+    }
+    let b = json!({ "opens": "09:30", "ends": "18:00", "sku": "AB12", "hours": 4, "text": "# Hi" });
+    let v = s.ok("PATCH", &path, As::Token(&token), Some(b)).await;
+    assert_eq!((&v["opens"], &v["total"]), (&json!("09:30:00"), &json!(42.0)), "{v}");
+    assert!(v["touched"].is_string());
+    let late = s.send("PATCH", &path, As::Token(&token), Some(json!({ "opens": "18:00" }))).await;
+    assert_eq!((late.0, &late.1["error"]["fields"]["ends"]), (422, &json!("is not valid here")), "{}", late.1);
+    assert_eq!(s.send("PATCH", &path, As::Token(&token), Some(json!({ "hours": 400 }))).await.0, 403, "next.total");
+    for f in [
+        "total > 41 && total < 43",
+        "opens == '09:30'",
+        "opens < '10:00' && ends >= '18:00:00'",
+        "label == 'old / open'",
+    ] {
+        assert_eq!(s.titles(f, As::Token(&token)).await, ["Old"], "{f}");
+    }
+    let twin = s.send("POST", "/api/visits", As::Admin, Some(json!({ "title": "OLD" }))).await;
+    assert_eq!(twin.0, 409, "{}", twin.1);
+    let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "New" }))).await;
+    assert!(v["ref"].is_string() && v["touched"].is_string() && v["total"].is_null(), "{v}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let (db, data) = (dir.path().join("copy.db"), dir.path().join("data"));
+    let name = backup::create(&s.app, s.app.backups.as_ref()).await.unwrap();
+    backup::restore(s.app.backups.as_ref(), &name, &backup::key(&s.app), db.to_str().unwrap(), &data).await.unwrap();
+    let copy = crate::db::Db::open(db.to_str().unwrap(), &[0; 32]).await.unwrap();
+    let l = copy.admin_read("select label from visits where total = 42", &[]).await.unwrap();
+    assert_eq!(l[0][0].text(), "old / open");
+
+    let mut n = (*s.app.schema()).clone();
+    let f = &mut n.tables.get_mut("visits").unwrap().fields;
+    f["price"].kind = crate::schema::Kind::Float;
+    f["total"].computed = Some("record.price * 2".into());
+    f["label"].computed = None;
+    f["label"].unique = false;
+    f.shift_remove("sku");
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    let v = s.ok("PATCH", &path, As::Admin, Some(json!({ "price": 3 }))).await;
+    assert_eq!((&v["total"], &v["label"]), (&json!(6.0), &json!("old / open")), "{v}");
+    s.ok("PATCH", &path, As::Admin, Some(json!({ "label": "mine" }))).await;
+    n.tables.get_mut("visits").unwrap().fields["label"].computed = Some("record.title".into());
+    assert!(s.send("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await.0 >= 400);
+
+    let mut n = (*s.app.schema()).clone();
+    n.tables["users"].fields["company"].check = Some("record.email == 'a@x.de'".into());
+    assert_eq!(crate::access::unveils(&s.app.schema(), &n).as_deref(), Some("users.company.check"));
+});

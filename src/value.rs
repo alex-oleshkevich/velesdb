@@ -1,5 +1,7 @@
 use crate::schema::{Field, Kind};
 use serde_json::{Map, Value as Json};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Val {
@@ -90,6 +92,49 @@ pub fn norm_date(s: &str) -> Result<String, String> {
     s.parse::<jiff::civil::Date>().map(|d| d.to_string()).map_err(|_| "must be a date like 2026-12-28".into())
 }
 
+pub fn norm_clock(s: &str) -> Result<String, String> {
+    let bad = || "must be a time of day like 09:30".to_string();
+    let t: jiff::civil::Time = s.parse().map_err(|_| bad())?;
+    if !s.starts_with(|c: char| c.is_ascii_digit()) || s.len() > 8 || t.subsec_nanosecond() != 0 {
+        return Err(bad());
+    }
+    Ok(format!("{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second()))
+}
+
+type Pattern = Arc<regex_automata::meta::Regex>;
+
+pub fn pattern(src: &str) -> Result<Pattern, String> {
+    static KNOWN: Mutex<BTreeMap<String, Pattern>> = Mutex::new(BTreeMap::new());
+    let mut known = KNOWN.lock().expect("not poisoned");
+    if let Some(p) = known.get(src) {
+        return Ok(p.clone());
+    }
+    if src.len() > 500 {
+        return Err("is up to 500 characters".into());
+    }
+    let limit = regex_automata::meta::Config::new().nfa_size_limit(Some(1 << 20));
+    let build = |src: &str| regex_automata::meta::Builder::new().configure(limit.clone()).build(src);
+    // Alone first: `a)|(b` would only fit inside the brackets.
+    let p = build(src).and_then(|_| build(&format!("^(?:{src})$"))).map_err(|e| {
+        e.syntax_error().map_or_else(
+            || "is too large".into(),
+            |e| {
+                let e = e.to_string();
+                format!(
+                    "is not a regular expression: {}",
+                    e.lines().last().unwrap_or_default().trim_start_matches("error: ")
+                )
+            },
+        )
+    })?;
+    if known.len() > 1000 {
+        known.clear();
+    }
+    let p = Arc::new(p);
+    known.insert(src.into(), p.clone());
+    Ok(p)
+}
+
 /// "12.3" with scale 2 becomes 1230. Extra digits are an error, not a rounding.
 pub fn scaled(s: &str, scale: u32) -> Result<i64, String> {
     let (neg, digits) = s.strip_prefix('-').map_or((false, s), |r| (true, r));
@@ -134,6 +179,16 @@ fn within(f: &Field, n: f64, what: &str) -> Result<(), String> {
 
 /// Checks one value and gives it in the form of the database: one value per column.
 pub fn encode(f: &Field, v: &Json) -> Result<Vec<Val>, String> {
+    let vals = plain(f, v)?;
+    if let (Some(p), Val::Text(s)) = (&f.pattern, &vals[0])
+        && !pattern(p)?.is_match(s.as_str())
+    {
+        return Err(format!("must match {p}"));
+    }
+    Ok(vals)
+}
+
+fn plain(f: &Field, v: &Json) -> Result<Vec<Val>, String> {
     if v.is_null() {
         if f.required {
             return Err("is required".into());
@@ -142,7 +197,7 @@ pub fn encode(f: &Field, v: &Json) -> Result<Vec<Val>, String> {
     }
     let one = |v: Val| Ok(vec![v]);
     match f.kind {
-        Kind::Text | Kind::Link => {
+        Kind::Text | Kind::Link | Kind::Markdown => {
             let s = text(v)?;
             if f.required && s.is_empty() {
                 return Err("is required".into());
@@ -188,6 +243,8 @@ pub fn encode(f: &Field, v: &Json) -> Result<Vec<Val>, String> {
         Kind::Bool => one(v.as_bool().ok_or("must be true or false")?.into()),
         Kind::Datetime => one(norm_time(text(v)?)?.into()),
         Kind::Date => one(norm_date(text(v)?)?.into()),
+        Kind::Time => one(norm_clock(text(v)?)?.into()),
+        Kind::Uuid => one(uuid::Uuid::parse_str(text(v)?).map_err(|_| "must be a UUID")?.to_string().into()),
         Kind::Json => {
             let s = v.to_string();
             if s.contains("\\u0000") {
@@ -293,5 +350,20 @@ mod tests {
         assert!(t(Kind::Text, json!("a\0b")).is_err());
         assert!(t(Kind::Int, json!(1.5)).is_err());
         assert!(t(Kind::Url, json!("javascript:alert(1)")).is_err());
+        assert_eq!(t(Kind::Time, json!("09:30")), Ok(vec!["09:30:00".into()]));
+        assert!(t(Kind::Time, json!("24:30")).is_err());
+        assert!(t(Kind::Time, json!("2026-12-28T09:30")).is_err());
+        let id = "0190163D-8694-739B-AEA5-966C26F8AD91";
+        assert_eq!(t(Kind::Uuid, json!(id)), Ok(vec![id.to_lowercase().into()]));
+    }
+
+    #[test]
+    fn a_pattern_fits_the_whole_text() {
+        let f = Field { pattern: Some("[A-Z]{2}|x".into()), ..Field::of(Kind::Text) };
+        assert!(encode(&f, &json!("DE")).is_ok() && encode(&f, &Json::Null).is_ok());
+        for bad in ["DEU", "xx", "DE\n", "de"] {
+            assert!(encode(&f, &json!(bad)).is_err(), "{bad}");
+        }
+        assert!(pattern("a)|(b").is_err() && pattern("(?:a{1000}){1000}").is_err() && pattern("(").is_err());
     }
 }

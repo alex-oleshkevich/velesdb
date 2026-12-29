@@ -23,6 +23,7 @@ jiff = "1.1.1"
 minijinja = { version = "3.1.0", features = ["serde", "json"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "multipart", "stream", "rustls"] }
 p256 = "0.14"
+regex-automata = { version = "0.4.19", default-features = false, features = ["std", "meta", "unicode"] }
 rusqlite = { version = "0.44.0", features = ["bundled", "functions", "backup", "hooks"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8"

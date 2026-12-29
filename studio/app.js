@@ -216,7 +216,7 @@ const chip = (id, f) => html`<span class="chip" data-id="${id}"><a href="/files/
 /* forms: { name, label, type, value, options, ph, required } */
 export const input = (f) => {
     const v = f.value ?? '';
-    if (f.off) return html`<label class="field"><span>${f.label}</span><span class="in"><input value="Hidden" disabled></span></label>`;
+    if (f.off) return html`<label class="field"><span>${f.label}</span><span class="in"><input value="${f.off === true ? 'Hidden' : f.off}" disabled></span></label>`;
     if (f.type === 'bool') return html`<label class="set"><span>${f.label}</span>${sw(v === true, { label: f.label, name: f.name, do: 'flip' })}</label>`;
     const box =
         f.type === 'select'
