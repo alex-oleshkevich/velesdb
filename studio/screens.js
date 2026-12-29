@@ -605,7 +605,7 @@ screens.access = async () => {
     return {
         title: 'Access',
         acts: [can('developer') && btn('Try as a visitor', { i: 'flask-conical', do: 'probe' })],
-        on: { probe: async () => show('Visitor', grid([{ h: 'Table', m: 't', v: (r) => r.table }, { h: 'Rows read', m: 's', v: (r) => did(r.read), small: (r) => [r.read && `reads ${num(r.read)}`, ...ACTS.slice(1).filter((a) => r[a])].filter(Boolean).join(', ') || 'Nothing' }, ...ACTS.slice(1).map((a) => ({ h: a[0].toUpperCase() + a.slice(1), v: (r) => did(r[a]) }))], (await post('/admin/access/probe', {})).data)) },
+        on: { probe: async () => show('Visitor', grid([{ h: 'Table', m: 't', v: (r) => r.table }, { h: 'Rows read', m: 's', v: (r) => did(r.read), small: (r) => ACTS.map((a) => (r[a] === null ? `${a} unknown` : r[a] && (r[a] === true ? a : `${a} ${num(r[a])}`))).filter(Boolean).join(', ') || 'Nothing' }, ...ACTS.slice(1).map((a) => ({ h: a[0].toUpperCase() + a.slice(1), v: (r) => did(r[a]) }))], (await post('/admin/access/probe', {})).data)) },
         main: html`<div class="even">${m.tables.map((t) => html`${sec(html`<a href="#rules/${enc(t.table)}">${t.table}</a>`)}${grid([{ h: 'Role', m: 't', v: (r) => r.role || 'visitor' }, ...roleCols], t.roles)}`)}</div>`,
     };
 };
