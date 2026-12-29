@@ -492,7 +492,7 @@ const shellActs = {
     },
     section: () => innerWidth <= 760 && !alone(cur.own) && show(cur.own[1], cur.links),
     menu: () => show(project.name, html`<button class="it" data-do="find">${icon('search')}<span>Search</span></button>${nav().map((n) => html`<a class="it" href="#${n[0] === 'data' ? 'tables' : n[0]}">${icon(n[2])}<span>${n[1]}</span></a>`)}<button class="it" data-do="theme">${icon('moon')}<span>Theme</span></button>`),
-    more: () => show('Actions', html`<div class="end" style="flex-direction:column;border:0">${cur.acts.filter(Boolean)}</div>`),
+    more: () => show('Actions', html`<div class="end" style="display:grid;justify-content:stretch;border:0">${cur.acts.filter(Boolean)}</div>`),
     find,
     flip: (el) => (el.setAttribute('aria-checked', el.getAttribute('aria-checked') !== 'true'), touched(el)),
     unfile: (el) => {

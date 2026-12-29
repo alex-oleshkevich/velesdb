@@ -605,7 +605,7 @@ screens.access = async () => {
     return {
         title: 'Access',
         acts: [can('developer') && btn('Try as a visitor', { i: 'flask-conical', do: 'probe' })],
-        on: { probe: async () => show('Visitor', grid([{ h: 'Table', m: 't', v: (r) => r.table }, { h: 'Rows read', m: 's', v: (r) => did(r.read), small: (r) => (r.read ? `${num(r.read)} rows` : did(r.read)) }, ...ACTS.slice(1).map((a) => ({ h: a[0].toUpperCase() + a.slice(1), v: (r) => did(r[a]), small: (r) => r[a] && a }))], (await post('/admin/access/probe', {})).data)) },
+        on: { probe: async () => show('Visitor', grid([{ h: 'Table', m: 't', v: (r) => r.table }, { h: 'Rows read', m: 's', v: (r) => did(r.read), small: (r) => [r.read && `reads ${num(r.read)}`, ...ACTS.slice(1).filter((a) => r[a])].filter(Boolean).join(', ') || 'Nothing' }, ...ACTS.slice(1).map((a) => ({ h: a[0].toUpperCase() + a.slice(1), v: (r) => did(r[a]) }))], (await post('/admin/access/probe', {})).data)) },
         main: html`<div class="even">${m.tables.map((t) => html`${sec(html`<a href="#rules/${enc(t.table)}">${t.table}</a>`)}${grid([{ h: 'Role', m: 't', v: (r) => r.role || 'visitor' }, ...roleCols], t.roles)}`)}</div>`,
     };
 };
@@ -1245,7 +1245,7 @@ screens.keys = book('keys', {
 screens.logins = book('logins', {
     title: 'Database logins', new: 'New login', path: '/admin/logins', id: 'login', name: 'name', role: 'owner', change: false,
     cols: [{ h: 'Name', m: 't', v: (r) => r.name }, { h: 'Login', m: 's', v: (r) => mono(r.login) }, { h: 'Sees as', m: 'e', v: (r) => (r.role ? tag(r.role) : html`<a class="link mono" href="#people/${enc(r.user_id)}">${r.user_id.slice(0, 13)}</a>`) }, { h: 'Created', r: true, v: (r) => when(r.created_at) }],
-    fields: () => [{ name: 'name', label: 'Name', ph: 'Metabase' }, { name: 'role', label: 'Sees as a role', type: 'select', options: [['', 'A person'], ...Object.keys(project.schema.roles)] }, { name: 'user', label: 'Or as a person', to: 'users', ph: 'users' }],
+    fields: () => [{ name: 'name', label: 'Name', ph: 'Metabase' }, { name: 'role', label: 'Role', type: 'select', options: [['', 'None'], ...Object.keys(project.schema.roles)] }, { name: 'user', label: 'Or a person', to: 'users', ph: 'users' }],
     view: (r) => kv([['Login', mono(r.login)], ['Sees as', r.role || html`<a class="link mono" href="#people/${enc(r.user_id)}">${r.user_id}</a>`], ['Schema', mono('velesdb_data')], ['Rights', 'read'], ['Created', when(r.created_at)]]),
     save: async (v) => ({ once: (await post('/admin/logins', { name: v.name, role: v.role || null, user: v.role ? null : v.user || null })).url }),
 });
