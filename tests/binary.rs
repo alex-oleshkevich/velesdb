@@ -7,6 +7,7 @@ use std::time::Duration;
 const PASSWORD: &str = "long enough";
 
 struct Place {
+    program: &'static str,
     dir: tempfile::TempDir,
     servers: Vec<Child>,
 }
@@ -17,7 +18,7 @@ impl Drop for Place {
             let _ = s.kill();
             let _ = s.wait();
         }
-        for d in std::fs::read_dir(self.path("panel/instances")).into_iter().flatten().flatten() {
+        for d in std::fs::read_dir(self.path("fake")).into_iter().flatten().flatten() {
             if let Ok(pid) = std::fs::read_to_string(d.path().join("pid")) {
                 let _ = Command::new("kill").args(["-9", pid.trim()]).stderr(Stdio::null()).status();
             }
@@ -27,7 +28,7 @@ impl Drop for Place {
 
 impl Place {
     fn new() -> Place {
-        let p = Place { dir: tempfile::tempdir().unwrap(), servers: vec![] };
+        let p = Place { program: env!("CARGO_BIN_EXE_velesdb"), dir: tempfile::tempdir().unwrap(), servers: vec![] };
         std::fs::create_dir(p.path("work")).unwrap();
         p
     }
@@ -35,8 +36,10 @@ impl Place {
         self.dir.path().join(p)
     }
     fn command(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_velesdb"));
-        c.current_dir(self.path("work")).env("XDG_CONFIG_HOME", self.path("config"));
+        let mut c = Command::new(self.program);
+        let path = format!("{}:{}", self.path("fake").display(), std::env::var("PATH").unwrap());
+        c.current_dir(self.path("work")).env("XDG_CONFIG_HOME", self.path("config")).env("PATH", path);
+        c.env("FAKE", self.path("fake")).env("SERVER", env!("CARGO_BIN_EXE_velesdb"));
         c
     }
     fn run(&self, args: &[&str], input: &str) -> (i32, String) {
@@ -183,10 +186,35 @@ async fn a_project_from_the_command_line() {
     assert_eq!(p.run(&["status"], "").0, 4);
 }
 
+/// Stands in for `docker compose` and `uc`: runs what the compose file says as a process.
+const FAKE: &str = r#"#!/bin/sh
+echo "$(basename "$0") $*" >> "$FAKE/calls"
+value() { sed -n "s/^ *$1: \"\(.*\)\"$/\1/p" compose.yaml | sed 's/\\"/"/g; s/[$][$]/$/g'; }
+base=$(sed -n 's/^  \(velesdb-[a-z0-9-]*\):$/\1/p' compose.yaml | head -1)
+at="$FAKE/$base"
+off() { [ ! -f "$at/pid" ] || kill -9 "$(cat "$at/pid")"; rm -f "$at/pid"; }
+case " $* " in
+  *" up "* | *" deploy "*)
+    if grep -q 'image: "broken"' compose.yaml; then echo "no such image" >&2; exit 1; fi
+    off; mkdir -p "$at"
+    port=$(sed -n 's/.*127.0.0.1:\([0-9]*\):8090.*/\1/p' compose.yaml)
+    VELESDB_URL=$(value VELESDB_URL) VELESDB_PANEL_CODE=$(value VELESDB_PANEL_CODE) VELESDB_SETTINGS=$(value VELESDB_SETTINGS) \
+      "$SERVER" serve --data "$at/data" --listen "127.0.0.1:$port" > "$at/log" 2>&1 &
+    echo $! > "$at/pid" ;;
+  *" stop "* | *" down "* | *" rm "*) off ;;
+esac
+"#;
+
 #[tokio::test]
 async fn a_panel_makes_and_runs_instances() {
+    use std::os::unix::fs::PermissionsExt;
     let mut p = Place::new();
-    let url = p.serve(&["panel", "serve"], "panel").await;
+    std::fs::create_dir(p.path("fake")).unwrap();
+    let docker = p.path("fake/docker");
+    std::fs::write(&docker, FAKE).unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p.program = env!("CARGO_BIN_EXE_velesdb-panel");
+    let url = p.serve(&["serve"], "panel").await;
     let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
     let r = http
         .post(format!("{url}/auth/sign-in"))
@@ -205,14 +233,27 @@ async fn a_panel_makes_and_runs_instances() {
         let (status, text) = (r.status().as_u16(), r.text().await.unwrap());
         (status, serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)))
     };
-    assert_eq!(call("POST", "/panel/instances", json!({ "name": "../x" })).await.0, 422);
-    let (status, made) = call("POST", "/panel/instances", json!({ "name": "shop" })).await;
+    let idle = async |id: &str| {
+        for _ in 0..200 {
+            let (_, l) = call("GET", "/panel/instances", json!({})).await;
+            let it = l["data"].as_array().unwrap().iter().find(|i| i["id"] == id).cloned().unwrap_or_default();
+            if it["busy"].is_null() {
+                return it;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{id} is still busy");
+    };
+    let new = json!({ "name": "shop", "host": "docker", "database": "sqlite", "settings": { "name": "My $hop", "sign_up": false } });
+    let (status, made) = call("POST", "/panel/instances", new.clone()).await;
     assert_eq!(status, 200, "{made}");
     let (id, at) = (made["id"].as_str().unwrap(), made["url"].as_str().unwrap());
-    wait(&format!("{at}/health"), true).await;
-    assert_eq!(call("POST", "/panel/instances", json!({ "name": "shop" })).await.0, 422);
-    let (_, l) = call("GET", "/panel/instances", json!({})).await;
-    assert_eq!(l["data"][0]["state"]["name"], "shop", "{l}");
+    assert_eq!(call("POST", &format!("/panel/instances/{id}/stop"), json!({})).await.0, 409, "one thing at a time");
+    let it = idle(id).await;
+    assert_eq!(it["state"]["name"], "My $hop", "{it}");
+    assert_eq!(call("POST", "/panel/instances", new).await.0, 422);
+    let file = p.path("panel/instances/shop/compose.yaml");
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
 
     let (_, open) = call("POST", &format!("/panel/instances/{id}/open"), json!({})).await;
     let r = http.get(open["url"].as_str().unwrap()).send().await.unwrap();
@@ -224,11 +265,18 @@ async fn a_panel_makes_and_runs_instances() {
     assert_eq!((&me["admin"], &me["sudo"]), (&json!("owner"), &json!(true)), "the first person may add a passkey");
 
     assert_eq!(call("POST", &format!("/panel/instances/{id}/stop"), json!({})).await.0, 204);
+    assert_eq!(idle(id).await["wanted"], false);
     wait(&format!("{at}/health"), false).await;
     assert_eq!(call("POST", &format!("/panel/instances/{id}/start"), json!({})).await.0, 204);
-    wait(&format!("{at}/health"), true).await;
-    let (status, gone) = call("DELETE", &format!("/panel/instances/{id}"), json!({})).await;
+    assert_eq!(idle(id).await["state"]["name"], "My $hop", "the data is still there");
+    let (status, left) = call("DELETE", &format!("/panel/instances/{id}"), json!({})).await;
     assert_eq!(status, 200);
-    assert!(Path::new(gone["kept"].as_str().unwrap()).join("velesdb.db").exists(), "the data stays");
+    assert_eq!(idle(id).await, Value::Null);
+    assert!(Path::new(left["folder"].as_str().unwrap()).join("compose.yaml").exists(), "the file stays");
     wait(&format!("{at}/health"), false).await;
+
+    let bad = json!({ "name": "bad", "host": "docker", "database": "sqlite", "image": "broken" });
+    let (_, made) = call("POST", "/panel/instances", bad).await;
+    let it = idle(made["id"].as_str().unwrap()).await;
+    assert_eq!(it["error"], "docker: no such image");
 }

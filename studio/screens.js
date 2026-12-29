@@ -999,17 +999,49 @@ screens.live = async () => {
 const paint = (el, h) => (el.innerHTML = Object.getOwnPropertySymbols(h).map((s) => h[s])[0]);
 
 /* panel */
+let waking;
+const wake = () => {
+    if (!location.hash.startsWith('#instances')) return;
+    if (document.querySelector('dialog[open]')) waking = setTimeout(wake, 2000);
+    else draw();
+};
+const HOSTS = (h) => (h === 'docker' ? 'Docker' : `Uncloud, ${h}`);
+const newInstance = (l) => [
+    { name: 'name', label: 'Name', ph: 'shop' },
+    { name: 'host', label: 'Host', type: 'select', options: l.hosts.map((h) => [h, HOSTS(h)]) },
+    { name: 'machine', label: 'Machine', ph: 'any', when: `host=${l.hosts.filter((h) => h !== 'docker').join('|')}` },
+    { name: 'address', label: 'Address', ph: l.address },
+    { name: 'database', label: 'Database', type: 'select', options: [['sqlite', 'SQLite'], ['postgres', 'New Postgres'], ['existing', 'Existing Postgres']] },
+    { name: 'database_url', label: 'Postgres address', ph: 'postgres://user:password@host/name', when: 'database=existing' },
+    { name: 'memory_mb', label: 'Memory limit, MB', type: 'number', ph: 'none' },
+    { name: 'cpus', label: 'CPU limit', type: 'number', step: '0.1', ph: 'none' },
+    { name: 'image', label: 'Image', ph: l.image },
+    { name: 'origins', label: 'Allowed origins', ph: 'https://app.example.com' },
+    { name: 'file_limit_mb', label: 'File limit, MB', type: 'number', value: 50 },
+    { name: 'sign_up', label: 'Sign-up', type: 'bool', value: true },
+    { name: 'analytics', label: 'Analytics', type: 'bool', value: false },
+];
+const makeInstance = ({ memory_mb, cpus, origins, file_limit_mb, sign_up, analytics, ...v }) =>
+    post('/panel/instances', {
+        ...v,
+        memory_mb: memory_mb ? Number(memory_mb) : null,
+        cpus: cpus ? Number(cpus) : null,
+        settings: { origins: list(origins), file_limit_mb: Number(file_limit_mb), sign_up, analytics },
+    });
+const DOING = { start: 'Starting', restart: 'Restarting', stop: 'Stopping', remove: 'Removing' };
 screens.instances = async ([id]) => {
     const l = await get('/panel/instances');
     const it = l.data.find((x) => x.id === id);
-    const state = (r) => (!r.wanted ? st('Stopped') : r.error ? st('No answer', 'bad') : st('Running', 'blue'));
+    clearTimeout(waking);
+    if (l.data.some((r) => r.busy)) waking = setTimeout(wake, 2000);
+    const state = (r) => (r.busy ? st(DOING[r.busy], 'light') : r.state ? st('Running', 'blue') : r.error ? st(r.wanted ? 'No answer' : 'Failed', 'bad') : r.wanted ? st('No answer', 'bad') : st('Stopped'));
     const back = (r) => r.state && (r.state.backup ? when(r.state.backup.at) : html`<span class="attn">None</span>`);
-    const run = (act) => async () => (await post(`/panel/instances/${id}/${act}`), toast('Done'), draw());
+    const run = (act) => async () => (await post(`/panel/instances/${id}/${act}`), draw());
     return {
         title: 'Instances', at: 'instances', detail: !!it, back: it && 'instances', w: 360,
         acts: [can('owner') && btn('Add a server', { i: 'link', do: 'join' }), can('owner') && btn('New instance', { i: 'plus', k: 'p', do: 'new' })],
         on: {
-            new: () => ask('New instance', [{ name: 'name', label: 'Name', ph: 'shop' }, { name: 'database', label: 'Postgres address, empty for SQLite', ph: 'postgres://' }], 'Create', (v) => post('/panel/instances', v)).then((r) => r && go(`instances/${r.id}`)),
+            new: () => ask('New instance', newInstance(l), 'Create', makeInstance).then((r) => r && go(`instances/${r.id}`)),
             join: () => ask('Add a server', [{ name: 'name', label: 'Name' }, { name: 'url', label: 'Address', ph: 'https://' }, { name: 'code', label: 'Code from velesdb panel code', type: 'password' }], 'Add', (v) => post('/panel/instances', v)).then((r) => r && go(`instances/${r.id}`)),
             open: async (el) => {
                 const tab = open('', '_blank');
@@ -1025,7 +1057,7 @@ screens.instances = async ([id]) => {
             restart: run('restart'),
             drop: () => sure(`Remove ${it.name}`, 'Remove', () => api('DELETE', `/panel/instances/${id}`)).then(async (r) => {
                     if (!r) return;
-                    if (r.kept) await new Promise((ok) => show('Removed, folder', html`<div class="keycard">${r.kept}</div>`).addEventListener('close', ok));
+                    if (r.folder) await new Promise((ok) => show('Data kept', kv([['Volumes', mono(r.volumes.join('\n'))], ['Folder', mono(r.folder)]])).addEventListener('close', ok));
                     go('instances');
                 }),
         },
@@ -1033,6 +1065,8 @@ screens.instances = async ([id]) => {
             [
                 { h: 'Name', m: 't', v: (r) => r.name },
                 { h: 'State', m: 'e', v: state },
+                { h: 'Host', v: (r) => r.host && HOSTS(r.host) },
+                { h: 'Database', v: (r) => r.database },
                 { h: 'Address', m: 's', v: (r) => mono(r.url.replace(/^https?:\/\//, '')) },
                 { h: 'Requests', r: true, v: (r) => r.state && num(r.state.requests) },
                 { h: 'Failed', r: true, v: (r) => r.state && html`<span class="${r.state.errors ? 'bad' : ''}">${num(r.state.errors)}</span>` },
@@ -1043,14 +1077,14 @@ screens.instances = async ([id]) => {
             l.data,
             { href: (r) => `#instances/${r.id}`, id: (r) => r.id, at: id, none: none('No instances yet', can('owner') && btn('New instance', { i: 'plus', do: 'new' })) },
         ),
-        side: it && html`${sec(it.name, ib('x', 'Close', { href: '#instances' }))}<div class="row wrap" style="padding:10px 14px">${it.state && btn('Open', { i: 'external-link', k: 'p', do: 'open', v: it.id })}${it.own && can('developer') && (it.wanted ? html`${btn('Restart', { i: 'rotate-cw', do: 'restart' })}${btn('Stop', { i: 'square', do: 'stop' })}` : btn('Start', { i: 'play', do: 'start' }))}</div>${kv([
+        side: it && html`${sec(it.name, ib('x', 'Close', { href: '#instances' }))}<div class="row wrap" style="padding:10px 14px">${it.state && btn('Open', { i: 'external-link', k: 'p', do: 'open', v: it.id })}${it.host && !it.busy && can('developer') && (it.wanted ? html`${btn('Restart', { i: 'rotate-cw', do: 'restart' })}${btn('Stop', { i: 'square', do: 'stop' })}` : btn('Start', { i: 'play', do: 'start' }))}</div>${kv([
             ['State', state(it)],
             ['Address', it.url],
-            ...(it.own ? [['Database', it.database], ['Port', it.port]] : []),
+            ...(it.host ? [['Host', HOSTS(it.host)], ['Database', it.database]] : []),
+            ...(it.port ? [['Port', it.port]] : []),
             ...(it.state ? [['Project', it.state.name], ['Version', it.state.version], ['Requests, 24 h', num(it.state.requests)], ['Failed, 24 h', num(it.state.errors)], ['Failed jobs', num(it.state.failed_jobs)], ['Users', num(it.state.people)], ['Backup', back(it)]] : []),
-            ...(it.error && it.wanted ? [['Error', html`<span class="bad">${it.error}</span>`]] : []),
             ['Added', when(it.created_at)],
-        ])}${can('owner') && html`<div class="end">${btn('Remove', { k: 'd', do: 'drop' })}</div>`}`,
+        ])}${it.error && html`${sec('Error')}<div class="pre bad">${it.error}</div>`}${can('owner') && !it.busy && html`<div class="end">${btn('Remove', { k: 'd', do: 'drop' })}</div>`}`,
     };
 };
 

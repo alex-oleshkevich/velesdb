@@ -13,6 +13,17 @@ install-skills *args:
 dev *args:
     cargo run -- dev "$@"
 
+[doc("Run the panel for development")]
+panel *args:
+    cargo run --bin velesdb-panel -- serve "$@"
+
+[doc("Build the container image of the server for this machine")]
+image tag="velesdb:dev":
+    cargo build --release --bin velesdb
+    dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT; arch=$(docker version --format '{{{{.Server.Arch}}')
+    mkdir "$dir/$arch"; cp target/release/velesdb "$dir/$arch/"
+    docker build -t "{{tag}}" -f - "$dir" < Dockerfile
+
 [doc("Tests; Postgres too when VELESDB_TEST_PG holds an address")]
 test *args:
     cargo test "$@"
