@@ -13,6 +13,22 @@ pub fn wants(list: &[String], table: &str, action: &str) -> bool {
     })
 }
 
+/// The list as events name things: rules say `create`, events say `insert`.
+pub fn known(schema: &crate::schema::Schema, list: &[String]) -> Result<Vec<String>, String> {
+    list.iter()
+        .map(|w| match w.split_once('.') {
+            None if w == "*" => Ok(w.clone()),
+            Some((t, a)) if schema.tables.contains_key(t) => match a {
+                "create" => Ok(format!("{t}.insert")),
+                "insert" | "update" | "delete" | "*" => Ok(w.clone()),
+                _ => Err(format!("{w}: the action is create, update, delete or *")),
+            },
+            Some((t, _)) => Err(format!("no table {t}")),
+            None => Err(format!("{w}: must look like visits.update")),
+        })
+        .collect()
+}
+
 pub async fn on_event(app: &App, e: &Event) -> crate::error::Result<()> {
     for r in app.db.admin_read("select id, events from _webhooks where enabled = 1", &[]).await? {
         let events: Vec<String> = serde_json::from_str(&r[1].text()).unwrap_or_default();

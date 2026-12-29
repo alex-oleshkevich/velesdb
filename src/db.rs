@@ -17,6 +17,8 @@ pub enum DbError {
     Link,
     #[error("not allowed")]
     Denied,
+    #[error("a value does not fit: {0}")]
+    Bad(String),
     #[error("the query took too long")]
     Timeout,
     #[error("{0}")]
@@ -43,7 +45,19 @@ impl From<tokio_postgres::Error> for DbError {
     fn from(e: tokio_postgres::Error) -> Self {
         let Some(d) = e.as_db_error() else { return DbError::Other(e.to_string()) };
         match d.code().code() {
-            "23505" => DbError::Unique(d.detail().unwrap_or_default().to_string()),
+            // With row policies there is no detail, but the name of the index is made of the names of its fields.
+            "23505" => {
+                let by_name = || {
+                    let c = d.constraint().unwrap_or_default();
+                    if c.ends_with("_pkey") {
+                        return "failed: id".into();
+                    }
+                    let fields = c.strip_suffix(".key").and_then(|c| c.split_once('.'));
+                    fields.map(|(_, f)| format!("failed: {}", f.replace('.', ","))).unwrap_or_default()
+                };
+                DbError::Unique(d.detail().map_or_else(by_name, str::to_string))
+            }
+            c if c.starts_with("22") => DbError::Bad(d.message().to_string()),
             "23503" | "23001" => DbError::Link,
             "42501" => DbError::Denied,
             "57014" => DbError::Timeout,
@@ -163,10 +177,13 @@ impl Db {
             pg.prepare(secret).await?;
             return Ok(Db::Postgres(Arc::new(pg)));
         }
+        use std::os::unix::fs::OpenOptionsExt;
         let path = PathBuf::from(url);
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
+            crate::app::private_dir(dir)?;
         }
+        // SQLite gives its side files the rights of the main one.
+        std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(&path)?;
         let writer = open_lite(&path, Mode::Write)?;
         Ok(Db::Sqlite(Arc::new(Lite {
             writer: Arc::new(Mutex::new(writer)),
@@ -559,6 +576,31 @@ impl Tx {
                 Ok(Answer { columns, rows })
             }
         }
+    }
+
+    /// Reads the text of a query without running it. The parameters are text, as `answer` sends them.
+    pub async fn check(&mut self, sql: &str, params: usize) -> Result<()> {
+        let count = |c: &rusqlite::Connection| Ok::<_, DbError>(c.prepare(&numbered(sql))?.parameter_count());
+        let needs = match self {
+            Tx::Read { conn, .. } => block_in_place(|| count(conn.as_ref().expect("open")))?,
+            Tx::Write { conn, .. } => block_in_place(|| count(conn))?,
+            Tx::Pg { conn } => {
+                let conn = conn.as_ref().expect("open");
+                let mut needs = conn.prepare_typed(sql, &vec![Type::TEXT; params]).await?.params().len();
+                // Postgres counts a declared parameter that the text never uses. A refused try ends the transaction.
+                while needs > 0
+                    && let Ok(s) = conn.prepare_typed(sql, &vec![Type::TEXT; needs - 1]).await
+                    && s.params().len() < needs
+                {
+                    needs = s.params().len();
+                }
+                needs
+            }
+        };
+        if needs == params {
+            return Ok(());
+        }
+        Err(DbError::Bad(format!("the text uses {needs} parameters, {params} are named")))
     }
 
     pub async fn batch(&mut self, sql: &str) -> Result<()> {

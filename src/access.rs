@@ -31,16 +31,30 @@ fn judge(s: &Schema, e: &Expr, role: Option<&str>) -> Verdict {
     let unknown = |e: &Expr| role.is_none() && matches!(e, Expr::Path(p) if p[0] == "auth");
     match e {
         Expr::Bool(b) => sure(*b),
-        Expr::Not(e) => match judge(s, e, role) {
-            // `!(null == x)` is unknown too, not true.
-            Never
-                if touches_auth(e) && role.is_none() && !matches!(**e, Expr::Bin(_, _, ref b) if **b == Expr::Null) =>
-            {
-                Never
+        Expr::Not(e) => match &**e {
+            Expr::Not(e) => judge(s, e, role),
+            Expr::Bin(Op::And, a, b) => {
+                judge(s, &Expr::Not(a.clone()), role).max(judge(s, &Expr::Not(b.clone()), role))
             }
-            Never => Always,
-            Always => Never,
-            Maybe => Maybe,
+            Expr::Bin(Op::Or, a, b) => judge(s, &Expr::Not(a.clone()), role).min(judge(s, &Expr::Not(b.clone()), role)),
+            // A visitor has no role, so neither the question nor its opposite is true.
+            Expr::Call(n, a) if n == "auth.can" && role.is_none() => {
+                let known = |r: &crate::schema::Role| matches!(a.first(), Some(Expr::Text(t)) if r.can.contains(t));
+                sure(!s.roles.values().any(known))
+            }
+            _ => match judge(s, e, role) {
+                // `!(null == x)` is unknown too, not true.
+                Never
+                    if touches_auth(e)
+                        && role.is_none()
+                        && !matches!(**e, Expr::Bin(_, _, ref b) if **b == Expr::Null) =>
+                {
+                    Never
+                }
+                Never => Always,
+                Always => Never,
+                Maybe => Maybe,
+            },
         },
         Expr::Bin(Op::And, a, b) => judge(s, a, role).min(judge(s, b, role)),
         Expr::Bin(Op::Or, a, b) => judge(s, a, role).max(judge(s, b, role)),

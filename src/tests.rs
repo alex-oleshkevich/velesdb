@@ -169,6 +169,16 @@ impl Server {
         (id, self.enter(&email).await)
     }
 
+    async fn undo(&self) -> Value {
+        let l = self.ok("GET", "/admin/migrations", As::Admin, None).await;
+        self.ok("POST", "/admin/migrations/undo", As::Admin, Some(json!({ "name": l["data"][0]["name"] }))).await
+    }
+
+    /// Runs SQL past everything and gives the first cell as a number.
+    async fn count(&self, sql: &str) -> i64 {
+        self.app.db.admin_read(sql, &[]).await.unwrap()[0][0].int()
+    }
+
     async fn letter(&self, to: &str, template: &str) -> Value {
         for _ in 0..100 {
             let v = self.ok("GET", &format!("/admin/inbox?search={to}"), As::Admin, None).await;
@@ -211,6 +221,21 @@ macro_rules! both {
             }
         }
     };
+}
+
+fn token_in(letter: &Value) -> String {
+    let body = letter["body"].as_str().unwrap();
+    body.split("token=").nth(1).unwrap().split_whitespace().next().unwrap().to_string()
+}
+
+/// Turns the authenticator app on and gives the key behind it.
+async fn turn_totp_on(s: &Server, t: &str) {
+    let v = s.ok("POST", "/auth/totp", As::Token(t), Some(json!({}))).await;
+    let abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let bits: String = v["secret"].as_str().unwrap().chars().map(|c| format!("{:05b}", abc.find(c).unwrap())).collect();
+    let key: Vec<u8> = (0..bits.len() / 8).map(|k| u8::from_str_radix(&bits[k * 8..k * 8 + 8], 2).unwrap()).collect();
+    let now = crate::crypto::totp_at(&key, crate::value::now_ms() / 30_000);
+    s.ok("POST", "/auth/totp/confirm", As::Token(t), Some(json!({ "ticket": v["ticket"], "code": now }))).await;
 }
 
 fn code(v: &Value) -> &str {
@@ -273,7 +298,13 @@ both!(linked_rules, s, {
     let (_, b) = s.person("bob", "user", "red").await;
     let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "assignee": anna }))).await;
     let photo = json!({ "visit": v["id"], "caption": "roof" });
-    assert_eq!(s.send("POST", "/api/photos", As::Token(&b), Some(photo.clone())).await.0, 403);
+    assert_eq!(
+        s.send("POST", "/api/photos", As::Token(&b), Some(photo.clone())).await.0,
+        409,
+        "bob sees no such visit"
+    );
+    let (_, d) = s.person("dora", "dispatcher", "red").await;
+    assert_eq!(s.send("POST", "/api/photos", As::Token(&d), Some(photo.clone())).await.0, 403);
     s.ok("POST", "/api/photos", As::Token(&a), Some(photo)).await;
     assert_eq!(s.get("photos", &[], As::Token(&a)).await.1["data"].as_array().unwrap().len(), 1);
     assert_eq!(s.get("photos", &[], As::Token(&b)).await.1["data"].as_array().unwrap().len(), 0);
@@ -513,6 +544,8 @@ both!(signing_in, s, {
         410,
         "five wrong tries burn it"
     );
+    let b = json!({ "token": token_in(&m) });
+    assert!(s.ok("POST", "/auth/link/confirm", As::Visitor, Some(b)).await["token"].is_string(), "the link lives on");
 });
 
 #[tokio::test(flavor = "multi_thread")]
@@ -731,7 +764,7 @@ both!(schema_changes, s, {
     let (_, v) = s.get("visits", &[("select", "title,price,rank")], As::Admin).await;
     assert_eq!(v["data"], json!([{ "title": 7, "price": "2.50", "rank": 3 }]));
 
-    s.ok("POST", "/admin/migrations/undo", As::Admin, Some(json!({}))).await;
+    s.undo().await;
     let (_, v) = s.get("visits", &[("select", "title,price,code")], As::Admin).await;
     assert_eq!(v["data"], json!([{ "title": "7", "price": "2.50", "code": null }]));
 
@@ -1010,6 +1043,30 @@ both!(analytics_and_sql, s, {
     assert_eq!(s.send("GET", "/q/by_title", As::Visitor, None).await.0, 422);
     let o = s.ok("GET", "/admin/overview", As::Admin, None).await;
     assert!(o["requests"]["count"].as_i64().unwrap() > 0);
+});
+
+both!(a_saved_query_can_run, s, {
+    let q = |sql: &str, params: Value| Some(json!({ "sql": sql, "params": params, "who": "anyone" }));
+    for (sql, params) in [
+        ("selec 1", json!([])),
+        ("select title from visits where title = $1", json!([])),
+        ("select title from nothing", json!([])),
+        ("select 1", json!(["day"])),
+    ] {
+        let r = s.send("PUT", "/admin/queries/one", As::Admin, q(sql, params)).await;
+        assert_eq!((r.0, r.1["error"]["fields"]["sql"].is_string()), (422, true), "{sql}: {}", r.1);
+    }
+    assert_eq!(s.send("GET", "/q/one", As::Visitor, None).await.0, 404);
+});
+
+both!(permissions_name_what_exists, s, {
+    for can in ["visitz:read", "visits:raed", "visits:create", "visits", "fax:send"] {
+        let r = s.send("POST", "/admin/keys", As::Admin, Some(json!({ "name": "k", "can": [can] }))).await;
+        assert_eq!((r.0, r.1["error"]["fields"]["can"].is_string()), (422, true), "{can}: {}", r.1);
+    }
+    for can in ["visits:read", "*:write", "files:write", "channels:read", "mail:send", "pay:call", "one:query"] {
+        s.ok("POST", "/admin/keys", As::Admin, Some(json!({ "name": "k", "can": [can] }))).await;
+    }
 });
 
 both!(imports, s, {
@@ -1411,9 +1468,9 @@ both!(renames_undo_and_index_names, s, {
     need.tables.get_mut("visits").unwrap().fields["day"] = toml::from_str("type = 'text'").unwrap();
     let r = s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": need }))).await;
     assert!(r["backup"].is_string(), "a new kind may lose values");
-    s.ok("POST", "/admin/migrations/undo", As::Admin, Some(json!({}))).await;
+    s.undo().await;
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
-    let r = s.ok("POST", "/admin/migrations/undo", As::Admin, Some(json!({}))).await;
+    let r = s.undo().await;
     assert!(r["migration"].as_str().unwrap().contains("visits.title"));
     assert!(!s.app.schema().tables["visits"].fields["title"].required);
 
@@ -1570,3 +1627,337 @@ async fn a_database_has_one_secret() {
     let copy = App::open(Config { database: db.to_str().unwrap().into(), ..config("c") }).await.unwrap();
     assert_eq!(crate::functions::secret(&copy, "TOKEN").await.unwrap().as_deref(), Some("hush"));
 }
+
+both!(a_letter_never_removes_a_second_factor, s, {
+    let up = json!({ "email": "eve@x.de", "password": "long enough" });
+    let t = s.ok("POST", "/auth/sign-up", As::Visitor, Some(up)).await["token"].as_str().unwrap().to_string();
+    let (st, e) = s.send("POST", "/auth/totp", As::Token(&t), Some(json!({}))).await;
+    assert_eq!((st, code(&e)), (403, "verify"), "an address nobody proved gets no second factor");
+    assert_eq!(s.send("POST", "/auth/passkeys/options", As::Token(&t), Some(json!({}))).await.0, 403);
+    let b = json!({ "token": token_in(&s.letter("eve@x.de", "verify").await) });
+    s.ok("POST", "/auth/verify", As::Token(&t), Some(b)).await;
+    turn_totp_on(&s, &t).await;
+    s.app.db.admin("update \"users\" set \"verified\" = $1", &[false.into()]).await.unwrap();
+    s.ok("POST", "/auth/link", As::Visitor, Some(json!({ "email": "eve@x.de" }))).await;
+    let b = json!({ "token": token_in(&s.letter("eve@x.de", "link").await) });
+    let v = s.ok("POST", "/auth/link/confirm", As::Visitor, Some(b)).await;
+    assert_eq!(v["methods"][0], "totp", "{v}");
+});
+
+both!(a_new_address_ends_what_the_old_one_opened, s, {
+    let (id, t) = s.person("ann", "user", "red").await;
+    s.ok("POST", "/auth/reset", As::Visitor, Some(json!({ "email": "ann@x.de" }))).await;
+    let old = token_in(&s.letter("ann@x.de", "reset").await);
+    let at = format!("/admin/people/{id}");
+    let r = s.ok("PATCH", &at, As::Admin, Some(json!({ "email": "ann2@x.de" }))).await;
+    assert_eq!(r["verified"], false);
+    assert_eq!(s.send("GET", "/auth/me", As::Token(&t), None).await.0, 401);
+    let b = json!({ "token": old, "password": "a whole new one" });
+    assert_eq!(s.send("POST", "/auth/reset/confirm", As::Visitor, Some(b)).await.0, 410);
+});
+
+both!(a_new_address_ends_every_way_in, s, {
+    let (id, t) = s.person("eve", "user", "red").await;
+    turn_totp_on(&s, &t).await;
+    s.ok("PATCH", &format!("/admin/people/{id}"), As::Admin, Some(json!({ "email": "ann@x.de" }))).await;
+    let left =
+        format!("select count(*) from _accounts where user_id = '{id}' and (password is not null or totp is not null)");
+    assert_eq!(s.count(&left).await, 0);
+    s.ok("POST", "/auth/link", As::Visitor, Some(json!({ "email": "ann@x.de" }))).await;
+    let b = json!({ "token": token_in(&s.letter("ann@x.de", "link").await) });
+    let v = s.ok("POST", "/auth/link/confirm", As::Visitor, Some(b)).await;
+    assert!(v["token"].is_string(), "the factor of Eve asks nothing of Ann: {v}");
+
+    let (bob, b) = s.person("bob", "user", "red").await;
+    s.ok("PUT", &format!("/admin/team/{bob}"), As::Admin, Some(json!({ "role": "owner" }))).await;
+    turn_totp_on(&s, &b).await;
+    s.ok("PATCH", &format!("/api/users/{bob}"), As::Admin, Some(json!({ "email": "carl@x.de" }))).await;
+    assert_eq!(s.count(&left.replace(&id, &bob)).await, 0, "the same for people of the studio");
+
+    let owner = s.ok("GET", "/auth/me", As::Admin, None).await["user"]["id"].as_str().unwrap().to_string();
+    s.ok("PATCH", &format!("/admin/people/{owner}"), As::Admin, Some(json!({ "email": "new@x.de" }))).await;
+    assert_eq!(
+        s.count("select count(*) from _accounts where password is not null").await,
+        1,
+        "an owner who changes their own still gets in"
+    );
+});
+
+both!(switched_off_ways_stay_shut, s, {
+    s.person("ann", "user", "red").await;
+    s.ok("POST", "/auth/reset", As::Visitor, Some(json!({ "email": "ann@x.de" }))).await;
+    let t = token_in(&s.letter("ann@x.de", "reset").await);
+    s.ok("PATCH", "/admin/settings", As::Admin, Some(json!({ "password": false, "passkey": false }))).await;
+    let b = json!({ "token": t, "password": "a whole new one" });
+    assert_eq!(s.send("POST", "/auth/reset/confirm", As::Visitor, Some(b)).await.0, 403);
+    assert_eq!(s.send("POST", "/auth/reset", As::Visitor, Some(json!({ "email": "ann@x.de" }))).await.0, 403);
+    let b = json!({ "id": "x", "client_data": "", "auth_data": "", "signature": "" });
+    let (_, e) = s.send("POST", "/auth/passkey", As::Visitor, Some(b)).await;
+    assert_eq!(code(&e), "forbidden");
+    s.ok("PATCH", "/admin/settings", As::Admin, Some(json!({ "password": true, "read_only": true }))).await;
+    let b = json!({ "email": "late@x.de", "password": "long enough" });
+    assert_eq!(s.send("POST", "/auth/sign-up", As::Visitor, Some(b)).await.0, 503);
+    assert_eq!(s.count("select count(*) from \"users\" where \"email\" = 'late@x.de'").await, 0);
+});
+
+both!(an_owner_always_stays, s, {
+    let (id, t) = s.person("second", "user", "red").await;
+    s.ok("PUT", &format!("/admin/team/{id}"), As::Admin, Some(json!({ "role": "owner" }))).await;
+    let first = s.ok("GET", "/auth/me", As::Admin, None).await["user"]["id"].as_str().unwrap().to_string();
+    let drop = |t: String, who: String| {
+        let r = s.http.delete(format!("{}/admin/team/{who}", s.url)).bearer_auth(t).header("x-velesdb-admin", "1");
+        async move { r.send().await.unwrap().status().as_u16() }
+    };
+    tokio::join!(drop(s.owner.clone(), id.clone()), drop(t, first.clone()));
+    assert_eq!(s.count("select count(*) from _admins where role = 'owner'").await, 1);
+
+    let last = s.app.db.admin_read("select user_id from _admins", &[]).await.unwrap()[0][0].text();
+    let t = if last == first { s.enter("owner@x.de").await } else { s.enter("second@x.de").await };
+    let r = s
+        .http
+        .patch(format!("{}/admin/people/{last}", s.url))
+        .bearer_auth(t)
+        .header("x-velesdb-admin", "1")
+        .json(&json!({ "banned_until": "2126-01-01T00:00:00Z" }));
+    assert_eq!(r.send().await.unwrap().status(), 409, "the last owner cannot be blocked");
+});
+
+both!(a_borrowed_session_ends_with_its_owner, s, {
+    let (ann, _) = s.person("ann", "user", "red").await;
+    let (id, t) = s.person("second", "user", "red").await;
+    s.ok("PUT", &format!("/admin/team/{id}"), As::Admin, Some(json!({ "role": "owner" }))).await;
+    let r = s
+        .http
+        .post(format!("{}/admin/people/{ann}/enter", s.url))
+        .bearer_auth(t)
+        .header("x-velesdb-admin", "1")
+        .json(&json!({ "reason": "help" }));
+    let v: Value = r.send().await.unwrap().json().await.unwrap();
+    let as_ann = v["token"].as_str().unwrap().to_string();
+    s.ok("GET", "/auth/me", As::Token(&as_ann), None).await;
+    s.ok("DELETE", &format!("/admin/team/{id}"), As::Admin, None).await;
+    assert_eq!(s.send("GET", "/auth/me", As::Token(&as_ann), None).await.0, 401);
+});
+
+both!(a_deleted_person_leaves_nothing_behind, s, {
+    let (id, t) = s.person("zoe", "user", "red").await;
+    let f = reqwest::multipart::Form::new().part("file", reqwest::multipart::Part::bytes(b"x").file_name("zoe.txt"));
+    s.http.post(format!("{}/files", s.url)).bearer_auth(&t).multipart(f).send().await.unwrap();
+    s.ok("POST", "/auth/link", As::Visitor, Some(json!({ "email": "zoe@x.de" }))).await;
+    s.letter("zoe@x.de", "link").await;
+    s.ok("PATCH", &format!("/api/users/{id}"), As::Admin, Some(json!({ "name": "Zoe Zebra" }))).await;
+    s.ok("DELETE", "/auth/me", As::Token(&t), None).await;
+    let last = "select count(*) from _logs where method = 'DELETE' and path = '/auth/me'";
+    for _ in 0..200 {
+        if s.count(last).await == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(s.count(last).await, 1);
+    let clean = "update _jobs set run_at = 0 where kind = 'forget'";
+    s.app.db.admin(clean, &[]).await.unwrap();
+    s.app.job_ready.notify_one();
+    for _ in 0..200 {
+        if s.count("select count(*) from _jobs where kind = 'forget' and status <> 'done'").await == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    for (table, cols) in [
+        ("_events", "cast(body as text) || coalesce(cast(before as text), '')"),
+        ("_inbox", "recipient || body"),
+        ("_codes", "coalesce(email, '') || coalesce(user_id, '')"),
+        ("_files", "coalesce(owner, '')"),
+        ("_track", "coalesce(person, '')"),
+        ("_logs", "coalesce(user_id, '')"),
+        ("_audit", "detail"),
+        ("_idempotency", "key || body"),
+        ("_jobs", "payload"),
+    ] {
+        let sql = format!(
+            "select count(*) from {table} where lower({cols}) like '%zebra%' or {cols} like '%zoe@x.de%' or {cols} like '%{id}%'"
+        );
+        assert_eq!(s.count(&sql).await, 0, "{table} still knows the person");
+    }
+});
+
+both!(an_old_version_neither_deletes_nor_brings_back, s, {
+    let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "a" }))).await;
+    let id = v["id"].as_str().unwrap();
+    let old = v["updated_at"].as_str().unwrap().to_string();
+    let send = async |method: &str, seen: &str| {
+        let r = s
+            .http
+            .request(method.parse().unwrap(), format!("{}/api/visits/{id}", s.url))
+            .bearer_auth(&s.owner)
+            .header("x-velesdb-admin", "1")
+            .header("if-match", format!("\"{seen}\""))
+            .json(&json!({ "title": "back" }));
+        r.send().await.unwrap().status().as_u16()
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let new = s.ok("PATCH", &format!("/api/visits/{id}"), As::Admin, Some(json!({ "title": "b" }))).await;
+    let new = new["updated_at"].as_str().unwrap();
+    assert_eq!((send("DELETE", &old).await, send("DELETE", "nonsense").await), (412, 412));
+    assert_eq!(s.titles("true", As::Admin).await, ["b"]);
+    assert_eq!(send("DELETE", new).await, 204);
+    assert_eq!((send("PUT", new).await, send("DELETE", new).await), (412, 412));
+    assert!(s.titles("true", As::Admin).await.is_empty());
+});
+
+both!(two_saves_at_once_do_not_both_win, s, {
+    let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "start" }))).await;
+    let save = |title: &'static str| {
+        let r = s
+            .http
+            .patch(format!("{}/api/visits/{}", s.url, v["id"].as_str().unwrap()))
+            .bearer_auth(&s.owner)
+            .header("x-velesdb-admin", "1")
+            .header("if-match", format!("\"{}\"", v["updated_at"].as_str().unwrap()))
+            .json(&json!({ "title": title }));
+        async move { r.send().await.unwrap().status().as_u16() }
+    };
+    let (a, b, c, d) = tokio::join!(save("a"), save("b"), save("c"), save("d"));
+    let won = [a, b, c, d].iter().filter(|x| **x == 200).count();
+    assert_eq!(won, 1, "{:?}", [a, b, c, d]);
+});
+
+both!(a_link_does_not_tell_what_is_there, s, {
+    s.ok(
+        "POST",
+        "/admin/schema/apply",
+        As::Admin,
+        Some(json!({ "name": "notes", "toml": format!("{SCHEMA}\n[tables.notes.rules]\nread = \"auth.id != null\"\ncreate = \"auth.id != null\"\n[tables.notes.fields]\ncustomer = {{ type = \"link\", to = \"customers\" }}\n") })),
+    )
+    .await;
+    let red = s.ok("POST", "/api/customers", As::Admin, Some(json!({ "name": "R", "company": "red" }))).await;
+    let blue = s.ok("POST", "/api/customers", As::Admin, Some(json!({ "name": "B", "company": "blue" }))).await;
+    let (_, t) = s.person("ann", "user", "red").await;
+    let make = |id: Value| s.send("POST", "/api/notes", As::Token(&t), Some(json!({ "customer": id })));
+    assert_eq!(make(red["id"].clone()).await.0, 201);
+    let hidden = make(blue["id"].clone()).await;
+    let absent = make("00000000-0000-7000-8000-000000000000".into()).await;
+    assert_eq!(hidden, absent);
+    assert!(hidden.0 >= 400);
+});
+
+both!(search_knows_other_alphabets, s, {
+    s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "ЗАМЕНА Кабеля" }))).await;
+    s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "ÄRGER" }))).await;
+    for (q, n) in [("замена", 1), ("КАБЕЛЯ", 1), ("ärger", 1), ("argel", 0)] {
+        let (_, v) = s.get("visits", &[("search", q)], As::Admin).await;
+        assert_eq!(v["data"].as_array().unwrap().len(), n, "{q}");
+    }
+});
+
+both!(a_stream_ends_with_the_rights_behind_it, s, {
+    let (id, t) = s.person("dev", "user", "red").await;
+    s.ok("PUT", &format!("/admin/team/{id}"), As::Admin, Some(json!({ "role": "viewer" }))).await;
+    let sub = crate::services::urlencode(r#"[{"table":"visits"}]"#);
+    let mut r = s
+        .http
+        .get(format!("{}/events?sub={sub}", s.url))
+        .bearer_auth(&t)
+        .header("x-velesdb-admin", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    s.ok("DELETE", &format!("/admin/team/{id}"), As::Admin, None).await;
+    s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "after" }))).await;
+    let mut got = String::new();
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while let Ok(Some(c)) = r.chunk().await {
+            got += &String::from_utf8_lossy(&c);
+        }
+    });
+    assert!(ended.await.is_ok(), "the stream goes on");
+    assert!(!got.contains("after"), "{got}");
+});
+
+both!(what_was_confirmed_is_what_runs, s, {
+    s.ok("POST", "/admin/changes", As::Admin, Some(json!({ "name": "one" }))).await;
+    let c = s.ok("GET", "/admin/changes/one", As::Admin, None).await;
+    let with = |max: f64, at: &Value| {
+        let mut n = (*s.app.schema()).clone();
+        n.tables.get_mut("customers").unwrap().fields["name"].max = Some(max);
+        json!({ "schema": n, "updated_at": at })
+    };
+    let mine = s.ok("PUT", "/admin/changes/one", As::Admin, Some(with(10.0, &c["updated_at"]))).await;
+    let (st, e) = s.send("PUT", "/admin/changes/one", As::Admin, Some(with(20.0, &c["updated_at"]))).await;
+    assert_eq!((st, code(&e)), (409, "changed"));
+    s.ok("PUT", "/admin/changes/one", As::Admin, Some(with(30.0, &mine["updated_at"]))).await;
+    let (st, _) = s.send("POST", "/admin/changes/one/apply", As::Admin, Some(json!({ "hash": mine["hash"] }))).await;
+    assert_eq!(st, 409, "somebody changed it after it was read");
+    let (st, e) = s.send("POST", "/admin/migrations/undo", As::Admin, Some(json!({ "name": "other" }))).await;
+    assert_eq!((st, code(&e)), (409, "moved"));
+});
+
+both!(secrets_are_given_by_owners, s, {
+    let (id, t) = s.person("dev", "user", "red").await;
+    s.ok("PUT", &format!("/admin/team/{id}"), As::Admin, Some(json!({ "role": "developer" }))).await;
+    s.ok("PUT", "/admin/secrets/API", As::Admin, Some(json!({ "value": "s3cret" }))).await;
+    let wasm = crate::crypto::b64(
+        &wat::parse_str(
+            r#"(module (import "velesdb" "call" (func (param i32 i32) (result i64))) (memory (export "memory") 1)
+               (func (export "alloc") (param i32) (result i32) (i32.const 0))
+               (func (export "handle") (param i32 i32) (result i64) (i64.const 0)))"#,
+        )
+        .unwrap(),
+    );
+    let put = |t: String, b: Value| {
+        let r = s.http.put(format!("{}/admin/functions/f", s.url)).bearer_auth(t).header("x-velesdb-admin", "1");
+        async move { r.json(&b).send().await.unwrap().status().as_u16() }
+    };
+    let with = json!({ "wasm": wasm, "config": { "secrets": ["API"] } });
+    assert_eq!(put(t.clone(), with.clone()).await, 422);
+    assert_eq!(put(s.owner.clone(), with.clone()).await, 204);
+    assert_eq!(put(t.clone(), with).await, 422, "new code would get the secret too");
+    let kept = json!({ "wasm": "", "config": { "secrets": ["API"], "on": ["visits.create"] } });
+    assert_eq!(put(t.clone(), kept).await, 204);
+    assert_eq!(put(t, json!({ "wasm": "", "config": { "on": ["nosuch.update"] } })).await, 422);
+    let l = s.ok("GET", "/admin/functions", As::Admin, None).await;
+    assert_eq!(l["data"][0]["config"]["on"], json!(["visits.insert"]));
+});
+
+both!(a_checked_import_saves_nothing, s, {
+    let b = |check: bool| Some(json!({ "rows": [{ "title": "a" }, { "title": "b" }], "check": check }));
+    let r = s.ok("POST", "/admin/import/visits", As::Admin, b(true)).await;
+    assert_eq!((&r["saved"], &r["errors"]), (&json!(0), &json!([])));
+    assert_eq!(s.count("select count(*) from \"visits\"").await, 0);
+    assert_eq!(s.ok("POST", "/admin/import/visits", As::Admin, b(false)).await["saved"], 2);
+});
+
+both!(letters_lead_to_the_app, s, {
+    s.ok("PATCH", "/admin/settings", As::Admin, Some(json!({ "app_url": "https://app.example.com/" }))).await;
+    let link = async |to: &str| {
+        s.ok("POST", "/auth/link", As::Visitor, Some(json!({ "email": to }))).await;
+        s.letter(to, "link").await["body"].as_str().unwrap().to_string()
+    };
+    s.person("ann", "user", "red").await;
+    assert!(link("ann@x.de").await.contains("https://app.example.com/auth/link?token="));
+    assert!(link("owner@x.de").await.contains(&format!("{}/auth/link?token=", s.url)));
+    let bad = json!({ "app_url": "http://evil.example.com" });
+    assert_eq!(s.send("PATCH", "/admin/settings", As::Admin, Some(bad)).await.0, 422);
+});
+
+#[tokio::test(flavor = "multi_thread")]
+async fn others_on_the_machine_read_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Server::start(None).await;
+    let mode = |p: std::path::PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(s._dir.path().join("t.db")), 0o600);
+    assert_eq!(mode(s._dir.path().join("data")), 0o700);
+}
+
+both!(sign_up_does_not_tell_who_is_here, s, {
+    s.person("ann", "user", "red").await;
+    s.ok("PATCH", "/admin/settings", As::Admin, Some(json!({ "verify_email": true }))).await;
+    let up = |e: &str| Some(json!({ "email": e, "password": "long enough" }));
+    let known = s.send("POST", "/auth/sign-up", As::Visitor, up("ann@x.de")).await;
+    assert_eq!(known, s.send("POST", "/auth/sign-up", As::Visitor, up("new@x.de")).await);
+    assert_eq!(known.0, 202);
+    s.letter("ann@x.de", "reset").await;
+    s.letter("new@x.de", "verify").await;
+});

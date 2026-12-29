@@ -13,6 +13,8 @@ export class Refused extends Error {
         Object.assign(this, { status, code: e?.code, fields: e?.fields || {} });
     }
 }
+/** A number of JavaScript holds 53 bits, the server 64: what does not fit stays a string. */
+const exact = (_, v, c) => (Number.isInteger(v) && !Number.isSafeInteger(v) && /^-?\d+$/.test(c?.source) ? c.source : v);
 export async function api(method, path, body, headers = {}) {
     const form = body instanceof FormData;
     let res;
@@ -28,7 +30,7 @@ export async function api(method, path, body, headers = {}) {
     const text = await res.text();
     let data = null;
     try {
-        data = text ? JSON.parse(text) : null;
+        data = text ? JSON.parse(text, exact) : null;
     } catch {
         data = text;
     }
@@ -55,6 +57,7 @@ export const can = (role) => ['viewer', 'developer', 'owner'].indexOf(me.admin) 
 
 export async function loadSchema() {
     project.schema = (await get('/admin/schema')).schema;
+    for (const t of Object.keys(project.schema.tables)) project.counts[t] ??= 0;
     project.draft = null;
     if (project.change) {
         try {
@@ -75,8 +78,11 @@ export function setChange(name) {
     else delete localStorage.change;
 }
 /** Every edit of the schema goes into a change set; the first one opens it. `spots`: a place in the schema to the field that shows its problem. */
-export async function edit(fn, rename, spots = {}) {
-    if (!project.change) {
+let editing = Promise.resolve();
+export const edit = (...a) => (editing = editing.catch(() => {}).then(() => editNow(...a)));
+async function editNow(fn, rename, spots = {}) {
+    const opened = !project.change;
+    if (opened) {
         const name = `change-${Math.random().toString(36).slice(2, 6)}`;
         await post('/admin/changes', { name });
         setChange(name);
@@ -97,7 +103,12 @@ export async function edit(fn, rename, spots = {}) {
         if (!rename.table) for (const r of renames.field) if (r.table === rename.from) r.table = rename.to;
     }
     const put = async (schema, r) => {
-        const c = await api('PUT', `/admin/changes/${project.change}`, { schema, rename_table: r.table, rename_field: r.field });
+        const seen = { updated_at: project.pending.updated_at };
+        const c = await api('PUT', `/admin/changes/${project.change}`, { schema, rename_table: r.table, rename_field: r.field, ...seen }).catch(async (e) => {
+            if (e.code !== 'changed' && e.status !== 404) throw e;
+            await loadSchema();
+            throw { message: 'Somebody else edited this change set. It is loaded again, save once more', fields: {} };
+        });
         Object.assign(project, { draft: c.own, renames: c.renames, pending: c });
         return c;
     };
@@ -105,7 +116,8 @@ export async function edit(fn, rename, spots = {}) {
     const c = await put(next, renames);
     const fields = Object.fromEntries(c.problems.filter((p) => spots[p.at]).map((p) => [spots[p.at], p.problem]));
     if (Object.keys(fields).length) {
-        await put(...old);
+        if (opened) await api('DELETE', `/admin/changes/${project.change}`).then(() => setChange(''));
+        else await put(...old);
         throw { message: '', fields };
     }
     if (c.problems.length) toast(`${c.problems[0].at}: ${c.problems[0].problem}`, true);
@@ -168,11 +180,12 @@ export const code = (t, lang = 'code', mark) =>
         }
         return html`<div class="${mark?.(l)}">${parts}${l.slice(at)}${l ? '' : ' '}</div>`;
     })}</div>`;
+const every = (o, rows) => rows.every((r) => o.check.has(o.id(r)));
 /** cols: { h, m: t|s|e place on a phone, r: right, v: row => value } */
 export const grid = (cols, rows, o = {}) =>
     rows.length === 0
         ? o.none || none('Nothing here yet')
-        : html`<div class="list ${o.cells ? 'cells' : ''}"><table><thead><tr>${o.check && html`<th style="width:30px"><button type="button" class="cb ${o.check.size === rows.length ? 'on' : ''}" aria-label="Select all" data-do="checkAll">${o.check.size === rows.length && icon('check')}</button></th>`}${cols.map((c) => html`<th class="${c.r ? 'r' : ''} ${c.sorted ? 'sorted' : ''}"><span>${c.sort ? html`<button type="button" data-do="sort" data-v="${c.sort}">${c.h}${c.sorted && icon(c.sorted === 'desc' ? 'arrow-down' : 'arrow-up')}</button>` : c.h}</span></th>`)}</tr></thead><tbody>${rows.map((r, k) => html`<tr class="${o.at !== undefined && o.at === o.id?.(r) ? 'sel' : ''}" ${o.href ? html`data-href="${o.href(r)}"` : ''}>${o.check && html`<td><button type="button" class="cb ${o.check.has(o.id(r)) ? 'on' : ''}" aria-label="Select" data-do="check" data-v="${o.id(r)}">${o.check.has(o.id(r)) && icon('check')}</button></td>`}${cols.map((c) => html`<td class="${c.r ? 'r' : ''} cut">${c.v(r, k)}</td>`)}</tr>`)}</tbody></table>${rows.map((r, k) => {
+        : html`<div class="list ${o.cells ? 'cells' : ''}"><table><thead><tr>${o.check && html`<th style="width:30px"><button type="button" class="cb ${every(o, rows) ? 'on' : ''}" aria-label="Select all" data-do="checkAll">${every(o, rows) && icon('check')}</button></th>`}${cols.map((c) => html`<th class="${c.r ? 'r' : ''} ${c.sorted ? 'sorted' : ''}"><span>${c.sort ? html`<button type="button" data-do="sort" data-v="${c.sort}">${c.h}${c.sorted && icon(c.sorted === 'desc' ? 'arrow-down' : 'arrow-up')}</button>` : c.h}</span></th>`)}</tr></thead><tbody>${rows.map((r, k) => html`<tr class="${o.at !== undefined && o.at === o.id?.(r) ? 'sel' : ''}" ${o.href ? html`data-href="${o.href(r)}" tabindex="0"` : ''}>${o.check && html`<td><button type="button" class="cb ${o.check.has(o.id(r)) ? 'on' : ''}" aria-label="Select" data-do="check" data-v="${o.id(r)}">${o.check.has(o.id(r)) && icon('check')}</button></td>`}${cols.map((c) => html`<td class="${c.r ? 'r' : ''} cut">${c.v(r, k)}</td>`)}</tr>`)}</tbody></table>${rows.map((r, k) => {
               // The row is a link itself, and a link cannot hold another one.
               const flat = (h) => (o.href ? { [HTML]: out(h).replace(/<a\b[^>]*>/g, '<span>').replace(/<\/a>/g, '</span>') } : h);
               const at = (m) => cols.filter((c) => c.m === m).map((c) => html`<span>${flat((c.small || c.v)(r, k))}</span>`);
@@ -198,6 +211,7 @@ export const many = (n, one) => `${num(n)} ${one}${n === 1 ? '' : 's'}`;
 export const size = (n) => (n > 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n > 1e6 ? `${(n / 1e6).toFixed(1)} MB` : n > 1e3 ? `${Math.round(n / 1e3)} KB` : `${n || 0} B`);
 export const num = (n) => Number(n || 0).toLocaleString('en');
 
+const chip = (id, f) => html`<span class="chip" data-id="${id}"><a href="/files/${encodeURIComponent(id)}" target="_blank" rel="noopener">${/^image\/(?!svg)/.test(f?.mime) ? html`<img src="/files/${encodeURIComponent(id)}" alt="">` : icon('file')}<span class="cut">${f?.name || id}</span></a>${ib('x', `Remove ${f?.name || id}`, { do: 'unfile', v: id })}</span>`;
 /* forms: { name, label, type, value, options, ph, required } */
 export const input = (f) => {
     const v = f.value ?? '';
@@ -211,9 +225,11 @@ export const input = (f) => {
             : f.type === 'many'
               ? html`<span class="many">${f.options.map((o) => html`<label><input type="checkbox" data-many="${f.name}" value="${o}" ${v.includes(o) ? html`checked` : ''}><span>${o}</span></label>`)}</span>`
             : f.type === 'area'
-              ? html`<textarea class="in" name="${f.name}" placeholder="${f.ph}" rows="${f.rows || 4}" spellcheck="false">${v}</textarea>`
-              : html`<span class="in"><input name="${f.name}" type="${f.type || 'text'}" value="${v}" placeholder="${f.ph}" autocomplete="${f.auto || 'off'}" ${f.to ? html`data-to="${f.to}" list="to-${f.name}"` : ''} ${f.step ? html`step="${f.step}"` : ''}></span>${f.to && html`<datalist id="to-${f.name}"></datalist><span class="faint about">${f.about}</span>`}${f.up && html`<input type="file" multiple data-up="${f.name}" aria-label="Upload to ${f.label}">`}`;
-    const tagName = f.type === 'many' ? 'div' : 'label';
+              ? html`<textarea class="in" name="${f.name}" placeholder="${f.ph}" rows="${f.rows || 4}" spellcheck="false">\n${v}</textarea>`
+            : f.type === 'files'
+              ? html`<input type="hidden" name="${f.name}" value="${v}"><span class="chips" data-files="${f.name}">${v.split(', ').filter(Boolean).map((id) => chip(id, f.files?.get(id)))}</span><input type="file" multiple data-up="${f.name}" aria-label="Upload to ${f.label}">`
+              : html`<span class="in"><input name="${f.name}" type="${f.type || 'text'}" value="${v}" placeholder="${f.ph}" autocomplete="${f.auto || 'off'}" ${f.to ? html`data-to="${f.to}" list="to-${f.name}"` : ''} ${f.step ? html`step="${f.step}"` : ''}></span>${f.to && html`<datalist id="to-${f.name}"></datalist><span class="faint about">${f.about}</span>`}`;
+    const tagName = ['many', 'files'].includes(f.type) ? 'div' : 'label';
     return html`<${html([tagName])} class="field" ${f.when ? html`data-when="${f.when}"` : ''}><span>${f.label}</span>${box}<span class="bad" data-bad="${f.name}"></span></${html([tagName])}>`;
 };
 /** Shows a field with `when: 'name=value'` only next to that choice. A disabled input is not sent. */
@@ -259,6 +275,7 @@ export function ask(title, fields, ok, send, o = {}) {
             e.stopPropagation();
             const b = e.target.querySelector('.btn.p');
             b.disabled = true;
+            complain(e.target, {});
             try {
                 result = (await send(read(e.target))) ?? true;
                 d.close();
@@ -343,7 +360,7 @@ const NAV = [
     ['files', 'Files', 'folder', [['', [['files', 'All files', 'folder']]]]],
     ['people', 'People', 'users', [['', [['people', 'Users', 'user'], ['access', 'Access', 'shield'], ['roles', 'Roles', 'users']]]]],
     ['traffic', 'Analytics', 'chart-no-axes-column', [['', [['traffic', 'Traffic', 'globe'], ['funnel', 'Funnels', 'funnel'], ['retention', 'Retention', 'repeat']]]]],
-    ['templates', 'Mail', 'mail', [['', [['templates', 'Templates', 'layout-template'], ['inbox', 'Sent', 'send']]]]],
+    ['templates', 'Mail', 'mail', [['', [['templates', 'Templates', 'layout-template'], ['inbox', 'Sent', 'send'], ['stops', 'Blocked', 'ban']]]]],
     ['functions', 'Functions', 'zap', [['', [['functions', 'All functions', 'zap'], ['jobs', 'Queue', 'list'], ['webhooks', 'Webhooks', 'webhook'], ['flags', 'Flags', 'flag'], ['secrets', 'Secrets', 'lock']]]]],
     ['ask', 'AI', 'sparkles', [['', [['ask', 'Ask', 'message-circle']]]]],
     ['logs', 'Logs', 'scroll-text', [['', [['logs', 'Requests', 'arrow-down-up'], ['live', 'Live events', 'radio'], ['audit', 'Audit', 'eye']]]]],
@@ -356,7 +373,7 @@ const PANEL = [
     ['audit', 'Audit', 'eye', [['', [['audit', 'Audit', 'eye'], ['logs', 'Requests', 'arrow-down-up']]]]],
     ['settings', 'Settings', 'settings', [['', [['settings', 'Panel', 'settings'], ['backups', 'Backups', 'archive'], ['account', 'My account', 'user']]]]],
 ];
-const NEED = { inbox: 'developer', secrets: 'developer', sql: 'developer', ask: 'developer' };
+const NEED = { inbox: 'developer', stops: 'developer', secrets: 'developer', sql: 'developer', ask: 'developer' };
 const alone = (n) => inside(n).flatMap(([, l]) => l).length < 2;
 const nav = () => (project.panel ? PANEL : NAV).filter((n) => !n[3] || inside(n)[0][1].length);
 const dataNav = () => [
@@ -370,27 +387,62 @@ let turn = 0;
 
 function place() {
     const [path, q = ''] = location.hash.slice(1).split('?');
-    const parts = path.split('/').map(decodeURIComponent);
+    const parts = path.split('/').map((x) => {
+        try {
+            return decodeURIComponent(x);
+        } catch {
+            return x;
+        }
+    });
     return { key: parts[0] || nav()[0][0], parts: parts.slice(1), q: Object.fromEntries(new URLSearchParams(q)), path: path || nav()[0][0] };
 }
 let sent;
 export const go = (hash) => {
     // The answer to a form came after its reader had left.
     if (sent !== undefined && sent !== location.hash) return;
-    if (location.hash === `#${hash}`) draw();
-    else location.hash = hash;
+    cur.dirty = false;
+    visit(hash);
 };
+const visit = (hash) => (location.hash === `#${hash}` ? draw() : (location.hash = hash));
 /** Changes the query of the address and keeps the rest. */
 export const turnTo = (q) => {
     const p = place();
-    go(p.path + query({ ...p.q, ...q }));
+    visit(p.path + query({ ...p.q, ...q }));
 };
 const links = (n, at) => inside(n).map(([h, items]) => html`${h && html`<h3>${h}</h3>`}${items.map(([k, l, ic, c]) => html`<a class="it ${at === k ? 'on' : ''}" href="#${k}">${icon(ic)}<span>${l}</span>${c !== undefined && html`<em>${num(c)}</em>`}</a>`)}`);
 
-export async function draw() {
+const absent = () => ({ title: 'Not found', main: none('No such page') });
+const editForm = () => document.querySelector('#sheet .form[data-form]');
+/** What was typed and not saved survives drawing the same page again. */
+function typed() {
+    const f = editForm();
+    if (!cur.dirty || !f) return () => {};
+    const was = read(f);
+    if (cur.only) for (const k of Object.keys(was)) if (!cur.only.includes(k)) delete was[k];
+    const chips = [...f.querySelectorAll('[data-files]')].filter((x) => x.dataset.files in was).map((x) => [x.dataset.files, x.innerHTML]);
+    return () => {
+        const g = editForm();
+        if (!g) return;
+        for (const [k, v] of Object.entries(was)) if (g.elements[k] && !(v instanceof File)) g.elements[k].value = v;
+        for (const s of g.querySelectorAll('.sw[data-name]')) if (s.dataset.name in was) s.setAttribute('aria-checked', was[s.dataset.name] === true);
+        for (const x of g.querySelectorAll('[data-many]')) if (x.dataset.many in was) x.checked = was[x.dataset.many].split(', ').includes(x.value);
+        for (const [k, h] of chips) if (g.querySelector(`[data-files="${CSS.escape(k)}"]`)) g.querySelector(`[data-files="${CSS.escape(k)}"]`).innerHTML = h;
+        cur.dirty = true;
+    };
+}
+/** Draws the page again and puts back only these fields: the others may have been changed by somebody else. */
+export const redrawWith = (names) => {
+    cur.dirty = true;
+    cur.only = names;
+    return draw();
+};
+let opened;
+export async function draw(moved) {
+    // The answer to a form came after its reader had left.
+    if (!moved && sent !== undefined && sent !== location.hash) return;
     const mine = ++turn;
     const p = place();
-    const f = screens[p.key] || screens[nav()[0][0]];
+    const f = screens[p.key] || absent;
     document.body.classList.add('loading');
     let s;
     try {
@@ -404,7 +456,8 @@ export async function draw() {
     const same = cur.path === p.path;
     const scroll = same ? document.querySelector('.main')?.scrollTop : 0;
     s.on = { again: draw, ...s.on };
-    cur = { ...s, path: p.path };
+    const refill = same ? typed() : () => {};
+    cur = { ...s, path: p.path, hash: location.hash };
     const at = s.at || p.path;
     const own = nav().find((n) => inside(n).some(([, l]) => l.some((x) => x[0] === at))) || nav().find((n) => n[0] === s.sec) || nav()[0];
     const waiting = project.pending ? project.pending.migration.match(/^\[\[/gm)?.length || 0 : 0;
@@ -422,6 +475,11 @@ ${s.note}${s.bar && html`<div class="bar">${s.bar}</div>`}<div class="split"><di
     if (scroll) document.querySelector('.main').scrollTop = scroll;
     cur.own = own;
     cur.links = links(own, at);
+    refill();
+    if (!same && p.parts.at(-1) === 'new' && innerWidth > 760) editForm()?.querySelector('input,textarea,select')?.focus();
+    if (opened === 'side') document.querySelector('.side')?.querySelector('input,select,textarea,.tabs a')?.focus();
+    else if (opened) [...document.querySelectorAll('tr[data-href]')].find((r) => r.dataset.href === opened)?.focus();
+    opened = undefined;
     s.ready?.();
 }
 
@@ -434,7 +492,13 @@ const shellActs = {
     menu: () => show(project.name, html`<button class="it" data-do="find">${icon('search')}<span>Search</span></button>${nav().map((n) => html`<a class="it" href="#${n[0] === 'data' ? 'tables' : n[0]}">${icon(n[2])}<span>${n[1]}</span></a>`)}<button class="it" data-do="theme">${icon('moon')}<span>Theme</span></button>`),
     more: () => show('Actions', html`<div class="end" style="flex-direction:column;border:0">${cur.acts.filter(Boolean)}</div>`),
     find,
-    flip: (el) => el.setAttribute('aria-checked', el.getAttribute('aria-checked') !== 'true'),
+    flip: (el) => (el.setAttribute('aria-checked', el.getAttribute('aria-checked') !== 'true'), touched(el)),
+    unfile: (el) => {
+        const box = el.closest('form').elements[el.closest('[data-files]').dataset.files];
+        box.value = box.value.split(', ').filter((x) => x !== el.dataset.v).join(', ');
+        touched(el);
+        el.closest('.chip').remove();
+    },
     copy: (el) => copy(el.dataset.v),
 };
 function find() {
@@ -459,12 +523,15 @@ addEventListener('click', async (e) => {
         const f = cur.on?.[el.dataset.do] || shellActs[el.dataset.do];
         if (!f) return;
         if (el.tagName !== 'A') e.preventDefault();
+        if (el.dataset.busy) return;
+        el.dataset.busy = 1;
         try {
             await f(el, e);
         } catch (x) {
             if (!x.fields) console.error(x);
-            toast([x.message, ...Object.entries(x.fields || {}).map(([k, v]) => `${k} ${v}`)].join(', '), true);
+            toast([x.message, ...Object.entries(x.fields || {}).map(([k, v]) => `${k} ${v}`)].filter(Boolean).join(', '), true);
         }
+        delete el.dataset.busy;
         return;
     }
     const row = e.target.closest('tr[data-href]');
@@ -477,10 +544,14 @@ addEventListener('submit', async (e) => {
     const b = f.querySelector('.btn.p');
     if (b) b.disabled = true;
     sent = location.hash;
+    const at = cur;
+    const dirty = at.dirty;
+    at.dirty = false;
+    complain(f, {});
     try {
-        await cur.on[f.dataset.form](read(f), f);
-        complain(f, {});
+        await at.on[f.dataset.form](read(f), f);
     } catch (x) {
+        at.dirty = dirty;
         if (!x.fields) console.error(x);
         complain(f, x);
     }
@@ -495,19 +566,27 @@ async function upload(from) {
             d.append('file', file);
             const { data } = await api('POST', '/files', d);
             box.value = [box.value, ...data.map((x) => x.id)].filter(Boolean).join(', ');
+            from.closest('.field').querySelector('[data-files]').insertAdjacentHTML('beforeend', out(data.map((x) => chip(x.id, x))));
         }
+        touched(from);
         from.value = '';
     } catch (x) {
         complain(from.closest('form'), { fields: { [from.dataset.up]: x.message } });
     }
 }
+function touched(el) {
+    if (el.closest('#sheet .form[data-form]')) cur.dirty = true;
+}
+addEventListener('beforeunload', (e) => cur.dirty && e.preventDefault());
 addEventListener('change', (e) => {
+    touched(e.target);
     if (e.target.dataset?.up) upload(e.target);
     const n = e.target.dataset?.change;
     if (n) Promise.resolve(cur.on[n](e.target)).catch((x) => toast(x.message, true));
 });
 let looking;
 addEventListener('input', (e) => {
+    touched(e.target);
     const { to } = e.target.dataset;
     if (to) {
         const about = e.target.closest('.field').querySelector('.about');
@@ -527,11 +606,26 @@ addEventListener('keydown', (e) => {
         e.preventDefault();
         find();
     }
-    if (e.key === 'Escape' && cur.back && !document.querySelector('dialog[open]')) go(cur.back);
+    if (e.key === 'Enter' && e.target.matches('tr[data-href]')) {
+        opened = 'side';
+        location.hash = e.target.dataset.href;
+    }
+    if (e.key === 'Escape' && cur.back && !document.querySelector('dialog[open]')) {
+        opened = location.hash;
+        visit(cur.back);
+    }
 });
-addEventListener('hashchange', () => {
+addEventListener('hashchange', async () => {
     document.querySelectorAll('dialog').forEach((d) => d.close());
-    if (me.user) draw();
+    if (!me.user) return;
+    if (cur.dirty && location.hash !== cur.hash) {
+        const to = location.hash;
+        const left = await sure('Leave without saving', 'Leave', async () => {});
+        if (location.hash !== to) return;
+        if (!left) return history.replaceState(null, '', cur.hash || '#');
+        cur.dirty = false;
+    }
+    draw(true);
 });
 
 export function bare(body, on) {

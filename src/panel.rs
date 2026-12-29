@@ -268,6 +268,7 @@ pub async fn leave(app: &App) -> Result<()> {
     tx.query("delete from _identities where provider = 'panel'", &[]).await?;
     tx.query("delete from _state where key = 'panel'", &[]).await?;
     tx.commit().await?;
+    app.rights.send_replace(());
     Ok(())
 }
 
@@ -394,6 +395,7 @@ async fn obey(State(app): St, Body2(t): Body2<Token>) -> Out {
                 crate::app::audit_in(&mut tx, "panel", "panel.drop", &o.email, json!({})).await?;
             }
             tx.commit().await?;
+            app.rights.send_replace(());
             Ok(Json(json!({ "ok": true })))
         }
         _ => Err(Error::bad("the panel asks for something unknown")),

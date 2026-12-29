@@ -365,7 +365,7 @@ impl<'a> Compiler<'a, '_> {
             "auth" => return self.auth_path(p, env.filter && !self.bypass),
             "record" if env.record.is_some() => (env.record.clone().expect("checked"), &p[1..]),
             "next" if env.next.is_some() => (env.next.clone().expect("checked"), &p[1..]),
-            "next" if !env.filter => return Err("`next` exists only in the update rule".into()),
+            "next" if !env.filter => return Err("next exists only in the update rule".into()),
             "record" => return Err("`record` does not exist here".into()),
             _ if env.filter => (env.record.clone().ok_or("no record here")?, p),
             other => return Err(format!("unknown name {other}, use record.{other}")),
@@ -466,6 +466,11 @@ impl<'a> Compiler<'a, '_> {
         Ok((vec![sql], f, &p[2..]))
     }
 
+    /// Columns are `collate "C"`, where only Latin letters have a small form. SQLite gets its own `lower` in `geo::register`.
+    fn lower(&self, s: &str) -> String {
+        if self.pg() { format!("lower(({s}) collate \"und-x-icu\") collate \"C\"") } else { format!("lower({s})") }
+    }
+
     fn call(&mut self, n: &str, a: &[Expr], env: &Env<'a>, hint: Option<Ty>) -> Res<(String, Ty)> {
         let count = |k: usize| {
             if a.len() == k { Ok(()) } else { Err(format!("{n} takes {k} value{}", if k == 1 { "" } else { "s" })) }
@@ -519,7 +524,7 @@ impl<'a> Compiler<'a, '_> {
                 count(1)?;
                 let (s, t) = self.expr(&a[0], env, None)?;
                 match (n, t) {
-                    ("lower", Ty::Text) => Ok((format!("lower({s})"), Ty::Text)),
+                    ("lower", Ty::Text) => Ok((self.lower(&s), Ty::Text)),
                     ("length", Ty::Text) => Ok((format!("length({s})"), Ty::Int)),
                     ("length", Ty::List) if self.pg() => Ok((format!("jsonb_array_length({s})::int8"), Ty::Int)),
                     ("length", Ty::List) => Ok((format!("json_array_length({s})"), Ty::Int)),
@@ -535,7 +540,7 @@ impl<'a> Compiler<'a, '_> {
                 }
                 let find = if self.pg() { "strpos" } else { "instr" };
                 let end = if n == "contains" { "> 0" } else { "= 1" };
-                Ok((format!("({find}(lower({s}), lower({q})) {end})"), Ty::Bool))
+                Ok((format!("({find}({}, {}) {end})", self.lower(&s), self.lower(&q)), Ty::Bool))
             }
             "geo.distance" => {
                 count(2)?;

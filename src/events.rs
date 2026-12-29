@@ -114,7 +114,7 @@ async fn pass(app: &Arc<App>, mark: &mut (i64, i64)) -> Result<bool> {
     let Some(last) = list.last().map(|e| e.at) else { return Ok(false) };
     for e in &list {
         if e.action == "delete" {
-            let sql = "update _files set table_name = null, record_id = null, field = null where table_name = $1 and record_id = $2";
+            let sql = "update _files set table_name = null, record_id = null, field = null, created_at = 0 where table_name = $1 and record_id = $2";
             app.db.admin(sql, &[e.table.clone().into(), e.id.clone().into()]).await?;
         }
         crate::hooks::on_event(app, e).await?;
@@ -237,6 +237,7 @@ pub fn plain(schema: &Schema, table: &str, body: &Row, d: Dialect) -> Row {
                     crate::value::scaled(&v.text(), f.scale())
                         .map_or(Json::Null, |n| crate::value::unscaled(n, f.scale()).into())
                 }
+                (Dialect::Postgres, Kind::Json, Val::Text(_)) => body.get(&n).cloned().unwrap_or_default(),
                 (Dialect::Postgres, Kind::Datetime, Val::Text(s)) => {
                     crate::value::norm_time(s).map_or(Json::Null, Json::String)
                 }

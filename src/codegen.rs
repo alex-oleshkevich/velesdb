@@ -429,6 +429,7 @@ pub fn openapi(s: &Schema, name: &str, url: &str) -> Value {
             "parameters": id,
             "get": { "operationId": format!("get_{n}"), "tags": [n], "responses": row("200") },
             "patch": { "operationId": format!("update_{n}"), "tags": [n], "requestBody": body(&format!("{c}Update")), "responses": row("200") },
+            "put": { "operationId": format!("upsert_{n}"), "tags": [n], "requestBody": body(&format!("{c}Create")), "responses": row("200") },
             "delete": { "operationId": format!("delete_{n}"), "tags": [n], "responses": { "204": { "description": "Deleted" }, "default": err } },
         });
     }
@@ -447,6 +448,7 @@ pub fn by_name(s: &Schema, what: &str, name: &str, url: &str) -> Option<String> 
         "openapi" => serde_json::to_string_pretty(&openapi(s, name, url)).expect("plain data") + "\n",
         "seed" => serde_json::to_string_pretty(&seed(s, 5)).expect("plain data") + "\n",
         "schema" => s.to_toml(),
+        "function" => include_str!("../examples/function/src/lib.rs").into(),
         lang => structs(s, lang)?,
     })
 }

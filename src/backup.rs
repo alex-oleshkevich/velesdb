@@ -316,7 +316,7 @@ pub async fn restore(
     let m = manifest(store, name, key).await?;
     let secret = data.join("secret.key");
     ensure!(!secret.exists(), "{} already holds a project, give an empty folder", data.display());
-    std::fs::create_dir_all(data)?;
+    crate::app::private_dir(data)?;
     let raw: Vec<u8> =
         (0..m.secret.len() / 2).filter_map(|k| u8::from_str_radix(m.secret.get(k * 2..k * 2 + 2)?, 16).ok()).collect();
     ensure!(raw.len() == 32, "the backup holds a damaged secret");
@@ -351,7 +351,7 @@ async fn open_blob(store: &dyn BlobStore, sha: &str, key: &[u8; 32]) -> Result<V
 pub async fn check(store: &dyn BlobStore, name: &str, key: &[u8; 32], dir: &Path) -> Result<Manifest> {
     let m = manifest(store, name, key).await?;
     let tmp = Tmp(dir.join(format!("check-{}", crypto::hex(&crypto::random::<6>()))));
-    std::fs::create_dir_all(&tmp.0)?;
+    crate::app::private_dir(&tmp.0)?;
     let db = Db::open(tmp.0.join("check.db").to_str().context("the path is not text")?, &[0; 32]).await?;
     load(&db, store, name, key, &m).await?;
     for sha in &m.blobs {

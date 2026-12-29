@@ -1,8 +1,10 @@
 use crate::app::App;
+use crate::crypto;
 use crate::db::Who;
 use crate::error::{Error, Result};
 use crate::events::{Event, Listener, Said, after, last_mark};
 use crate::http::{Body2, Caller, St};
+use crate::schema::USERS;
 use crate::sql::{Auth, Dialect, alone};
 use crate::value::now_ms;
 use axum::extract::{Path, Query, State};
@@ -88,8 +90,15 @@ impl Drop for Seat {
     }
 }
 
-fn mark_text(m: (i64, i64)) -> String {
-    format!("{}-{}", m.0, m.1)
+/// Sealed: plain numbers would tell how much everybody else writes.
+fn mark_text(app: &App, m: (i64, i64)) -> String {
+    crypto::b64(&crypto::seal(&crypto::derive(&app.secret, "marks"), format!("{}-{}", m.0, m.1).as_bytes()))
+}
+
+fn mark_of(app: &App, text: &str) -> Option<(i64, i64)> {
+    let plain = crypto::open(&crypto::derive(&app.secret, "marks"), &crypto::unb64(text)?)?;
+    let (a, b) = std::str::from_utf8(&plain).ok()?.split_once('-')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
 }
 
 pub async fn events(
@@ -124,15 +133,13 @@ pub async fn events(
             return Err(Error::forbidden(format!("the channel {ch} is not open to you")));
         }
     }
-    let mark = h.get("last-event-id").and_then(|v| v.to_str().ok()).and_then(|v| {
-        let (a, b) = v.split_once('-')?;
-        Some((a.parse().ok()?, b.parse().ok()?))
-    });
+    let mark = h.get("last-event-id").and_then(|v| v.to_str().ok()).and_then(|v| mark_of(&app, v));
     let (tx, rx) = mpsc::channel(256);
     let from = match &c {
         Caller::Key { id, .. } => Opened::Key(id.clone()),
         Caller::Admin { session, .. } => Opened::Admin(session.id.clone()),
         Caller::Person { session, .. } => Opened::Person(session.id.clone()),
+        Caller::As { auth, session } => Opened::As { session: session.id.clone(), person: auth.id.clone() },
         Caller::Visitor(_) => Opened::Visitor,
     };
     let user = c.person().and_then(|p| p.id.clone());
@@ -155,6 +162,7 @@ enum Opened {
     Key(String),
     Person(String),
     Admin(String),
+    As { session: String, person: Option<String> },
 }
 
 struct Line {
@@ -171,8 +179,10 @@ type Feed<T> = tokio::sync::broadcast::Receiver<Arc<T>>;
 
 impl Line {
     async fn run(mut self, mut feed: Feed<Event>, mut said: Feed<Said>, resume: bool) {
-        let _seat = Seat::take(&self.app, self.channels.clone(), self.user.clone());
-        let hello = sse::Event::default().event("ready").id(mark_text(self.mark)).data("{}");
+        let present = if matches!(self.from, Opened::As { .. }) { vec![] } else { self.channels.clone() };
+        let _seat = Seat::take(&self.app, present, self.user.clone());
+        let mut rights = self.app.rights.subscribe();
+        let hello = sse::Event::default().event("ready").id(mark_text(&self.app, self.mark)).data("{}");
         if self.tx.send(hello).await.is_err() || (resume && self.catch_up().await.is_err()) {
             return;
         }
@@ -180,6 +190,13 @@ impl Line {
         loop {
             let ok = tokio::select! {
                 e = feed.recv() => match e {
+                    // The role of the person may have changed with their row.
+                    Ok(e) if e.table == USERS && self.user.as_ref() == Some(&e.id) => {
+                        match self.still_welcome().await {
+                            Ok(()) => self.give(&e).await,
+                            no => no,
+                        }
+                    }
                     Ok(e) => self.give(&e).await,
                     Err(RecvError::Lagged(_)) => self.catch_up().await,
                     Err(RecvError::Closed) => return,
@@ -193,6 +210,7 @@ impl Line {
                     _ => Ok(()),
                 },
                 _ = tick.tick() => self.still_welcome().await,
+                _ = rights.changed() => self.still_welcome().await,
                 () = self.tx.closed() => return,
             };
             if ok.is_err() {
@@ -208,7 +226,7 @@ impl Line {
         self.mark = e.at;
         for l in &self.list {
             if let Some(v) = l.see(&self.app, e).await? {
-                let out = sse::Event::default().event("change").id(mark_text(e.at)).data(v.to_string());
+                let out = sse::Event::default().event("change").id(mark_text(&self.app, e.at)).data(v.to_string());
                 self.tx.send(out).await.map_err(|_| Error::not_found())?;
             }
         }
@@ -242,14 +260,20 @@ impl Line {
                 let r = self.app.db.admin_read(sql, &[id.into(), now_ms().into()]).await?;
                 return if r.is_empty() { Err(Error::sign_in()) } else { Ok(()) };
             }
-            Opened::Person(id) | Opened::Admin(id) => id,
+            Opened::Person(id) | Opened::Admin(id) | Opened::As { session: id, .. } => id,
         };
         let sql = "select s.user_id, s.sudo_at, a.role from _sessions s left join _admins a on a.user_id = s.user_id where s.id = $1 and s.expires_at > $2";
         let r = self.app.db.admin_read(sql, &[id.into(), now_ms().into()]).await?.pop().ok_or_else(Error::sign_in)?;
         if matches!(self.from, Opened::Admin(_)) {
             return if r[2].opt().is_some() { Ok(()) } else { Err(Error::sign_in()) };
         }
-        let me = self.app.auth_of(&r[0].text(), r[1].int()).await?.ok_or_else(Error::sign_in)?;
+        let me = match &self.from {
+            Opened::As { .. } if r[2].opt().is_none() => return Err(Error::sign_in()),
+            Opened::As { person: None, .. } => return Ok(()),
+            Opened::As { person: Some(p), .. } => self.app.auth_of(p, 0).await?,
+            _ => self.app.auth_of(&r[0].text(), r[1].int()).await?,
+        };
+        let me = me.ok_or_else(Error::sign_in)?;
         for l in self.list.iter_mut().filter(|l| l.person.is_some()) {
             l.person = Some(me.clone());
         }
