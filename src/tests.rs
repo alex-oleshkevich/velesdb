@@ -1650,6 +1650,23 @@ both!(a_new_address_ends_what_the_old_one_opened, s, {
     assert_eq!(s.send("POST", "/auth/reset/confirm", As::Visitor, Some(b)).await.0, 410);
 });
 
+both!(a_new_address_ends_every_way_in, s, {
+    let (id, t) = s.person("eve", "user", "red").await;
+    turn_totp_on(&s, &t).await;
+    s.ok("PATCH", &format!("/admin/people/{id}"), As::Admin, Some(json!({ "email": "ann@x.de" }))).await;
+    let left =
+        format!("select count(*) from _accounts where user_id = '{id}' and (password is not null or totp is not null)");
+    assert_eq!(s.count(&left).await, 0);
+    s.ok("POST", "/auth/link", As::Visitor, Some(json!({ "email": "ann@x.de" }))).await;
+    let b = json!({ "token": token_in(&s.letter("ann@x.de", "link").await) });
+    let v = s.ok("POST", "/auth/link/confirm", As::Visitor, Some(b)).await;
+    assert!(v["token"].is_string(), "the factor of Eve asks nothing of Ann: {v}");
+
+    let owner = s.ok("GET", "/auth/me", As::Admin, None).await["user"]["id"].as_str().unwrap().to_string();
+    s.ok("PATCH", &format!("/admin/people/{owner}"), As::Admin, Some(json!({ "email": "new@x.de" }))).await;
+    assert_eq!(s.count("select count(*) from _accounts where password is not null").await, 1, "an owner still gets in");
+});
+
 both!(switched_off_ways_stay_shut, s, {
     s.person("ann", "user", "red").await;
     s.ok("POST", "/auth/reset", As::Visitor, Some(json!({ "email": "ann@x.de" }))).await;

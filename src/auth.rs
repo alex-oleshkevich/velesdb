@@ -506,7 +506,8 @@ pub async fn use_link(app: &App, p: Proof<'_>, c: &Client) -> Result<Entry> {
 }
 
 /// The first proof of an address drops every way in made before it: somebody else could have signed up with it.
-/// A second factor needs a proven address, see `may_harden`, so whoever has one is the real person already.
+/// A second factor needs a proven address, see `may_harden`, and goes when the address changes. So whoever has one is the
+/// real person already.
 pub async fn prove_email(app: &App, id: &str) -> Result<()> {
     if is_verified(app, id).await? {
         return Ok(());
@@ -541,13 +542,18 @@ pub async fn ask_verify(app: &App, id: &str, c: &Client) -> Result<()> {
 pub async fn drop_ways_in(app: &App, id: &str) -> Result<()> {
     let mut tx = app.db.write(Who::Admin).await?;
     tx.query("update \"users\" set \"verified\" = $1 where \"id\" = $2", &[true.into(), id.into()]).await?;
+    drop_ways_in_tx(&mut tx, id).await?;
+    tx.commit().await?;
+    app.rights.send_replace(());
+    Ok(())
+}
+
+pub async fn drop_ways_in_tx(tx: &mut crate::db::Tx, id: &str) -> Result<()> {
     tx.query("update _accounts set password = null, totp = null, recovery = '[]' where user_id = $1", &[id.into()])
         .await?;
     for t in ["_sessions", "_passkeys", "_identities"] {
         tx.query(&format!("delete from {t} where user_id = $1"), &[id.into()]).await?;
     }
-    tx.commit().await?;
-    app.rights.send_replace(());
     Ok(())
 }
 
