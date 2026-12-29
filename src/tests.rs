@@ -2355,14 +2355,14 @@ both!(limits_come_from_settings, s, {
     assert_eq!(set(json!({ "requests_table": ["visits:12"] })).await.0, 200);
     assert_eq!(hit(&s, "/api/visits", As::Token(&anna), 3).await, [200, 200, 429]);
     assert_eq!(hit(&s, "/api/v%69sits", As::Token(&anna), 1).await, [429], "the same table spelled another way");
-    let step = json!([{ "do": "delete", "table": "visits", "id": uuid::Uuid::now_v7() }]);
+    let step = json!([{ "do": "delete", "table": "visits", "id": uuid::Uuid::now_v7().to_string() }]);
     assert_eq!(s.send("POST", "/api/batch", As::Token(&anna), Some(step)).await.0, 429);
     assert_eq!(hit(&s, "/api/customers", As::Token(&anna), 1).await, [200], "another table");
     assert_eq!(hit(&s, "/api/visits", As::Token(&bob), 1).await, [200], "another person");
     assert_eq!(hit(&s, "/api/visits", As::Admin, 4).await, [200; 4], "the studio");
 
     let mut n = (*s.app.schema()).clone();
-    let photos = n.tables.shift_remove("photos").unwrap();
+    let photos = n.tables.remove("photos").unwrap();
     n.tables.insert("pictures".into(), photos);
     let rename = json!({ "schema": n, "rename_table": [{ "from": "photos", "to": "pictures" }] });
     assert_eq!(
