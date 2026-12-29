@@ -216,6 +216,7 @@ pub async fn leave(app: &App) -> Result<()> {
     tx.query("delete from _identities where provider = 'panel'", &[]).await?;
     tx.query("delete from _state where key = 'panel'", &[]).await?;
     tx.commit().await?;
+    app.rights.send_replace(());
     Ok(())
 }
 
@@ -342,6 +343,7 @@ async fn obey(State(app): St, Body2(t): Body2<Token>) -> Out {
                 crate::app::audit_in(&mut tx, "panel", "panel.drop", &o.email, json!({})).await?;
             }
             tx.commit().await?;
+            app.rights.send_replace(());
             Ok(Json(json!({ "ok": true })))
         }
         _ => Err(Error::bad("the panel asks for something unknown")),
@@ -573,7 +575,7 @@ async fn add(State(app): St, c: Caller, Body2(n): Body2<New>) -> Out {
 
 /// Makes the database and tells it its name and the key of the panel, before the first start.
 async fn prepare(dir: &File, name: &str, url: &str, database: Option<&str>) -> anyhow::Result<String> {
-    std::fs::create_dir_all(dir)?;
+    crate::app::private_dir(dir)?;
     let config = Config {
         database: database.map_or_else(|| dir.join("velesdb.db").to_string_lossy().into_owned(), str::to_string),
         data: dir.into(),
@@ -605,6 +607,7 @@ async fn open(State(app): St, c: Caller, Path(id): Path<String>) -> Out {
 
 async fn act(State(app): St, c: Caller, Path((id, act)): Path<(String, String)>) -> Result<StatusCode> {
     let who = crate::admin::careful(&c, "developer")?;
+    panel(&app)?;
     let i = find(&app, &id).await?;
     let Some(port) = i.port else { return Err(Error::bad("this instance runs on its own")) };
     if !["start", "stop", "restart"].contains(&act.as_str()) {
@@ -632,9 +635,10 @@ async fn act(State(app): St, c: Caller, Path((id, act)): Path<(String, String)>)
 /// Data is never deleted here: the folder moves aside and a person clears it by hand.
 async fn remove(State(app): St, c: Caller, Path(id): Path<String>) -> Out {
     let who = crate::admin::careful(&c, "owner")?;
-    let i = find(&app, &id).await?;
     let p = panel(&app)?;
-    app.db.admin("delete from _instances where id = $1", &[id.into()]).await?;
+    let i = find(&app, &id).await?;
+    // Not wanted first, or the watch would start it again. The row goes last: without it nobody would find what is left.
+    app.db.admin("update _instances set wanted = 0 where id = $1", &[id.clone().into()]).await?;
     let mut kept = None;
     if i.port.is_some() {
         let (host, dir) = (p.host.clone(), p.folder.join(&i.name));
@@ -647,6 +651,7 @@ async fn remove(State(app): St, c: Caller, Path(id): Path<String>) -> Out {
         .await
         .map_err(Error::internal)??;
     }
+    app.db.admin("delete from _instances where id = $1", &[id.into()]).await?;
     app.audit(&who.user, "instance.remove", &i.name, json!({ "kept": kept })).await?;
     Ok(Json(json!({ "kept": kept })))
 }

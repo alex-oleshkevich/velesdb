@@ -92,10 +92,11 @@ impl BlobStore for Disk {
             let path = self.0.join(key);
             tokio::task::spawn_blocking(move || {
                 use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
                 let dir = path.parent().context("a key has a folder")?;
-                std::fs::create_dir_all(dir)?;
+                crate::app::private_dir(dir)?;
                 let part = path.with_extension(format!("part{}", crypto::hex(&crypto::random::<6>())));
-                let mut f = std::fs::File::create_new(&part)?;
+                let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&part)?;
                 f.write_all(&body)?;
                 f.sync_all()?;
                 // A hard link fails when the name is taken, a rename would replace it.

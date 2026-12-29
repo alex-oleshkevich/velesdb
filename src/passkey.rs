@@ -107,6 +107,7 @@ pub async fn add_options(State(app): St, c: Caller) -> Result<Json<Value>> {
     if !app.settings().passkey {
         return Err(Error::forbidden("passkeys are off"));
     }
+    auth::may_harden(&app, &s.user).await?;
     let known = app.db.admin_read("select id from _passkeys where user_id = $1", &[s.user.clone().into()]).await?;
     let known: Vec<Value> = known.iter().map(|r| json!({ "type": "public-key", "id": r[0].text() })).collect();
     let name = me.user.get("email").and_then(Value::as_str).unwrap_or(&s.user);
@@ -184,7 +185,7 @@ pub async fn remove(State(app): St, c: Caller, Path(id): Path<String>) -> Result
 }
 
 pub async fn options(State(app): St, c: Client) -> Result<Json<Value>> {
-    app.limit(format!("passkey {}", c.ip), 30.0, 60_000.0)?;
+    app.limit(format!("passkey {}", c.net()), 30.0, 60_000.0)?;
     Ok(Json(json!({
         "challenge": challenge(&app, "passkey", None).await?, "rpId": host(&app),
         "userVerification": "preferred", "timeout": 300_000,
@@ -207,6 +208,10 @@ pub struct Asserted {
 
 /// Signs in, gives the second factor, or proves again who sits there.
 pub async fn sign_in(State(app): St, caller: Caller, c: Client, Body2(a): Body2<Asserted>) -> Result<Response> {
+    // As a second factor and as a proof a key that exists goes on working, or nobody could remove it.
+    if !app.settings().passkey && !a.sudo && a.mfa.is_empty() {
+        return Err(Error::forbidden("passkeys are off"));
+    }
     let part = |v: &str| unb64(v).ok_or_else(|| bad("the answer cannot be read"));
     let (client, data) = (part(&a.client_data)?, part(&a.auth_data)?);
     let q = client_data(&client, "webauthn.get", &origins(&app))?;

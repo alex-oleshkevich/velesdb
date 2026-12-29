@@ -729,7 +729,9 @@ async fn migration(c: MigrationCmd, out: &Output) -> Result<()> {
         }
         MigrationCmd::Undo => {
             let s = Server::saved()?;
-            let r = s.call("POST", "/admin/migrations/undo", Some(json!({}))).await?;
+            let list = s.call("GET", "/admin/migrations", None).await?;
+            let last = list["data"][0]["name"].as_str().context("nothing to undo")?;
+            let r = s.call("POST", "/admin/migrations/undo", Some(json!({ "name": last }))).await?;
             let name = r["name"].as_str().context("the server gave no name")?;
             // Without it the folder still thinks the undone step is there.
             if Path::new("migrations").is_dir() {
@@ -903,7 +905,7 @@ async fn backups(c: BackupCmd, out: &Output, no_input: bool) -> Result<()> {
 }
 
 /// Rows of a CSV with quotes, `""` inside them and line breaks in cells.
-fn csv(src: &str) -> Vec<Vec<String>> {
+fn csv(src: &str, separator: char) -> Vec<Vec<String>> {
     let (mut rows, mut row, mut cell, mut quoted) = (Vec::new(), Vec::new(), String::new(), false);
     let mut it = src.trim_start_matches('\u{feff}').chars().peekable();
     while let Some(c) = it.next() {
@@ -914,7 +916,7 @@ fn csv(src: &str) -> Vec<Vec<String>> {
             }
             '"' if quoted => quoted = false,
             '"' if cell.is_empty() => quoted = true,
-            ',' if !quoted => row.push(std::mem::take(&mut cell)),
+            c if c == separator && !quoted => row.push(std::mem::take(&mut cell)),
             '\n' if !quoted => {
                 row.push(std::mem::take(&mut cell).trim_end_matches('\r').to_string());
                 rows.push(std::mem::take(&mut row));
@@ -930,11 +932,32 @@ fn csv(src: &str) -> Vec<Vec<String>> {
     rows
 }
 
-fn typed(kind: Option<crate::schema::Kind>, s: &str) -> Value {
+/// Excel in most of Europe writes `;` between cells and a comma in numbers.
+fn separator(src: &str) -> char {
+    let head = src.lines().next().unwrap_or("");
+    let count = |c: char| head.split('"').step_by(2).map(|p| p.matches(c).count()).sum::<usize>();
+    [';', '\t', ','].into_iter().max_by_key(|c| count(*c)).unwrap_or(',')
+}
+
+fn typed(kind: Option<crate::schema::Kind>, s: &str, comma: bool) -> Value {
     use crate::schema::Kind;
+    // The export of the studio marks texts that a spreadsheet would run.
+    let s = s.strip_prefix('\'').filter(|r| r.trim_start_matches('\'').starts_with(['=', '+', '-', '@'])).unwrap_or(s);
+    let numeric = matches!(kind, Some(Kind::Int | Kind::Float | Kind::Decimal));
+    let number = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || "-., ".contains(c));
+    let plain = s.replace(['.', ' '], "").replace(',', ".");
+    let s = if comma && numeric && s.contains(',') && number(s) { &plain } else { s };
     match kind {
         _ if s.is_empty() => Value::Null,
-        Some(Kind::Int | Kind::Float | Kind::Bool | Kind::Json | Kind::Choices | Kind::Files | Kind::Point) => {
+        Some(Kind::Point) if !s.starts_with(['[', '{']) => {
+            let pair: Vec<f64> = s.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+            if let [lat, lon] = pair[..] { json!([lon, lat]) } else { s.into() }
+        }
+        Some(Kind::Choices | Kind::Files) if !s.starts_with('[') => {
+            s.split([',', ';']).map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().into()
+        }
+        Some(Kind::Bool) => serde_json::from_str(&s.to_lowercase()).unwrap_or_else(|_| s.into()),
+        Some(Kind::Int | Kind::Float | Kind::Json | Kind::Choices | Kind::Files | Kind::Point) => {
             serde_json::from_str(s).unwrap_or_else(|_| s.into())
         }
         _ => s.into(),
@@ -974,14 +997,15 @@ async fn database(c: DbCmd, out: &Output) -> Result<()> {
                 let v = s.call("GET", "/admin/schema", None).await?;
                 let schema = Schema::from_toml(v["toml"].as_str().unwrap_or(""))?;
                 let table = schema.tables.get(&t).with_context(|| format!("no table {t}"))?;
-                let mut rows = csv(&src).into_iter();
+                let separator = separator(&src);
+                let mut rows = csv(&src, separator).into_iter();
                 let names = rows.next().context("the file is empty")?;
                 rows.map(|r| {
                     Value::Object(
                         names
                             .iter()
                             .zip(r)
-                            .map(|(n, c)| (n.clone(), typed(table.field(n).map(|f| f.kind), &c)))
+                            .map(|(n, c)| (n.clone(), typed(table.field(n).map(|f| f.kind), &c, separator != ',')))
                             .collect(),
                     )
                 })
@@ -993,15 +1017,20 @@ async fn database(c: DbCmd, out: &Output) -> Result<()> {
 }
 
 async fn import(s: &Server, t: &str, rows: Vec<Value>, skip_bad: bool) -> Result<()> {
-    let mut saved = 0;
-    for part in rows.chunks(500) {
-        let v =
-            s.call("POST", &format!("/admin/import/{t}"), Some(json!({ "rows": part, "skip_bad": skip_bad }))).await?;
-        saved += v["saved"].as_i64().unwrap_or(0);
-        for e in v["errors"].as_array().into_iter().flatten() {
-            eprintln!("row {}: {} {}", e["row"], e["message"].as_str().unwrap_or(""), e["fields"]);
+    let (mut saved, mut bad) = (0, 0);
+    // All rows are tried before the first is saved: a file is not left half in the table.
+    for check in [true, false] {
+        for (k, part) in rows.chunks(500).enumerate() {
+            let b = json!({ "rows": part, "skip_bad": skip_bad, "check": check });
+            let v = s.call("POST", &format!("/admin/import/{t}"), Some(b)).await?;
+            saved += v["saved"].as_i64().unwrap_or(0);
+            for e in v["errors"].as_array().into_iter().flatten().filter(|_| check) {
+                bad += 1;
+                let row = k as i64 * 500 + e["row"].as_i64().unwrap_or(0);
+                eprintln!("row {row}: {} {}", e["message"].as_str().unwrap_or(""), e["fields"]);
+            }
         }
-        ensure!(skip_bad || v["errors"] == json!([]), "{t}: {saved} rows saved, stopped at bad ones");
+        ensure!(skip_bad || bad == 0, "{t}: nothing is saved, {bad} bad rows");
     }
     eprintln!("{t}: {saved} rows");
     Ok(())
@@ -1035,11 +1064,12 @@ fn generate(what: &str, out: Option<PathBuf>, check: bool, schema: &Path) -> Res
     Ok(())
 }
 
-pub const SKILL: [(&str, &str); 4] = [
+pub const SKILL: [(&str, &str); 5] = [
     ("SKILL.md", include_str!("../skill/SKILL.md")),
     ("references/rules.md", include_str!("../skill/references/rules.md")),
     ("references/migrations.md", include_str!("../skill/references/migrations.md")),
     ("references/api.md", include_str!("../skill/references/api.md")),
+    ("references/functions.md", include_str!("../skill/references/functions.md")),
 ];
 
 fn skill() -> Result<()> {
@@ -1064,8 +1094,23 @@ mod unit {
 
     #[test]
     fn csv_with_quotes_and_breaks() {
-        let r = csv("\u{feff}a,b\r\n\"x, \"\"y\"\"\",\"1\n2\"\r\n,z");
+        let r = csv("\u{feff}a,b\r\n\"x, \"\"y\"\"\",\"1\n2\"\r\n,z", ',');
         assert_eq!(r, [vec!["a", "b"], vec!["x, \"y\"", "1\n2"], vec!["", "z"]]);
+    }
+
+    #[test]
+    fn a_file_of_a_european_excel() {
+        use crate::schema::Kind;
+        let src = "name;\"a,b,c\";price\nx;;1.234,50\n";
+        assert_eq!((separator(src), separator("a,b\n1;2;3"), separator("one")), (';', ',', ','));
+        let cell = |k, s| typed(Some(k), s, true);
+        assert_eq!(cell(Kind::Decimal, "1.234,50"), json!("1234.50"));
+        assert_eq!(cell(Kind::Float, "-0,5"), json!(-0.5));
+        assert_eq!(cell(Kind::Int, "12"), json!(12));
+        assert_eq!(cell(Kind::Point, "52.5, 13.4"), json!([13.4, 52.5]));
+        assert_eq!(cell(Kind::Choices, "a; b"), json!(["a", "b"]));
+        assert_eq!(cell(Kind::Bool, "TRUE"), json!(true));
+        assert_eq!(cell(Kind::Text, "'=1+1"), json!("=1+1"));
     }
 
     #[test]

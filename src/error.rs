@@ -76,6 +76,7 @@ impl From<DbError> for Error {
             },
             DbError::Link => Error::conflict("link", e.to_string()),
             DbError::Denied => Error::forbidden("the rules do not allow this"),
+            DbError::Bad(_) => Error::bad(e.to_string()),
             DbError::Timeout => Error::new(StatusCode::REQUEST_TIMEOUT, "timeout", e.to_string()),
             DbError::Other(m) => Error::internal(m),
         }

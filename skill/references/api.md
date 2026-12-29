@@ -11,8 +11,23 @@
 | `PATCH`, `DELETE /api/{table}?filter=` | up to 1000 rows |
 | `GET /api/{table}/group?by=status&show=count,sum(price)` | totals; `day(x)`, `week(x)`, `month(x)` |
 | `POST /api/batch` | `[{"do":"create","table":"visits","row":{}}]`, all or nothing |
-| `GET /events?sub=[{"table":"visits"}]` | changes as they happen |
+| `GET /events?sub=[{"table":"visits"}]` | changes as they happen; the stream ends when the caller loses the right to it |
 
 A server key does only what its `can` list says: `visits:read`, `visits:write`, `visits:*`, `{function}:call`, `{saved query}:query`, `channels:read`, `channels:write`, `files:write`. A linked table in `select` or `filter` needs its own `:read`.
 
-`Idempotency-Key` makes a repeat safe. Errors: `{"error":{"code","message","fields"}}`. `403` means the rule refuses, `404` means the row is not there or not visible.
+`Idempotency-Key` makes a repeat safe. Errors: `{"error":{"code","message","fields"}}`. `403` means the rule refuses, `404` means the row is not there or not visible. A link to a row the caller cannot read is refused like a link to no row; links to `users` are not checked.
+
+The rights of the studio team need the header `x-velesdb-admin: 1`. Without it an owner is an ordinary person and the rules apply.
+
+## Accounts
+
+| Request | Does |
+|---|---|
+| `POST /auth/sign-up`, `/auth/sign-in` | `{"email","password"}` gives `{"token","user"}`, or `{"mfa","methods"}` when a second factor is on |
+| `POST /auth/mfa` | `{"mfa","code"}` |
+| `POST /auth/link`, `/auth/link/confirm` | a letter; then `{"token"}` or `{"email","code"}` |
+| `POST /auth/reset`, `/auth/reset/confirm` | a letter; then the same with `password` |
+| `POST /auth/verify` | `{"token"}` confirms the address; without a token sends the letter again |
+| `GET`, `PATCH`, `DELETE /auth/me` | the own account; deleting it needs a fresh proof from `POST /auth/sudo` |
+
+Letters to people outside the studio team lead to `{app_url}/auth/{link,verify,reset}?token=…`: the app needs these three pages, each sends the token on. `app_url` is in the settings; while it is empty the server shows its own pages. An authenticator app or a passkey can be added only when the address is confirmed.

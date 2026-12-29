@@ -609,6 +609,19 @@ impl<'a> Scope<'a> {
             return Err(Error::invalid(errors));
         }
         if self.person.is_some() {
+            for (n, v) in &out {
+                let Some(to) = t.fields.get(n).and_then(|f| f.to.as_deref()).filter(|to| *to != USERS) else {
+                    continue;
+                };
+                let new = v.as_str().filter(|_| old.and_then(|o| o.get(n)) != Some(v));
+                let hides = self.table(to)?.rules.read.is_some();
+                // Answers as for a row that is not there: a link would tell that it is, and keep its owner from deleting it.
+                if let Some(id) = new.filter(|_| hides)
+                    && self.get_in(tx, to, id, Some("id")).await?.is_none()
+                {
+                    return Err(crate::db::DbError::Link.into());
+                }
+            }
             let merged: Row = old.cloned().into_iter().flatten().chain(out.clone()).collect();
             for n in body.keys() {
                 if let Some(rule) = t.fields.get(n).and_then(|f| f.write.as_ref())
@@ -699,6 +712,13 @@ impl<'a> Scope<'a> {
         let t = self.table(table)?;
         self.shield(tx, table, id).await?;
         let whole = Scope { person: None, ..*self };
+        // Both checks below read the row, so nobody may change it until this transaction ends. SQLite has one writer.
+        if tx.dialect() == Dialect::Postgres
+            && (self.person.is_none() || (t.rules.read.is_some() && t.rules.update.is_some()))
+        {
+            let sql = format!("select 1 from {} where \"id\" = $1 for update", ident(table));
+            tx.query(&sql, &[id.into()]).await?;
+        }
         let seen = self.get_in(tx, table, id, None).await?.ok_or_else(Error::not_found)?;
         if self.person.is_some() && t.rules.update.is_none() {
             return Err(Error::forbidden(format!("{table} has no update rule, so only a server key can change rows")));
@@ -719,6 +739,10 @@ impl<'a> Scope<'a> {
         }
         if row.is_empty() {
             return self.get_in(tx, table, id, None).await?.ok_or_else(Error::not_found);
+        }
+        let moved = table == USERS && row.get("email").is_some_and(|e| old.get("email") != Some(e));
+        if moved && !row.contains_key("verified") {
+            row.insert("verified".into(), false.into());
         }
         row.insert("updated_at".into(), iso(now_ms()).into());
         if self.person.is_some() && self.db.dialect() == Dialect::Sqlite {
@@ -743,6 +767,12 @@ impl<'a> Scope<'a> {
             return Err(Error::forbidden("the update rule does not allow this"));
         }
         crate::files::claim(tx, t, table, id, &row, self.person).await?;
+        if moved {
+            // Letters and sessions of the old address must not open the account any more.
+            for t in ["_codes", "_sessions"] {
+                tx.query(&format!("delete from {t} where user_id = $1"), &[id.into()]).await?;
+            }
+        }
         if self.reach(table).is_err() {
             return Ok(Row::from_iter([("id".to_string(), id.into())]));
         }
@@ -765,9 +795,12 @@ impl<'a> Scope<'a> {
             }
         }
         self.shield(tx, table, id).await?;
-        if table == USERS {
+        let person = if table == USERS {
             crate::http::keep_an_owner(tx, id).await?;
-        }
+            Some(crate::privacy::Leaving::of(tx, id).await?)
+        } else {
+            None
+        };
         let mut params = Vec::new();
         let rule = self.rls(table, Action::Delete, &mut params)?.map(|r| format!(" and {r}")).unwrap_or_default();
         params.push(id.into());
@@ -776,7 +809,10 @@ impl<'a> Scope<'a> {
         match tx.query(&sql, &params).await?.is_empty() {
             true if self.person.is_some() => Err(Error::forbidden("the delete rule does not allow this")),
             true => Err(Error::not_found()),
-            false => Ok(()),
+            false => match person {
+                Some(p) => p.forget(tx).await,
+                None => Ok(()),
+            },
         }
     }
 
