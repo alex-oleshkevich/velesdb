@@ -2682,7 +2682,7 @@ both!(fields_check_and_fill_themselves, s, {
         let mut n = n.clone();
         n.tables.get_mut("visits").unwrap().fields.insert(k.into(), serde_json::from_value(f.clone()).unwrap());
         let (st, v) = s.send("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
-        assert!(st >= 400 && st < 500, "{f}: {st} {v}");
+        assert!((400..500).contains(&st), "{f}: {st} {v}");
     }
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
 
@@ -2754,6 +2754,8 @@ both!(fields_check_and_fill_themselves, s, {
     f.insert("level".into(), serde_json::from_value(level).unwrap());
     f["company"].check = Some("record.email != 'a@x.de'".into());
     assert_eq!(crate::access::unveils(&was, &n).as_deref(), Some("users.company.check"));
+    let r = &mut n.tables.get_mut("users").unwrap().rules;
+    (r.read, r.update) = (Some("record.id == auth.id".into()), Some("record.id == auth.id".into()));
     let r = &mut n.tables.get_mut("customers").unwrap().rules;
     (r.read, r.create) = (Some("auth.level == 'top'".into()), None);
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n, "reason": "test" }))).await;

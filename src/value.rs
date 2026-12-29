@@ -113,20 +113,19 @@ pub fn pattern(src: &str) -> Result<Pattern, String> {
         return Err("is up to 500 characters".into());
     }
     let limit = regex_automata::meta::Config::new().nfa_size_limit(Some(1 << 20));
-    let build = |src: &str| regex_automata::meta::Builder::new().configure(limit.clone()).build(src);
-    // Alone first: `a)|(b` would only fit inside the brackets.
-    let p = build(src).and_then(|_| build(&format!("^(?:{src})$"))).map_err(|e| {
-        e.syntax_error().map_or_else(
-            || "is too large".into(),
-            |e| {
+    let build = |src: &str| {
+        regex_automata::meta::Builder::new().configure(limit.clone()).build(src).map_err(|e| match e.syntax_error() {
+            Some(e) => {
                 let e = e.to_string();
-                format!(
-                    "is not a regular expression: {}",
-                    e.lines().last().unwrap_or_default().trim_start_matches("error: ")
-                )
-            },
-        )
-    })?;
+                let last = e.lines().last().unwrap_or_default().trim_start_matches("error: ");
+                format!("is not a regular expression: {last}")
+            }
+            None => "is too large".to_string(),
+        })
+    };
+    // Alone first: `a)|(b` would only fit inside the brackets.
+    build(src)?;
+    let p = build(&format!("^(?:{src})$"))?;
     if known.len() > 1000 {
         known.clear();
     }
