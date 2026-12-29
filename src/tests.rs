@@ -1953,12 +1953,30 @@ async fn others_on_the_machine_read_nothing() {
 }
 
 both!(sign_up_does_not_tell_who_is_here, s, {
-    s.person("ann", "user", "red").await;
+    let (ann, _) = s.person("ann", "user", "red").await;
     s.ok("PATCH", "/admin/settings", As::Admin, Some(json!({ "verify_email": true }))).await;
     let up = |e: &str| Some(json!({ "email": e, "password": "long enough" }));
     let known = s.send("POST", "/auth/sign-up", As::Visitor, up("ann@x.de")).await;
     assert_eq!(known, s.send("POST", "/auth/sign-up", As::Visitor, up("new@x.de")).await);
     assert_eq!(known.0, 202);
+    let mut n = (*s.app.schema()).clone();
+    let f = &mut n.tables.get_mut("users").unwrap().fields;
+    for (k, v) in [
+        ("photo", json!({ "type": "files" })),
+        ("shop", json!({ "type": "link", "to": "customers" })),
+        ("nick", json!({ "type": "text", "unique": true })),
+    ] {
+        f.insert(k.into(), serde_json::from_value(v).unwrap());
+    }
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    s.ok("PATCH", &format!("/admin/people/{ann}"), As::Admin, Some(json!({ "nick": "taken" }))).await;
+    let gone = "01a2c354-569f-74de-9113-9efd5893c59a";
+    for (k, v) in [("photo", json!([gone])), ("shop", json!(gone)), ("nick", json!("taken"))] {
+        let up = |e: &str| Some(json!({ "email": e, "password": "long enough", k: v }));
+        let known = s.send("POST", "/auth/sign-up", As::Visitor, up("ann@x.de")).await;
+        assert!(known.0 >= 400, "{k}: {}", known.1);
+        assert_eq!(known, s.send("POST", "/auth/sign-up", As::Visitor, up("other@x.de")).await, "{k}");
+    }
     s.letter("ann@x.de", "reset").await;
     s.letter("new@x.de", "verify").await;
 });
