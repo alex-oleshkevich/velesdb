@@ -30,6 +30,6 @@ The rights of the studio team need the header `x-velesdb-admin: 1`. Without it a
 | `POST /auth/verify` | `{"token"}` confirms the address; without a token sends the letter again |
 | `GET`, `PATCH`, `DELETE /auth/me` | the own account; deleting it needs a fresh proof from `POST /auth/sudo` |
 
-A new address set by an administrator ends every way into the account: password, passkeys, authenticator, linked providers and sessions. The person comes in by a letter to that address. It stays as it was with `"verified": true` in the same request, and for people of the studio team.
+A new address set by an administrator ends every way into the account: password, passkeys, authenticator, linked providers and sessions. The person comes in by a letter to that address. It stays as it was with `"verified": true` in the same request, and for an owner who changes their own address.
 
 Letters to people outside the studio team lead to `{app_url}/auth/{link,verify,reset}?token=…`: the app needs these three pages, each sends the token on. `app_url` is in the settings; while it is empty the server shows its own pages. An authenticator app or a passkey can be added only when the address is confirmed.

@@ -62,8 +62,9 @@ impl Caller {
     }
     /// Only an owner changes accounts of the studio team.
     pub fn scope<'a>(&'a self, app: &'a App, schema: &'a crate::schema::Schema) -> Scope<'a> {
-        let staff = matches!(self, Caller::Admin { session, .. } if session.admin.as_deref() == Some("owner"));
-        Scope { staff, can: self.can(), ..app.scope(schema, self.person()) }
+        let admin = if let Caller::Admin { session, .. } = self { Some(session) } else { None };
+        let staff = admin.is_some_and(|s| s.admin.as_deref() == Some("owner"));
+        Scope { staff, me: admin.map(|s| s.user.as_str()), can: self.can(), ..app.scope(schema, self.person()) }
     }
     pub fn can(&self) -> Option<&Can> {
         match self {

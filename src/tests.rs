@@ -1590,7 +1590,11 @@ both!(a_new_address_ends_every_way_in, s, {
 
     let owner = s.ok("GET", "/auth/me", As::Admin, None).await["user"]["id"].as_str().unwrap().to_string();
     s.ok("PATCH", &format!("/admin/people/{owner}"), As::Admin, Some(json!({ "email": "new@x.de" }))).await;
-    assert_eq!(s.count("select count(*) from _accounts where password is not null").await, 1, "an owner still gets in");
+    assert_eq!(
+        s.count("select count(*) from _accounts where password is not null").await,
+        1,
+        "an owner who changes their own still gets in"
+    );
 });
 
 both!(switched_off_ways_stay_shut, s, {
