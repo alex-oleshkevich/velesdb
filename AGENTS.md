@@ -30,7 +30,8 @@ Load `karpathy-guidelines` before you change code, and also:
 - `rustfmt` and `node --check` need no slot.
 - Test on SQLite and Postgres. The macro `both!` in `src/tests.rs` runs a case on both. A security fix gets a test that fails without it.
 - Other agents share this checkout. Keep their changes, and give your servers, ports, databases and containers your own names.
-- Commit and push only when the user asks.
+- Commit only when the user asks. After every deploy, push to `origin`.
+- A release is a tag: set `version` in `Cargo.toml`, then push `vX.Y.Z`. GitHub builds, attests and publishes it.
 - Write a comment only for a fact the code cannot show, in one line: a vendor quirk, an order that matters, a security reason. Help texts of the command line stay.
 - Code, commits, this file and skills are in English. `README.md` and `docs/` are in Russian.
 - When a change makes `docs/status.md` or `skill/` false, correct it in the same change.

@@ -21,6 +21,14 @@ velesdb panel serve               панель команды: создать и
 - [План](docs/plan.md), [все функции](docs/features.md), [сравнение с Supabase](docs/compare-supabase.md)
 - [Для агентов](skill/SKILL.md)
 
+## Установка
+
+Сборки для Linux (x86_64, arm64) и macOS (arm64) лежат в [релизах](https://github.com/alex-oleshkevich/velesdb/releases). Проверить, что архив собран из этого репозитория:
+
+```
+gh attestation verify velesdb-*.tar.gz --repo alex-oleshkevich/velesdb
+```
+
 ## Разработка
 
 ```
