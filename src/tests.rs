@@ -2416,16 +2416,16 @@ both!(access_is_seen_tried_and_shut, s, {
     assert_eq!(s.titles("id != null", As::Admin).await, ["a", "b"]);
     let rules = s.app.schema().tables["visits"].rules.clone();
     assert_eq!(rules.update.unwrap(), "(record.title == 'a' || false && false) && false", "its end only looked shut");
+    let log = s.ok("GET", "/admin/audit?limit=5", As::Admin, None).await;
+    assert!(log.to_string().contains("a leak"));
+    s.undo().await;
+    assert_eq!(s.titles("id != null", As::Visitor).await, ["a"], "undo opens it again");
+
     let customers = Some(json!({ "table": "customers", "reason": "x" }));
     s.ok("POST", "/admin/access/close", As::Admin, customers.clone()).await;
     assert_eq!(s.send("POST", "/admin/access/close", As::Admin, customers).await.0, 400, "it is shut already");
     let kept = s.app.schema().trusted_user_fields().contains(&"company".to_string());
     assert!(kept, "nobody may pick a company of their own while the rules that look at it are shut");
-    s.undo().await;
-    let log = s.ok("GET", "/admin/audit?limit=5", As::Admin, None).await;
-    assert!(log.to_string().contains("a leak"));
-    s.undo().await;
-    assert_eq!(s.titles("id != null", As::Visitor).await, ["a"], "undo opens it again");
 });
 
 #[test]
