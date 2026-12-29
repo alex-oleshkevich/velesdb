@@ -145,10 +145,21 @@ pub fn indexes(name: &str, t: &Table) -> Vec<(String, String)> {
 }
 
 fn rule_sql(s: &Schema, table: &str, e: &expr::Expr, record: &str, next: Option<&str>) -> Res<String> {
+    rule_of(s, table, e, record, next, AuthSrc::Session)
+}
+
+fn rule_of(
+    s: &Schema,
+    table: &str,
+    e: &expr::Expr,
+    record: &str,
+    next: Option<&str>,
+    auth: AuthSrc<'_>,
+) -> Res<String> {
     let mut c = Compiler {
         schema: s,
         dialect: Dialect::Postgres,
-        auth: AuthSrc::Session,
+        auth,
         params: Params::Inline,
         bypass: false,
         veil: false,
@@ -201,12 +212,74 @@ fn linked_columns(s: &Schema) -> Vec<(String, String, String)> {
     out
 }
 
+/// Policies made here. Others belong to the project and stay.
+const OURS: &str = "'reader', 'read', 'create', 'update', 'delete'";
+
+pub const OWN_POLICIES: &str =
+    "select format('create policy %I on %I as %s for %s to %s%s%s', policyname, tablename, permissive, cmd,
+    array_to_string(roles, ', '), ' using (' || qual || ')', ' with check (' || with_check || ')')
+  from pg_policies where schemaname = 'public' and policyname not in ('reader', 'read', 'create', 'update', 'delete')
+  order by tablename, policyname";
+
+/// What logins of people and roles see: the rows and the fields the read rules open to them.
+fn views(s: &Schema, app_role: &str) -> Res<String> {
+    let direct = ident(&crate::db::direct_of(app_role));
+    let closed: Vec<String> = s.roles.iter().filter(|(_, r)| r.mfa).map(|(n, _)| quote(n)).collect();
+    let mut out = format!(
+        "drop schema if exists velesdb_data cascade; create schema velesdb_data;
+grant usage on schema velesdb, velesdb_data to {direct};
+create or replace function velesdb.login(what text) returns text language sql stable security definer set search_path = pg_catalog, pg_temp as $f$
+  select case what when 'id' then p.id when 'role' then p.role end from (
+    select u.id, coalesce(u.role, l.role) as role from public._logins l
+    left join public.users u on u.id = l.user_id left join public._accounts a on a.user_id = l.user_id
+    where l.login = session_user::text
+      and coalesce(a.banned_until, 0) <= (extract(epoch from clock_timestamp()) * 1000)::bigint) p
+  where p.role <> all (array[{}]::text[])
+$f$;
+revoke all on function velesdb.login(text) from public; grant execute on function velesdb.login(text) to {direct};\n",
+        closed.join(", ")
+    );
+    for (tn, t) in &s.tables {
+        let Some(rule) = t.rules.read.as_deref() else { continue };
+        let sql = |rule: &str| -> Res<String> {
+            let e = expr::parse(rule).map_err(|e| anyhow::anyhow!("{tn}: {e}"))?;
+            rule_of(s, tn, &e, "t", None, AuthSrc::Login)
+        };
+        let mut cols = Vec::new();
+        for (n, f) in t.all_fields().filter(|(_, f)| !f.hidden) {
+            for c in columns(&n, &f) {
+                let c = ident(&c);
+                cols.push(match &f.read {
+                    Some(r) => format!("case when {} then t.{c} end as {c}", sql(r)?),
+                    None => format!("t.{c}"),
+                });
+            }
+        }
+        out += &format!(
+            "create view velesdb_data.{0} with (security_barrier) as select {1} from public.{0} t where {2};\n",
+            ident(tn),
+            cols.join(", "),
+            sql(rule)?
+        );
+    }
+    // The owner of a view is above policies, so a table with a policy of the project has no view.
+    out += &format!(
+        "grant select on all tables in schema velesdb_data to {direct};
+do $$ declare p record; begin
+  for p in select distinct tablename from pg_policies where schemaname = 'public' and policyname not in ({OURS}) loop
+    execute format('drop view if exists velesdb_data.%I cascade', p.tablename);
+  end loop;
+end $$;\n"
+    );
+    Ok(out)
+}
+
 /// Everything that depends on the rules. Dropped and made again after every change of the schema.
 pub fn policies(s: &Schema, app_role: &str) -> Res<String> {
     let role = ident(app_role);
-    let mut out = String::from(
-        "do $$ declare p record; begin
-  for p in select policyname, tablename from pg_policies where schemaname = 'public' loop
+    let mut out = views(&Schema::default(), app_role)?;
+    out += &"do $$ declare p record; begin
+  for p in select policyname, tablename from pg_policies where schemaname = 'public' and policyname in (OURS) loop
     execute format('drop policy %I on public.%I', p.policyname, p.tablename);
   end loop;
   for p in select tgname, relname from pg_trigger t join pg_class c on c.oid = t.tgrelid
@@ -218,12 +291,12 @@ pub fn policies(s: &Schema, app_role: &str) -> Res<String> {
     execute 'drop function ' || p.name;
   end loop;
 end $$;
-",
-    );
+"
+    .replace("OURS", OURS);
     for (table, col, kind) in linked_columns(s) {
         let f = format!("velesdb.{}", ident(&format!("{table}.{col}")));
         out += &format!(
-            "create function {f}(id text) returns {kind} language sql stable security definer set search_path = '' \
+            "create function {f}(id text) returns {kind} language sql stable security definer set search_path = pg_catalog, pg_temp \
              as $f$ select t.{} from public.{} t where t.\"id\" = $1 $f$;\n\
              revoke all on function {f}(text) from public; grant execute on function {f}(text) to {role};\n",
             ident(&col),
@@ -305,7 +378,7 @@ create trigger velesdb_check before update on {tq} for each row execute function
             );
         }
     }
-    Ok(out)
+    Ok(out + &views(s, app_role)?)
 }
 
 /// Triggers of SQLite that write the journal of changes.
@@ -362,7 +435,10 @@ create table if not exists _codes (
   created_at bigint not null, expires_at bigint not null);
 create table if not exists _keys (
   id text primary key, name text not null, hash text not null unique, hint text not null, can text not null,
-  created_at bigint not null, used_at bigint, expires_at bigint, revoked_at bigint);
+  created_at bigint not null, used_at bigint, expires_at bigint, revoked_at bigint, nets text not null default '[]');
+create table if not exists _logins (
+  login text primary key, name text not null, user_id text references users (id) on delete cascade, role text,
+  created_at bigint not null);
 create table if not exists _admins (
   user_id text primary key references users (id) on delete cascade, role text not null, created_at bigint not null,
   personal bigint not null default 0);
@@ -425,7 +501,7 @@ pub fn system(d: Dialect, app_role: &str) -> String {
   seq bigint generated always as identity primary key, xid xid8 not null default pg_current_xact_id(),
   table_name text not null, record_id text not null, action text not null, body jsonb not null, before jsonb, at bigint not null);
 create index if not exists _events_xid on _events (xid, seq);
-create or replace function velesdb.event() returns trigger language plpgsql security definer set search_path = '' as $f$
+create or replace function velesdb.event() returns trigger language plpgsql security definer set search_path = pg_catalog, pg_temp as $f$
 declare r record; begin
   if tg_op = 'DELETE' then r := old; else r := new; end if;
   insert into public._events (table_name, record_id, action, body, before, at)
@@ -436,7 +512,7 @@ end $f$;
 revoke all on function velesdb.event() from public;
 drop function if exists velesdb.claim_files(text, text, text, text, boolean);
 create or replace function velesdb.claim_files(tab text, rec text, fld text, ids text, everything boolean, closed boolean) returns boolean
-language plpgsql security definer set search_path = '' as $f$
+language plpgsql security definer set search_path = pg_catalog, pg_temp as $f$
 declare list text[] := array(select jsonb_array_elements_text(ids::jsonb)); n int; begin
   if session_user = '{role}' then everything := false; end if;
   select count(*) into n from public._files f where f.id = any (list)
@@ -450,7 +526,7 @@ declare list text[] := array(select jsonb_array_elements_text(ids::jsonb)); n in
   return true;
 end $f$;
 revoke all on function velesdb.claim_files(text, text, text, text, boolean, boolean) from public;
-create or replace function velesdb.auth(name text) returns text language plpgsql stable set search_path = '' as $f$
+create or replace function velesdb.auth(name text) returns text language plpgsql stable set search_path = pg_catalog, pg_temp as $f$
 declare claims text := current_setting('velesdb.auth', true); begin
   if claims is null or claims = '' then return null; end if;
   return claims::jsonb ->> name;

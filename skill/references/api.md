@@ -13,7 +13,9 @@
 | `POST /api/batch` | `[{"do":"create","table":"visits","row":{}}]`, all or nothing |
 | `GET /events?sub=[{"table":"visits"}]` | changes as they happen; the stream ends when the caller loses the right to it |
 
-A server key does only what its `can` list says: `visits:read`, `visits:write`, `visits:*`, `{function}:call`, `{saved query}:query`, `channels:read`, `channels:write`, `files:write`. A linked table in `select` or `filter` needs its own `:read`.
+A server key does only what its `can` list says: `visits:read`, `visits:write`, `visits:*`, `{function}:call`, `{saved query}:query`, `channels:read`, `channels:write`, `files:write`. A linked table in `select` or `filter` needs its own `:read`. A key may be tied to addresses and networks: from elsewhere it answers `401` like a wrong one.
+
+Limits a minute for an address, a person, a key and a table are in the settings. Over them the answer is `429` with the seconds to wait. A batch counts once for each of its tables.
 
 `Idempotency-Key` makes a repeat safe. Errors: `{"error":{"code","message","fields"}}`. `403` means the rule refuses, `404` means the row is not there or not visible. A link to a row the caller cannot read is refused like a link to no row; links to `users` are not checked.
 

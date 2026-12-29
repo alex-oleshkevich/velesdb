@@ -43,6 +43,12 @@ pub struct Settings {
     pub event_days: i64,
     pub track_days: i64,
     pub file_limit_mb: u64,
+    /// Requests a minute.
+    pub requests_address: u32,
+    pub requests_person: u32,
+    pub requests_key: u32,
+    /// Like `photos:60`, for every caller and every table on its own.
+    pub requests_table: Vec<String>,
     pub read_only: bool,
     pub closed: String,
     pub analytics: bool,
@@ -69,6 +75,10 @@ impl Default for Settings {
             event_days: 7,
             track_days: 90,
             file_limit_mb: 50,
+            requests_address: 3600,
+            requests_person: 3600,
+            requests_key: 3600,
+            requests_table: vec![],
             read_only: false,
             closed: String::new(),
             analytics: false,
@@ -76,6 +86,12 @@ impl Default for Settings {
             backup_hour: Some(3),
             backup_keep: 14,
         }
+    }
+}
+
+impl Settings {
+    pub fn table_limits(&self) -> impl Iterator<Item = (&str, u32)> {
+        self.requests_table.iter().filter_map(|l| l.split_once(':')).filter_map(|(t, n)| Some((t, n.parse().ok()?)))
     }
 }
 
@@ -284,6 +300,12 @@ impl App {
         }
         *tokens -= 1.0;
         Ok(())
+    }
+
+    /// A sixth of it may come at once.
+    pub fn per_minute(&self, key: String, n: u32) -> Result<()> {
+        let burst = (f64::from(n) / 6.0).max(1.0);
+        self.limit(key, burst, burst * 60_000.0 / f64::from(n.max(1)))
     }
 
     pub async fn audit(&self, actor: &str, action: &str, target: &str, detail: Json) -> Result<()> {

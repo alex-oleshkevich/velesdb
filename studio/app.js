@@ -366,7 +366,7 @@ const NAV = [
     ['functions', 'Functions', 'zap', [['', [['functions', 'All functions', 'zap'], ['jobs', 'Queue', 'list'], ['webhooks', 'Webhooks', 'webhook'], ['flags', 'Flags', 'flag'], ['secrets', 'Secrets', 'lock']]]]],
     ['ask', 'AI', 'sparkles', [['', [['ask', 'Ask', 'message-circle']]]]],
     ['logs', 'Logs', 'scroll-text', [['', [['logs', 'Requests', 'arrow-down-up'], ['live', 'Live events', 'radio'], ['audit', 'Audit', 'eye']]]]],
-    ['settings', 'Settings', 'settings', [['', [['settings', 'Project', 'settings'], ['keys', 'API keys', 'key'], ['backups', 'Backups', 'archive'], ['tools', 'Developer tools', 'terminal'], ['team', 'Studio team', 'users'], ['account', 'My account', 'user']]]]],
+    ['settings', 'Settings', 'settings', [['', [['settings', 'Project', 'settings'], ['keys', 'API keys', 'key'], ['logins', 'Database logins', 'database'], ['backups', 'Backups', 'archive'], ['tools', 'Developer tools', 'terminal'], ['team', 'Studio team', 'users'], ['account', 'My account', 'user']]]]],
 ];
 /** The same server as a panel: instances instead of data. */
 const PANEL = [
@@ -382,7 +382,7 @@ const dataNav = () => [
     ['', [['tables', 'All tables', 'layers'], ['sql', 'SQL', 'terminal'], ['queries', 'Queries', 'braces'], ['changes', 'Changes', 'file-diff']]],
     ['Tables', Object.keys(schema().tables).map((t) => [`data/${encodeURIComponent(t)}`, t, t === 'users' ? 'lock' : 'table', project.counts[t]])],
 ];
-const inside = (n) => (n[3] || dataNav()).map(([h, l]) => [h, l.filter(([k]) => can(NEED[k] || 'viewer') && (k !== 'sql' || me.personal))]);
+const inside = (n) => (n[3] || dataNav()).map(([h, l]) => [h, l.filter(([k]) => can(NEED[k] || 'viewer') && (k !== 'sql' || me.personal) && (k !== 'logins' || project.postgres))]);
 const dock = () => (project.panel ? PANEL.map((n) => n[0]) : ['overview', 'data', 'people', 'logs']);
 let cur = {};
 let turn = 0;
@@ -492,7 +492,7 @@ const shellActs = {
     },
     section: () => innerWidth <= 760 && !alone(cur.own) && show(cur.own[1], cur.links),
     menu: () => show(project.name, html`<button class="it" data-do="find">${icon('search')}<span>Search</span></button>${nav().map((n) => html`<a class="it" href="#${n[0] === 'data' ? 'tables' : n[0]}">${icon(n[2])}<span>${n[1]}</span></a>`)}<button class="it" data-do="theme">${icon('moon')}<span>Theme</span></button>`),
-    more: () => show('Actions', html`<div class="end" style="flex-direction:column;border:0">${cur.acts.filter(Boolean)}</div>`),
+    more: () => show('Actions', html`<div class="end" style="display:grid;justify-content:stretch;border:0">${cur.acts.filter(Boolean)}</div>`),
     find,
     flip: (el) => (el.setAttribute('aria-checked', el.getAttribute('aria-checked') !== 'true'), touched(el)),
     unfile: (el) => {
@@ -644,6 +644,7 @@ export async function start() {
         const o = await get('/admin/overview');
         project.name = o.name;
         project.panel = o.panel;
+        project.postgres = o.database === 'PostgreSQL';
         project.counts = Object.fromEntries(o.tables.map((t) => [t.name, t.rows]));
         await loadSchema();
     } catch (e) {

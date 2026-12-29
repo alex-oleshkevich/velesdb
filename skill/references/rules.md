@@ -27,6 +27,8 @@ In a filter names stand alone: `status == "open" && customer.name != null`.
 
 A field may have its own `read` and `write` rule. `hidden = true` means it does not exist for callers. `personal = true` marks personal data: rules decide for people of the app as usual, and in the studio only owners and members with the right see it. `users.email` and `users.name` have it from the start.
 
+`velesdb rules probe` tries to read and change every table as a visitor and rolls it back. `velesdb rules close visits --reason "…"` closes a table to everybody except the studio and server keys at once: every rule gets `&& false`. `velesdb migration undo` opens it again.
+
 Tests:
 
 ```toml

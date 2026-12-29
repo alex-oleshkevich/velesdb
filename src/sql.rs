@@ -23,8 +23,10 @@ pub struct Auth {
 #[derive(Clone, Copy)]
 pub enum AuthSrc<'a> {
     Values(&'a Auth),
-    /// Read from the settings of the Postgres transaction or from the login.
+    /// Read from the settings of the Postgres transaction.
     Session,
+    /// The person behind a login of Postgres, inside a view: its owner reads the tables.
+    Login,
 }
 
 /// Where the columns of a record come from.
@@ -419,7 +421,7 @@ impl<'a> Compiler<'a, '_> {
                 let vals = value::encode(&loose, &v)?;
                 vals.into_iter().map(|v| self.bind(v, ty(f))).collect()
             }
-            Base::Linked { table, id } if self.pg() && !filter => {
+            Base::Linked { table, id } if self.pg() && !filter && !matches!(self.auth, AuthSrc::Login) => {
                 cols.iter().map(|c| format!("velesdb.{}({id})", ident(&format!("{table}.{c}")))).collect()
             }
             Base::Linked { table, id } => {
@@ -457,6 +459,10 @@ impl<'a> Compiler<'a, '_> {
         }
         let sql = match self.auth {
             AuthSrc::Session => format!("(select velesdb.auth({}){})", quote(name), cast(t)),
+            AuthSrc::Login if name == "id" || name == "role" => format!("(select velesdb.login({}))", quote(name)),
+            AuthSrc::Login => {
+                format!("(select u.{} from {USERS} u where u.\"id\" = (select velesdb.login('id')))", ident(name))
+            }
             AuthSrc::Values(a) => {
                 let v = match name.as_str() {
                     "id" => a.id.clone().map_or(Json::Null, Json::String),
@@ -504,6 +510,7 @@ impl<'a> Compiler<'a, '_> {
                         AuthSrc::Session => format!(
                             "((select velesdb.auth('sudo')::int8) > (extract(epoch from now()) * 1000)::int8 - {ms})"
                         ),
+                        AuthSrc::Login => "(1=0)".into(),
                         AuthSrc::Values(a) => {
                             if a.id.is_some() && a.sudo_at > value::now_ms() - ms { "(1=1)" } else { "(1=0)" }.into()
                         }

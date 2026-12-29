@@ -522,15 +522,19 @@ pub async fn prepare(db: &Db) -> Res<Schema> {
         let mut tx = db.write(Who::Admin).await?;
         tx.batch(&ddl::system(db.dialect(), app_role(db))).await?;
         // Projects made before these columns. SQLite has no `add column if not exists`.
-        for t in ["_admins", "_files"] {
+        for (t, c, kind) in [
+            ("_admins", "personal", "bigint not null default 0"),
+            ("_files", "personal", "bigint not null default 0"),
+            ("_keys", "nets", "text not null default '[]'"),
+        ] {
             let has = match db.dialect() {
-                Dialect::Sqlite => format!("select 1 from pragma_table_info('{t}') where name = 'personal'"),
-                Dialect::Postgres => format!(
-                    "select 1::int8 from pg_attribute where attrelid = '{t}'::regclass and attname = 'personal'"
-                ),
+                Dialect::Sqlite => format!("select 1 from pragma_table_info('{t}') where name = '{c}'"),
+                Dialect::Postgres => {
+                    format!("select 1::int8 from pg_attribute where attrelid = '{t}'::regclass and attname = '{c}'")
+                }
             };
             if tx.query(&has, &[]).await?.is_empty() {
-                tx.batch(&format!("alter table {t} add column personal bigint not null default 0")).await?;
+                tx.batch(&format!("alter table {t} add column {c} {kind}")).await?;
                 if t == "_files" {
                     // Nobody knows where a free file was before. `mark` opens the ones in open fields again.
                     tx.batch("update _files set personal = 1").await?;
@@ -568,6 +572,9 @@ async fn save_schema(tx: &mut Tx, s: &Schema) -> Res<()> {
 }
 
 async fn after_tables(tx: &mut Tx, db: &Db, s: &Schema) -> Res<()> {
+    if let Db::Postgres(_) = db {
+        crate::logins::hang_up(tx).await?;
+    }
     let sql = match db {
         Db::Sqlite(_) => ddl::sqlite_events(s),
         Db::Postgres(p) => ddl::policies(s, &p.app_role)?,
@@ -616,6 +623,7 @@ pub async fn run(db: &Db, old: &Schema, name: &str, m: &Migration, trial: bool) 
     if db.dialect() == Dialect::Postgres {
         // A migration waits for its locks a little and gives up, instead of stopping everybody behind it.
         tx.batch("set local lock_timeout = '10s'; set local statement_timeout = 0").await?;
+        crate::logins::hang_up(&mut tx).await?;
         // Policies hold on to columns, so they go first and come back in `after_tables`.
         tx.batch(&ddl::policies(&Schema::default(), app_role(db))?).await?;
     } else {

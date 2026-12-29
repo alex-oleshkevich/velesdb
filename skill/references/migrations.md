@@ -20,6 +20,7 @@ postgres = "update visits set region = 'berlin'"
 
 - One migration is one transaction. If a value does not fit a new type, nothing changes.
 - Dropping a field or a table and `raw` make a backup first.
+- A policy added with `raw` on Postgres stays after later migrations. The names `reader`, `read`, `create`, `update` and `delete` are taken. A table with such a policy is not visible to database logins.
 - `velesdb migration check` runs it on the server and rolls it back.
 - A table opened to everybody needs `--reason`.
 - `velesdb migration pull` brings what was applied in the studio into `migrations/` and `schema.toml`. A `schema.toml` with changes of its own stays as it is.

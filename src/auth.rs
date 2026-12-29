@@ -50,6 +50,32 @@ impl Client {
     }
 }
 
+/// An address like 10.0.0.7 or a network like 10.0.0.0/8.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Net(std::net::IpAddr, u32);
+
+impl std::str::FromStr for Net {
+    type Err = ();
+    fn from_str(s: &str) -> std::result::Result<Net, ()> {
+        let (a, bits) = s.split_once('/').map_or((s, None), |(a, b)| (a, Some(b)));
+        let a: std::net::IpAddr = a.parse().map_err(drop)?;
+        let all = if a.is_ipv4() { 32 } else { 128 };
+        let bits = bits.map_or(Ok(all), |b| b.parse().map_err(drop))?;
+        if bits <= all { Ok(Net(a, bits)) } else { Err(()) }
+    }
+}
+
+impl Net {
+    pub fn holds(&self, ip: &str) -> bool {
+        use std::net::IpAddr::{V4, V6};
+        match (self.0, ip.parse::<std::net::IpAddr>().map(|a| a.to_canonical())) {
+            (V4(a), Ok(V4(b))) => (u32::from(a) ^ u32::from(b)).checked_shr(32 - self.1).unwrap_or(0) == 0,
+            (V6(a), Ok(V6(b))) => (u128::from(a) ^ u128::from(b)).checked_shr(128 - self.1).unwrap_or(0) == 0,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum Entry {
