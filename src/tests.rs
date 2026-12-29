@@ -2544,7 +2544,7 @@ both!(old_versions_and_deleted_rows_come_back, s, {
     assert!(l[1]["was"].is_null() && l[1]["who"] != "" && l[1]["who"] != json!(anna));
     let restore = |h: &Value| format!("/admin/history/{}/restore", h["id"]);
     assert_eq!(s.send("POST", &restore(&l[1]), As::Admin, None).await.0, 400);
-    assert_eq!(s.send("POST", &restore(&l[0]), As::Token(&token), None).await.0, 401);
+    assert_eq!(s.send("POST", &restore(&l[0]), As::Token(&token), None).await.0, 403);
     let now = s.ok("POST", &restore(&l[0]), As::Admin, None).await;
     assert_eq!((&now["title"], &now["price"]), (&json!("one"), &json!("185.50")));
 
@@ -2560,7 +2560,7 @@ both!(old_versions_and_deleted_rows_come_back, s, {
     assert_eq!(now, was, "every kind of field and the day it was made");
     assert_eq!(s.send("POST", &restore(&l[0]), As::Admin, None).await.0, 409);
     assert!(list("trash=true").await.as_array().unwrap().is_empty());
-    assert_eq!(s.send("GET", "/admin/history?table=visits", As::Token(&token), None).await.0, 401);
+    assert_eq!(s.send("GET", "/admin/history?table=visits", As::Token(&token), None).await.0, 403);
 
     let c = s.ok("POST", "/api/customers", As::Admin, Some(json!({ "name": "Zoe Quick" }))).await;
     s.ok("DELETE", &format!("/api/customers/{}", c["id"].as_str().unwrap()), As::Admin, None).await;

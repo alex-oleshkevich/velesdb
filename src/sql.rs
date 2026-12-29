@@ -752,7 +752,14 @@ pub fn rule_problems(s: &Schema) -> Vec<Problem> {
             can: None,
         };
         let env = Env { table: tn.clone(), record: Some(Base::Alias("t".into())), next: None, filter: true };
-        if let Err(problem) = c.parse_condition(f, &env) {
+        let done = c.parse_condition(f, &env).map(drop).and_then(|()| {
+            // Nobody asks here, so `auth.id == null` would delete every row.
+            let e = crate::expr::parse(f).map_err(|e| e.to_string())?;
+            let mut asks = e.mentions("auth");
+            e.walk(&mut |e| asks |= matches!(e, Expr::Call(n, _) if n.starts_with("auth.")));
+            if asks { Err("nobody asks here, so there is no auth".into()) } else { Ok(()) }
+        });
+        if let Err(problem) = done {
             out.push(Problem { at: format!("{tn}.options.expire"), problem });
         }
     }
