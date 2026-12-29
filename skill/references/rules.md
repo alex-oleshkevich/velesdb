@@ -25,7 +25,7 @@ update = "record.assignee == auth.id && next.assignee == record.assignee"
 
 In a filter names stand alone: `status == "open" && customer.name != null`.
 
-A field may have its own `read` and `write` rule. `hidden = true` means it does not exist for callers.
+A field may have its own `read` and `write` rule. `hidden = true` means it does not exist for callers. `personal = true` marks personal data: rules decide for people of the app as usual, and in the studio only owners and members with the right see it. `users.email` and `users.name` have it from the start.
 
 Tests:
 

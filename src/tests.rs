@@ -1150,7 +1150,7 @@ async fn a_developer_does_not_become_an_owner() {
         .as_str()
         .unwrap()
         .to_string();
-    s.ok("PUT", &format!("/admin/team/{dev}"), As::Admin, Some(json!({ "role": "developer" }))).await;
+    s.ok("PUT", &format!("/admin/team/{dev}"), As::Admin, Some(json!({ "role": "developer", "personal": true }))).await;
     let token = s.enter("dev@x.de").await;
     let me = s.ok("GET", "/auth/me", As::Admin, None).await;
     let owner = me["user"]["id"].as_str().unwrap().to_string();
@@ -1886,4 +1886,143 @@ both!(sign_up_does_not_tell_who_is_here, s, {
     assert_eq!(known.0, 202);
     s.letter("ann@x.de", "reset").await;
     s.letter("new@x.de", "verify").await;
+});
+
+both!(personal_fields_need_the_right, s, {
+    use crate::schema::{Field, Kind};
+    let mut n = (*s.app.schema()).clone();
+    let files = Field { personal: true, ..Field::of(Kind::Files) };
+    n.tables.get_mut("customers").unwrap().fields.insert("passport".into(), files);
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n.clone() }))).await;
+    let (zoe, _) = s.person("zoe", "dispatcher", "red").await;
+    s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "assignee": zoe }))).await;
+    s.ok("POST", "/auth/link", As::Visitor, Some(json!({ "email": "zoe@x.de" }))).await;
+    s.letter("zoe@x.de", "link").await;
+    let pic = reqwest::multipart::Part::bytes(b"of zoe").file_name("zoe.txt");
+    let f = reqwest::multipart::Form::new().part("file", pic);
+    let r = s.http.post(format!("{}/files", s.url)).bearer_auth(&s.owner).header("x-velesdb-admin", "1").multipart(f);
+    let f: Value = r.send().await.unwrap().json().await.unwrap();
+    let file = format!("/files/{}", f["data"][0]["id"].as_str().unwrap());
+    let c = json!({ "name": "C", "passport": [f["data"][0]["id"]] });
+    s.ok("POST", "/api/customers", As::Admin, Some(c)).await;
+    s.ok("PUT", "/admin/queries/mails", As::Admin, Some(json!({ "sql": "select email from users", "who": "key" })))
+        .await;
+
+    let (dev, t) = s.person("dev", "user", "red").await;
+    s.ok("PUT", &format!("/admin/team/{dev}"), As::Admin, Some(json!({ "role": "developer" }))).await;
+    let call = async |m: &str, path: &str, b: Value| {
+        let path = path.replace(' ', "%20").replace('\'', "%27");
+        let r = s.http.request(m.parse().unwrap(), format!("{}{path}", s.url)).bearer_auth(&t);
+        let r = r.header("x-velesdb-admin", "1").json(&b).send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    let one = format!("/api/users/{zoe}");
+    let reads = [
+        "/api/users".to_string(),
+        one.clone(),
+        "/api/visits?select=title,assignee.email,assignee.name".into(),
+        "/admin/people".into(),
+        format!("/admin/people/{zoe}"),
+        "/admin/files".into(),
+        "/admin/inbox".into(),
+        "/admin/jobs".into(),
+        "/admin/logs".into(),
+    ];
+    for path in &reads {
+        let (st, v) = call("GET", path, json!({})).await;
+        assert!(st == 200 && !v.contains("zoe"), "{path}: {st} {v}");
+    }
+    for path in
+        ["/api/users?search=zoe", "/admin/people?search=zoe", "/admin/files?search=zoe", "/admin/inbox?search=zoe"]
+    {
+        let (st, v) = call("GET", path, json!({})).await;
+        assert!(st == 200 && v.contains("\"data\":[]"), "{path}: {st} {v}");
+    }
+    for path in [
+        "/api/users?filter=email == 'zoe@x.de'",
+        "/api/users?sort=email",
+        "/api/visits?filter=assignee.email == 'zoe@x.de'",
+        "/api/visits?sort=assignee.name",
+        "/api/users/group?by=email",
+        "/api/users/group?show=max(email)",
+    ] {
+        assert_eq!(call("GET", path, json!({})).await.0, 400, "{path}");
+    }
+    let look = async |path: &str| {
+        let r = s.http.get(format!("{}{path}", s.url)).bearer_auth(&t).header("x-velesdb-as", &zoe);
+        let r = r.send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    let (st, v) = look("/api/users").await;
+    assert!(st == 200 && v.contains(&zoe) && !v.contains("zoe@x.de"), "{v}");
+    assert_eq!(look("/api/users?filter=auth.email%20%3D%3D%20%27zoe@x.de%27").await.0, 400);
+
+    assert_eq!(call("PATCH", &one, json!({ "name": "x" })).await.0, 422);
+    let (st, v) = call("PATCH", &one, json!({ "company": "blue" })).await;
+    assert!(st == 200 && !v.contains("zoe"), "{v}");
+    let mut plain = n.clone();
+    plain.tables.get_mut("customers").unwrap().fields["passport"].personal = false;
+    let mut open = n.clone();
+    open.tables.get_mut("users").unwrap().rules.read = Some("auth.id != null".into());
+    let with = |can: &str, on: &str| json!({ "wasm": "x", "config": { "can": [can], "on": [on] } });
+    for (m, path, b) in [
+        ("POST", "/admin/sql", json!({ "sql": "select email from users" })),
+        ("PUT", "/admin/queries/q", json!({ "sql": "select email from users", "who": "user" })),
+        ("GET", "/q/mails", json!({})),
+        ("GET", file.as_str(), json!({})),
+        ("POST", &format!("{file}/link"), json!({ "minutes": 5 })),
+        ("PUT", "/admin/functions/f", with("users:read", "visits.update")),
+        ("PUT", "/admin/functions/f", with("*:query", "visits.update")),
+        ("PUT", "/admin/functions/f", with("visits:read", "users.update")),
+        ("POST", "/admin/webhooks", json!({ "url": "https://x.de", "events": ["users.*"] })),
+        ("POST", "/admin/schema/apply", json!({ "schema": plain })),
+        ("POST", "/admin/schema/check", json!({ "schema": plain })),
+        ("POST", "/admin/schema/apply", json!({ "schema": open, "reason": "r" })),
+        ("POST", "/admin/export/users", json!({ "reason": "r" })),
+    ] {
+        let (st, v) = call(m, path, b).await;
+        assert!(st == 403 && !v.contains("sudo"), "{m} {path}: {st} {v}");
+    }
+    assert_eq!(s.send("GET", &file, As::Token(&t), None).await.0, 403, "a link in the studio sends no header");
+    let visits = json!({ "url": "https://x.de", "events": ["visits.*"] });
+    assert_eq!(call("POST", "/admin/webhooks", visits).await.0, 200);
+    n.tables.get_mut("visits").unwrap().fields.insert("extra".into(), Field::of(Kind::Text));
+    assert_eq!(call("POST", "/admin/schema/apply", json!({ "schema": n })).await.0, 200);
+
+    let sub = crate::services::urlencode(r#"[{"table":"users"}]"#);
+    let r = s.http.get(format!("{}/events?sub={sub}", s.url)).bearer_auth(&t).header("x-velesdb-admin", "1");
+    let mut r = r.send().await.unwrap();
+    let mut got = String::new();
+    let wait = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !got.contains("ready") {
+            got += &String::from_utf8_lossy(&r.chunk().await.unwrap().unwrap());
+        }
+        s.ok("PATCH", &one, As::Admin, Some(json!({ "company": "green" }))).await;
+        while !got.contains("green") {
+            got += &String::from_utf8_lossy(&r.chunk().await.unwrap().unwrap());
+        }
+    });
+    assert!(wait.await.is_ok() && !got.contains("zoe"), "{got}");
+
+    let given = json!({ "role": "developer", "personal": true });
+    s.ok("PUT", &format!("/admin/team/{dev}"), As::Admin, Some(given)).await;
+    for path in
+        ["/api/users?filter=email == 'zoe@x.de'", "/admin/people?search=zoe", "/admin/files?search=zoe", "/q/mails"]
+    {
+        let (st, v) = call("GET", path, json!({})).await;
+        assert!(st == 200 && v.contains("zoe"), "{path}: {st} {v}");
+    }
+    assert_eq!(call("GET", &file, json!({})).await.0, 200);
+    assert_eq!(call("POST", "/admin/sql", json!({ "sql": "select email from users" })).await.0, 200);
+    assert_eq!(call("POST", "/admin/export/users", json!({})).await.0, 422);
+    assert_eq!(call("POST", "/admin/export/users", json!({ "reason": "audit" })).await.0, 204);
+    s.ok("PUT", &format!("/admin/team/{dev}"), As::Admin, Some(json!({ "role": "viewer" }))).await;
+    assert!(call("GET", &one, json!({})).await.1.contains("zoe"), "a new role keeps the right");
+});
+
+both!(an_old_project_gets_the_new_column, s, {
+    s.app.db.admin("alter table _admins drop column personal", &[]).await.unwrap();
+    crate::migrate::prepare(&s.app.db).await.unwrap();
+    assert_eq!(s.count("select personal from _admins").await, 0);
+    assert_eq!(s.ok("GET", "/auth/me", As::Admin, None).await["personal"], true, "an owner needs no mark");
 });

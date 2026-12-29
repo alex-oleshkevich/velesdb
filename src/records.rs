@@ -12,6 +12,7 @@ use std::collections::HashMap;
 
 type Columns = Vec<(String, Field)>;
 
+pub const CLOSED: &str = "is personal data, and your account in the studio may not see it";
 pub const MAX_LIMIT: usize = 1000;
 const MAX_CHILDREN: usize = 100;
 
@@ -25,6 +26,8 @@ pub struct Scope<'a> {
     pub staff: bool,
     /// The administrator who does it.
     pub me: Option<&'a str>,
+    /// Personal fields are closed: they come back as null, and nothing may ask about them or change them.
+    pub veil: bool,
     /// What a server key or a function may touch. `None` leaves it to the rules.
     pub can: Option<&'a crate::functions::Can>,
 }
@@ -115,6 +118,7 @@ impl<'a> Scope<'a> {
             auth: AuthSrc::Values(self.person.unwrap_or(&NOBODY)),
             params: Params::Bound(params),
             bypass: self.person.is_none(),
+            veil: self.veil,
             can: self.can,
         }
     }
@@ -216,6 +220,7 @@ impl<'a> Scope<'a> {
                 }
                 _ => None,
             };
+            let guard = if self.veil && f.personal { Some("false".into()) } else { guard };
             for c in columns(n, &f) {
                 let col = shown(&format!("t.{}", ident(&c)), ty(&f), self.db.dialect());
                 sql.push(match &guard {
@@ -277,7 +282,8 @@ impl<'a> Scope<'a> {
             let t = self.table(table)?;
             let mut any = Vec::new();
             for (n, f) in &t.fields {
-                if matches!(f.kind, Kind::Text | Kind::Email | Kind::Url) && self.visible(t, n).is_some() {
+                let open = self.visible(t, n).is_some() && !(self.veil && f.personal);
+                if matches!(f.kind, Kind::Text | Kind::Email | Kind::Url) && open {
                     let e = Expr::Call("contains".into(), vec![Expr::Path(vec![n.clone()]), Expr::Text(s.into())]);
                     any.push(self.compiler(params).condition(&e, &env).map_err(Error::bad)?);
                 }
@@ -471,7 +477,8 @@ impl<'a> Scope<'a> {
         s: &Select,
         depth: usize,
     ) -> Result<Vec<(String, Row)>> {
-        if ids.is_empty() || (self.person.is_some() && self.table(table)?.rules.read.is_none()) {
+        let closed_link = self.veil && self.table(table)?.field(by).is_some_and(|f| f.personal);
+        if ids.is_empty() || closed_link || (self.person.is_some() && self.table(table)?.rules.read.is_none()) {
             return Ok(vec![]);
         }
         let mut params = Vec::new();
@@ -587,6 +594,10 @@ impl<'a> Scope<'a> {
                     continue;
                 }
             };
+            if self.veil && f.personal && old.is_some() {
+                errors.insert(n.clone(), CLOSED.into());
+                continue;
+            }
             if trusted.contains(n) {
                 errors.insert(n.clone(), "only an administrator can change this".into());
                 continue;
@@ -720,7 +731,7 @@ impl<'a> Scope<'a> {
     ) -> Result<Row> {
         let t = self.table(table)?;
         self.shield(tx, table, id).await?;
-        let whole = Scope { person: None, ..*self };
+        let whole = Scope { person: None, veil: false, ..*self };
         // Both checks below read the row, so nobody may change it until this transaction ends. SQLite has one writer.
         if tx.dialect() == Dialect::Postgres
             && (self.person.is_none() || (t.rules.read.is_some() && t.rules.update.is_some()))

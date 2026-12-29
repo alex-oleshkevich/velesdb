@@ -2,7 +2,7 @@ use crate::db::{Tx, Who};
 use crate::error::{Error, Result};
 use crate::expr::{self, Expr, Op};
 use crate::records::Scope;
-use crate::schema::{Action, Schema};
+use crate::schema::{Action, Field, Schema};
 use crate::sql::{Auth, AuthSrc, Base, Compiler, Dialect, Env, Params};
 use crate::value::Row;
 use serde::{Deserialize, Serialize};
@@ -130,6 +130,25 @@ pub fn wider(old: &Schema, new: &Schema) -> Vec<Json> {
     out
 }
 
+/// What a change does to personal data that is only for those who may see it already.
+pub fn unveils(old: &Schema, new: &Schema) -> Option<String> {
+    let plain = |f: &Field| Field { note: String::new(), ..f.clone() };
+    for (tn, t) in &old.tables {
+        let Some(now) = new.tables.get(tn) else { continue };
+        for (n, f) in t.fields.iter().filter(|(_, f)| f.personal) {
+            // Errors of the database about a new kind or index quote the values.
+            let indexed = now.indexes.iter().any(|i| i.fields.contains(n) && !t.indexes.contains(i));
+            if indexed || now.fields.get(n).is_some_and(|x| plain(x) != plain(f)) {
+                return Some(format!("{tn}.{n}"));
+            }
+        }
+    }
+    wider(old, new).iter().filter(|w| w["action"] == "read").find_map(|w| {
+        let t = w["table"].as_str().filter(|t| old.is_personal(t))?;
+        Some(format!("{t}.read"))
+    })
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Suite {
@@ -183,6 +202,7 @@ fn compile<'a>(
         auth: AuthSrc::Values(who),
         params: Params::Bound(&mut params),
         bypass: false,
+        veil: false,
         can: None,
     };
     let env = Env { table: table.into(), record: Some(Base::Row(old)), next: next.map(Base::Row), filter: false };

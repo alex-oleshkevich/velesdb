@@ -50,7 +50,8 @@ export const query = (q = {}) => {
     return p.size ? `?${p}` : '';
 };
 
-export const me = { user: null, admin: null };
+export const me = { user: null, admin: null, personal: false };
+export const closed = (f) => !!f?.personal && !me.personal;
 /** What several screens need: the live schema and the change set being edited. */
 export const project = { name: '', schema: null, change: localStorage.change || '', draft: null, renames: { table: [], field: [] }, counts: {} };
 export const can = (role) => ['viewer', 'developer', 'owner'].indexOf(me.admin) >= ['viewer', 'developer', 'owner'].indexOf(role);
@@ -215,6 +216,7 @@ const chip = (id, f) => html`<span class="chip" data-id="${id}"><a href="/files/
 /* forms: { name, label, type, value, options, ph, required } */
 export const input = (f) => {
     const v = f.value ?? '';
+    if (f.off) return html`<label class="field"><span>${f.label}</span><span class="in"><input value="Hidden" disabled></span></label>`;
     if (f.type === 'bool') return html`<label class="set"><span>${f.label}</span>${sw(v === true, { label: f.label, name: f.name, do: 'flip' })}</label>`;
     const box =
         f.type === 'select'
@@ -371,7 +373,7 @@ const dataNav = () => [
     ['', [['tables', 'All tables', 'layers'], ['sql', 'SQL', 'terminal'], ['queries', 'Queries', 'braces'], ['changes', 'Changes', 'file-diff']]],
     ['Tables', Object.keys(schema().tables).map((t) => [`data/${encodeURIComponent(t)}`, t, t === 'users' ? 'lock' : 'table', project.counts[t]])],
 ];
-const inside = (n) => (n[3] || dataNav()).map(([h, l]) => [h, l.filter(([k]) => can(NEED[k] || 'viewer'))]);
+const inside = (n) => (n[3] || dataNav()).map(([h, l]) => [h, l.filter(([k]) => can(NEED[k] || 'viewer') && (k !== 'sql' || me.personal))]);
 const dock = () => (project.panel ? PANEL.map((n) => n[0]) : ['overview', 'data', 'people', 'logs']);
 let cur = {};
 let turn = 0;

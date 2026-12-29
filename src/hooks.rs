@@ -29,6 +29,11 @@ pub fn known(schema: &crate::schema::Schema, list: &[String]) -> Result<Vec<Stri
         .collect()
 }
 
+/// Whether these events carry personal data.
+pub fn personal(schema: &crate::schema::Schema, list: &[String]) -> bool {
+    list.iter().any(|w| w.split_once('.').is_none_or(|(t, _)| schema.is_personal(t)))
+}
+
 pub async fn on_event(app: &App, e: &Event) -> crate::error::Result<()> {
     for r in app.db.admin_read("select id, events from _webhooks where enabled = 1", &[]).await? {
         let events: Vec<String> = serde_json::from_str(&r[1].text()).unwrap_or_default();

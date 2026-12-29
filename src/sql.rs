@@ -72,6 +72,8 @@ pub struct Compiler<'a, 'p> {
     pub params: Params<'p>,
     /// The caller is an administrator: read rules are not added to links in filters.
     pub bypass: bool,
+    /// Personal fields may not be asked about.
+    pub veil: bool,
     /// Permissions of a server key or a function: a link must not lead to a table they do not name.
     pub can: Option<&'a crate::functions::Can>,
 }
@@ -376,6 +378,9 @@ impl<'a> Compiler<'a, '_> {
             let t = self.schema.tables.get(&table).ok_or_else(|| format!("no table {table}"))?;
             let f = t.field(name).filter(|f| !(env.filter && !self.bypass && f.hidden));
             let f = f.ok_or_else(|| format!("no field {table}.{name}"))?;
+            if env.filter && self.veil && f.personal {
+                return Err(format!("{table}.{name} {}", crate::records::CLOSED));
+            }
             rest = &rest[1..];
             let mut cols = self.base_columns(&base, name, &f, env.filter)?;
             if env.filter
@@ -444,7 +449,7 @@ impl<'a> Compiler<'a, '_> {
             .tables
             .get(USERS)
             .and_then(|t| t.field(name))
-            .filter(|f| !(asked && (f.hidden || f.read.is_some())));
+            .filter(|f| !(asked && (f.hidden || f.read.is_some() || self.veil && f.personal)));
         let f = f.ok_or_else(|| format!("no field users.{name}"))?;
         let t = ty(&f);
         if t == Ty::Point {
@@ -712,6 +717,7 @@ pub fn rule_problems(s: &Schema) -> Vec<Problem> {
                     auth: if dialect == Dialect::Sqlite { AuthSrc::Values(&nobody) } else { AuthSrc::Session },
                     params: Params::Bound(&mut params),
                     bypass: false,
+                    veil: false,
                     can: None,
                 };
                 let env = Env {
@@ -745,6 +751,7 @@ pub fn alone(s: &Schema, dialect: Dialect, who: &Auth, rule: &str, params: &mut 
         auth: AuthSrc::Values(who),
         params: Params::Bound(params),
         bypass: false,
+        veil: false,
         can: None,
     };
     c.parse_condition(rule, &Env { table: USERS.into(), record: None, next: None, filter: false })
@@ -795,6 +802,7 @@ code = { type = "text", read = "record.assignee == auth.id" }
             auth: AuthSrc::Values(&me),
             params: Params::Bound(&mut params),
             bypass: false,
+            veil: false,
             can: None,
         };
         let env = Env { table: "visits".into(), record: Some(Base::Alias("t".into())), next: None, filter: true };

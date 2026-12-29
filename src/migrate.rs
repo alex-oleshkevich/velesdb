@@ -521,6 +521,16 @@ pub async fn prepare(db: &Db) -> Res<Schema> {
     if let Some(s) = stored_schema(db).await? {
         let mut tx = db.write(Who::Admin).await?;
         tx.batch(&ddl::system(db.dialect(), app_role(db))).await?;
+        // Projects made before this column. SQLite has no `add column if not exists`.
+        let has = match db.dialect() {
+            Dialect::Sqlite => "select 1 from pragma_table_info('_admins') where name = 'personal'",
+            Dialect::Postgres => {
+                "select 1 from pg_attribute where attrelid = '_admins'::regclass and attname = 'personal'"
+            }
+        };
+        if tx.query(has, &[]).await?.is_empty() {
+            tx.batch("alter table _admins add column personal bigint not null default 0").await?;
+        }
         after_tables(&mut tx, db, &s).await?;
         tx.commit().await?;
         return Ok(s);

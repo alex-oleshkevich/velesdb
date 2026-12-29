@@ -27,8 +27,15 @@ pub fn literal(schema: &Schema, f: &Field, d: Dialect) -> Option<String> {
     if v.len() != 1 || v[0] == Val::Null {
         return None;
     }
-    let mut c =
-        Compiler { schema, dialect: d, auth: AuthSrc::Session, params: Params::Inline, bypass: true, can: None };
+    let mut c = Compiler {
+        schema,
+        dialect: d,
+        auth: AuthSrc::Session,
+        params: Params::Inline,
+        bypass: true,
+        veil: false,
+        can: None,
+    };
     Some(c.bind(v.into_iter().next()?, ty(f)))
 }
 
@@ -144,6 +151,7 @@ fn rule_sql(s: &Schema, table: &str, e: &expr::Expr, record: &str, next: Option<
         auth: AuthSrc::Session,
         params: Params::Inline,
         bypass: false,
+        veil: false,
         can: None,
     };
     let env = Env {
@@ -356,7 +364,8 @@ create table if not exists _keys (
   id text primary key, name text not null, hash text not null unique, hint text not null, can text not null,
   created_at bigint not null, used_at bigint, expires_at bigint, revoked_at bigint);
 create table if not exists _admins (
-  user_id text primary key references users (id) on delete cascade, role text not null, created_at bigint not null);
+  user_id text primary key references users (id) on delete cascade, role text not null, created_at bigint not null,
+  personal bigint not null default 0);
 create table if not exists _audit (
   id KEY, at bigint not null, actor text not null, action text not null, target text not null, detail text not null);
 create table if not exists _files (

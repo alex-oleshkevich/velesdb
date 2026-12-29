@@ -265,6 +265,7 @@ async fn load(
                     auth: crate::sql::AuthSrc::Session,
                     params: Params::Bound(&mut params),
                     bypass: true,
+                    veil: false,
                     can: None,
                 };
                 for (k, v) in &v {

@@ -64,7 +64,12 @@ impl Caller {
     pub fn scope<'a>(&'a self, app: &'a App, schema: &'a crate::schema::Schema) -> Scope<'a> {
         let admin = if let Caller::Admin { session, .. } = self { Some(session) } else { None };
         let staff = admin.is_some_and(|s| s.admin.as_deref() == Some("owner"));
-        Scope { staff, me: admin.map(|s| s.user.as_str()), can: self.can(), ..app.scope(schema, self.person()) }
+        let me = admin.map(|s| s.user.as_str());
+        Scope { staff, me, veil: self.veiled(), can: self.can(), ..app.scope(schema, self.person()) }
+    }
+    /// Someone of the studio who may not see personal data. Looking as another person does not lift it.
+    pub fn veiled(&self) -> bool {
+        matches!(self, Caller::Admin { session, .. } | Caller::As { session, .. } if !session.personal)
     }
     pub fn can(&self) -> Option<&Can> {
         match self {
@@ -777,7 +782,7 @@ async fn me(State(app): St, c: Caller) -> Result<Json<Value>> {
         .await?;
     let user = app.scope(&schema, Some(a)).own().await?;
     Ok(Json(json!({
-        "user": user, "admin": s.admin, "mfa": s.mfa, "totp": !totp.is_empty(), "via": s.via,
+        "user": user, "admin": s.admin, "personal": s.personal, "mfa": s.mfa, "totp": !totp.is_empty(), "via": s.via,
         "sudo": auth::need_sudo(s).is_ok(),
     })))
 }
@@ -1033,9 +1038,12 @@ async fn download(
             can.need("files", "read")?;
         }
         // A link in the studio cannot send the header of an administrator.
-        let person =
-            if matches!(&c, Caller::Person { session, .. } if session.admin.is_some()) { None } else { c.person() };
-        crate::files::readable(&app, &id, person).await?
+        let studio = match &c {
+            Caller::Person { session, .. } if session.admin.is_some() => Some(!session.personal),
+            _ => None,
+        };
+        let person = if studio.is_some() { None } else { c.person() };
+        crate::files::readable(&app, &id, person, studio.unwrap_or_else(|| c.veiled())).await?
     };
     let tag = format!("\"{}\"", &f.sha256[..32]);
     let same = h.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(tag.as_str());
@@ -1087,7 +1095,7 @@ async fn file_link(State(app): St, c: Caller, Path(id): Path<String>, Body2(l): 
     if let Caller::Key { can, .. } = &c {
         can.need("files", "read")?;
     }
-    crate::files::readable(&app, &id, c.person()).await?;
+    crate::files::readable(&app, &id, c.person(), c.veiled()).await?;
     if !(1..=10_080).contains(&l.minutes) {
         return Err(Error::field("minutes", "is from 1 to 10080"));
     }
