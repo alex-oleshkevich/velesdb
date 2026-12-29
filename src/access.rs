@@ -2,7 +2,7 @@ use crate::db::{Tx, Who};
 use crate::error::{Error, Result};
 use crate::expr::{self, Expr, Op};
 use crate::records::Scope;
-use crate::schema::{Action, Field, Schema};
+use crate::schema::{Action, Field, Schema, USERS};
 use crate::sql::{Auth, AuthSrc, Base, Compiler, Dialect, Env, Params};
 use crate::value::Row;
 use serde::{Deserialize, Serialize};
@@ -130,7 +130,7 @@ pub fn wider(old: &Schema, new: &Schema) -> Vec<Json> {
     out
 }
 
-/// What a change does to personal data that is only for those who may see it already.
+/// The place where a change opens personal data, or could. Only those who see it already may do that.
 pub fn unveils(old: &Schema, new: &Schema) -> Option<String> {
     let plain = |f: &Field| Field { note: String::new(), ..f.clone() };
     for (tn, t) in &old.tables {
@@ -141,6 +141,13 @@ pub fn unveils(old: &Schema, new: &Schema) -> Option<String> {
             if indexed || now.fields.get(n).is_some_and(|x| plain(x) != plain(f)) {
                 return Some(format!("{tn}.{n}"));
             }
+        }
+    }
+    // Every new person starts with these values, and rules trust them.
+    let usual = |s: &Schema, n: &str| s.tables[USERS].fields.get(n).and_then(|f| f.default.clone());
+    for n in old.trusted_user_fields().into_iter().chain(new.trusted_user_fields()) {
+        if usual(old, &n) != usual(new, &n) {
+            return Some(format!("{USERS}.{n}"));
         }
     }
     wider(old, new).iter().filter(|w| w["action"] == "read").find_map(|w| {

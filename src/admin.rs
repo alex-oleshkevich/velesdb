@@ -763,7 +763,7 @@ async fn person_add(State(app): St, c: Caller, Body2(mut r): Body2<Row>) -> Out 
     let invite = r.shift_remove("invite") == Some(true.into());
     let schema = app.schema();
     let scope = c.scope(&app, &schema);
-    if let Some(n) = r.iter().find(|(n, v)| !scope.may_grant(n, v)).map(|x| x.0) {
+    if let Some(n) = r.iter().find(|(n, v)| !scope.may_grant(n, v, true)).map(|x| x.0) {
         return Err(Error::field(n, crate::records::GRANTS));
     }
     let id = auth::add_user(&app, r.clone(), password, true).await?;

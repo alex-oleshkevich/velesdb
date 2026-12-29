@@ -1896,7 +1896,8 @@ both!(personal_fields_need_the_right, s, {
     n.tables.get_mut("users").unwrap().rules.read = Some("record.id == auth.id".into());
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n.clone() }))).await;
     let (zoe, _) = s.person("zoe", "dispatcher", "red").await;
-    s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "assignee": zoe }))).await;
+    let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "assignee": zoe }))).await;
+    let visit = v["id"].as_str().unwrap();
     s.ok("POST", "/auth/link", As::Visitor, Some(json!({ "email": "zoe@x.de" }))).await;
     s.letter("zoe@x.de", "link").await;
     let pic = reqwest::multipart::Part::bytes(b"of zoe").file_name("zoe.txt");
@@ -1905,7 +1906,7 @@ both!(personal_fields_need_the_right, s, {
     let f: Value = r.send().await.unwrap().json().await.unwrap();
     let file = format!("/files/{}", f["data"][0]["id"].as_str().unwrap());
     let c = json!({ "name": "C", "passport": [f["data"][0]["id"]] });
-    s.ok("POST", "/api/customers", As::Admin, Some(c)).await;
+    let customer = s.ok("POST", "/api/customers", As::Admin, Some(c)).await["id"].as_str().unwrap().to_string();
     s.ok("PUT", "/admin/queries/mails", As::Admin, Some(json!({ "sql": "select email from users", "who": "key" })))
         .await;
 
@@ -1976,8 +1977,11 @@ both!(personal_fields_need_the_right, s, {
     to.tables.insert("clients".into(), moved);
     to.tables.get_mut("visits").unwrap().fields["customer"].to = Some("clients".into());
     let renamed = json!({ "schema": to, "rename_table": [{ "from": "customers", "to": "clients" }] });
+    let mut usual = n.clone();
+    usual.tables.get_mut("users").unwrap().fields["role"].default = Some("dispatcher".into());
     for (m, path, b) in [
         ("POST", "/admin/schema/apply", renamed),
+        ("POST", "/admin/schema/apply", json!({ "schema": usual })),
         ("POST", "/admin/sql", json!({ "sql": "select email from users" })),
         ("PUT", "/admin/queries/q", json!({ "sql": "select email from users", "who": "user" })),
         ("GET", "/q/mails", json!({})),
@@ -2016,6 +2020,16 @@ both!(personal_fields_need_the_right, s, {
     });
     assert!(wait.await.is_ok() && !got.contains("zoe"), "{got}");
 
+    s.ok("PATCH", &format!("/api/customers/{customer}"), As::Admin, Some(json!({ "passport": [] }))).await;
+    let v = s.ok("POST", "/api/photos", As::Admin, Some(json!({ "visit": visit }))).await;
+    let photo = format!("/api/photos/{}", v["id"].as_str().unwrap());
+    let steal = json!({ "file": [file[7..]] });
+    assert_eq!(call("PATCH", &photo, steal.clone()).await.0, 422, "a free file of somebody else");
+    assert_eq!(call("POST", "/api/photos", json!({ "visit": visit, "file": steal["file"] })).await.0, 422);
+    assert_eq!(call("GET", &file, json!({})).await.0, 403);
+    let back = json!({ "passport": steal["file"] });
+    s.ok("PATCH", &format!("/api/customers/{customer}"), As::Admin, Some(back)).await;
+
     let given = json!({ "role": "developer", "personal": true });
     s.ok("PUT", &format!("/admin/team/{dev}"), As::Admin, Some(given)).await;
     for path in
@@ -2031,8 +2045,12 @@ both!(personal_fields_need_the_right, s, {
     s.ok("PUT", &format!("/admin/team/{dev}"), As::Admin, Some(json!({ "role": "viewer" }))).await;
     assert!(call("GET", &one, json!({})).await.1.contains("zoe"), "a new role keeps the right");
 
-    let taken = json!({ "role": "viewer", "personal": false });
+    let taken = json!({ "role": "developer", "personal": false });
     s.ok("PUT", &format!("/admin/team/{dev}"), As::Admin, Some(taken)).await;
+    let mut n = (*s.app.schema()).clone();
+    n.tables.get_mut("users").unwrap().fields["email"].personal = false;
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    assert_eq!(call("PATCH", &one, json!({ "email": "dev+1@x.de" })).await.0, 422, "an address opens the account");
     let plain = Field::of(Kind::Files);
     for f in [None, Some(plain)] {
         let mut n = (*s.app.schema()).clone();

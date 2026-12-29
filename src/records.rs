@@ -578,12 +578,33 @@ impl<'a> Scope<'a> {
 
     /// Whoever sees no personal data gives nobody a role or a field that rules trust: signed in to the app
     /// as that person, they would read it. The values every new person has are free.
-    pub fn may_grant(&self, n: &str, v: &Json) -> bool {
-        if !self.veil || n == "email" || !self.schema.trusted_user_fields().iter().any(|t| t == n) {
+    pub fn may_grant(&self, n: &str, v: &Json, fresh: bool) -> bool {
+        if n == "email" {
+            // Whoever changes the address of an account can take it.
+            return fresh || !self.veil;
+        }
+        if !self.veil || !self.schema.trusted_user_fields().iter().any(|t| t == n) {
             return true;
         }
         let usual = self.schema.tables[USERS].fields.get(n).and_then(|f| f.default.as_ref());
         usual.map_or(v.is_null(), |d| d == v)
+    }
+
+    /// A free file may come from a personal field: in an open one, whoever sees no personal data would read it.
+    async fn own_files(&self, tx: &mut Tx, t: &Table, table: &str, record: &str, row: &Row) -> Result<()> {
+        if !self.veil {
+            return Ok(());
+        }
+        for (n, _) in t.fields.iter().filter(|(_, f)| f.kind == Kind::Files) {
+            for id in row.get(n).and_then(Json::as_array).into_iter().flatten().filter_map(Json::as_str) {
+                let sql = "select 1 from _files where id = $1 and (owner = $2 or table_name = $3 and record_id = $4)";
+                let p = [id.into(), self.me.map(str::to_string).into(), table.into(), record.into()];
+                if tx.query(sql, &p).await?.is_empty() {
+                    return Err(Error::field(n, "names a file you did not upload"));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Checks what came from outside: known fields, types, own write rules.
@@ -609,7 +630,7 @@ impl<'a> Scope<'a> {
                 errors.insert(n.clone(), CLOSED.into());
                 continue;
             }
-            if table == USERS && !self.may_grant(n, v) {
+            if table == USERS && !self.may_grant(n, v, old.is_none()) {
                 errors.insert(n.clone(), GRANTS.into());
                 continue;
             }
@@ -721,6 +742,7 @@ impl<'a> Scope<'a> {
             )
             .await?;
         }
+        self.own_files(tx, t, table, &id, &row).await?;
         crate::files::claim(tx, t, table, &id, &row, self.person).await?;
         // The creator may have no right to read the row: then only its id comes back.
         let open = if self.person.is_none() { self.reach(table).is_ok() } else { t.rules.read.is_some() };
@@ -798,6 +820,7 @@ impl<'a> Scope<'a> {
         if tx.query(&sql, &params).await?.is_empty() {
             return Err(Error::forbidden("the update rule does not allow this"));
         }
+        self.own_files(tx, t, table, id, &row).await?;
         crate::files::claim(tx, t, table, id, &row, self.person).await?;
         if moved {
             // Letters and sessions of the old address must not open the account any more.
