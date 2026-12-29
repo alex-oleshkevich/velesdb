@@ -14,6 +14,7 @@ mod expr;
 mod files;
 mod functions;
 mod geo;
+mod history;
 mod hooks;
 mod http;
 mod jobs;

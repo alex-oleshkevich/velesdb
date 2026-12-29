@@ -1,6 +1,6 @@
 use crate::db::{Db, Tx, Who};
 use crate::ddl;
-use crate::schema::{Channel, Field, Index, Kind, Role, Rules, Schema, Table};
+use crate::schema::{Channel, Field, Index, Kind, Options, Role, Rules, Schema, Table};
 use crate::sql::{Dialect, columns, ident, quote};
 use crate::value::{Val, decode, encode, now_ms};
 use anyhow::{Context, bail, ensure};
@@ -40,6 +40,8 @@ pub struct Migration {
     pub indexes: Vec<SetIndexes>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<SetRules>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<SetOptions>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub describe: Vec<Describe>,
 }
@@ -129,6 +131,14 @@ pub struct SetRules {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SetOptions {
+    pub table: String,
+    #[serde(default)]
+    pub options: Options,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Describe {
     pub table: String,
     pub note: String,
@@ -155,6 +165,7 @@ impl Migration {
     pub fn is_risky(&self) -> bool {
         !(self.drop_field.is_empty() && self.drop_table.is_empty() && self.raw.is_empty() && self.rules.is_empty())
             || self.add_table.iter().any(|t| !t.table.rules.is_empty())
+            || !self.options.is_empty()
     }
 
     /// Values may be gone after it, so a copy is made before.
@@ -187,7 +198,8 @@ impl Migration {
             ensure!(!t.fields.contains_key(&r.to), "field {}.{} already exists", r.table, r.to);
             let (_, f) = t.fields.shift_remove_index(k).expect("found above");
             t.fields.shift_insert(k, r.to.clone(), f);
-            for n in t.indexes.iter_mut().flat_map(|i| &mut i.fields).filter(|n| **n == r.from) {
+            let named = t.indexes.iter_mut().flat_map(|i| &mut i.fields).chain(&mut t.options.search);
+            for n in named.filter(|n| **n == r.from) {
                 n.clone_from(&r.to);
             }
         }
@@ -234,6 +246,9 @@ impl Migration {
         for r in &self.rules {
             s.tables.get_mut(&r.table).with_context(|| format!("no table {}", r.table))?.rules.clone_from(&r.rules);
         }
+        for o in &self.options {
+            s.tables.get_mut(&o.table).with_context(|| format!("no table {}", o.table))?.options.clone_from(&o.options);
+        }
         for d in &self.describe {
             s.tables.get_mut(&d.table).with_context(|| format!("no table {}", d.table))?.note.clone_from(&d.note);
         }
@@ -279,6 +294,9 @@ impl Migration {
             }
             if o.rules != t.rules {
                 m.rules.push(SetRules { table: tn.clone(), rules: t.rules.clone() });
+            }
+            if o.options != t.options {
+                m.options.push(SetOptions { table: tn.clone(), options: t.options.clone() });
             }
             if o.note != t.note {
                 m.describe.push(Describe { table: tn.clone(), note: t.note.clone() });
@@ -386,6 +404,11 @@ pub fn plan(old: &Schema, m: &Migration, new: &Schema, d: Dialect) -> Res<Vec<St
     for (n, _) in was.iter().filter(|i| !will.contains(i)) {
         out.push(format!("drop index if exists {};\n", ident(n)));
     }
+    let copied: Vec<&String> = if d == Dialect::Sqlite { rebuilt(m) } else { vec![] };
+    let (found, finds) = (ddl::finds(old, d), ddl::finds(new, d));
+    // A copy of a table numbers its rows anew, so what points at them is made again.
+    let stays = |f: &(String, String, String)| found.contains(f) && !copied.contains(&&f.0);
+    out.extend(found.iter().filter(|f| !(finds.contains(f) && stays(f))).map(|f| f.2.clone()));
     let (had, has) =
         if d == Dialect::Postgres { (ddl::foreign_keys(old), ddl::foreign_keys(new)) } else { (vec![], vec![]) };
     for (t, n, _) in had.iter().filter(|k| !has.contains(k)) {
@@ -418,6 +441,7 @@ pub fn plan(old: &Schema, m: &Migration, new: &Schema, d: Dialect) -> Res<Vec<St
     }
     out.extend(has.iter().filter(|k| !had.contains(k)).map(|k| k.2.clone()));
     out.extend(will.iter().map(|(_, sql)| sql.replacen("index ", "index if not exists ", 1)));
+    out.extend(finds.iter().filter(|f| !stays(f)).map(|f| f.1.clone()));
     Ok(out)
 }
 
@@ -458,14 +482,18 @@ fn reshape_postgres(mid: &Schema, m: &Migration, new: &Schema, out: &mut Vec<Str
     Ok(())
 }
 
-/// SQLite changes a table by copying it, so all changes of one table are one copy.
-fn rebuild_sqlite(mid: &Schema, m: &Migration, new: &Schema, out: &mut Vec<String>) {
+fn rebuilt(m: &Migration) -> Vec<&String> {
     let mut names: Vec<&String> = m.change_field.iter().map(|f| &f.table).collect();
     names.extend(m.drop_field.iter().map(|f| &f.table));
     names.extend(m.add_field.iter().filter(|f| f.field.required || f.field.to.is_some()).map(|f| &f.table));
     names.sort();
     names.dedup();
-    for tn in names {
+    names
+}
+
+/// SQLite changes a table by copying it, so all changes of one table are one copy.
+fn rebuild_sqlite(mid: &Schema, m: &Migration, new: &Schema, out: &mut Vec<String>) {
+    for tn in rebuilt(m) {
         let (Some(t), Some(was)) = (new.tables.get(tn), mid.tables.get(tn)) else { continue };
         let copy = format!("_new_{tn}");
         let (mut into, mut from) = (Vec::new(), Vec::new());
@@ -541,6 +569,9 @@ pub async fn prepare(db: &Db) -> Res<Schema> {
                 }
             }
         }
+        for (_, sql) in s.tables.iter().flat_map(|(n, t)| ddl::indexes(n, t)) {
+            tx.batch(&sql.replacen("index ", "index if not exists ", 1)).await?;
+        }
         crate::files::mark(&mut tx, &s).await?;
         after_tables(&mut tx, db, &s).await?;
         tx.commit().await?;
@@ -609,6 +640,15 @@ pub struct Outcome {
 }
 
 /// Runs a migration in one transaction. A trial does everything and leaves nothing.
+/// Ours on SQLite. They come back with `ddl::sqlite_events`.
+pub async fn drop_triggers(tx: &mut Tx) -> Res<()> {
+    let sql = "select name from sqlite_master where type = 'trigger' and name like 'velesdb\\_%' escape '\\'";
+    for r in tx.query(sql, &[]).await? {
+        tx.batch(&format!("drop trigger {}", ident(&r[0].text()))).await?;
+    }
+    Ok(())
+}
+
 pub async fn run(db: &Db, old: &Schema, name: &str, m: &Migration, trial: bool) -> Res<Outcome> {
     let new = m.apply_to(old)?;
     let problems = new.problems();
@@ -627,11 +667,7 @@ pub async fn run(db: &Db, old: &Schema, name: &str, m: &Migration, trial: bool) 
         // Policies hold on to columns, so they go first and come back in `after_tables`.
         tx.batch(&ddl::policies(&Schema::default(), app_role(db))?).await?;
     } else {
-        for t in old.tables.keys() {
-            for a in ["insert", "update", "delete"] {
-                tx.batch(&format!("drop trigger if exists {}", ident(&format!("velesdb_{t}_{a}")))).await?;
-            }
-        }
+        drop_triggers(&mut tx).await?;
     }
     let raw: Vec<String> = m.raw.iter().filter_map(|r| r.sql(db.dialect())).collect();
     for s in &sql {
@@ -660,6 +696,7 @@ pub async fn run(db: &Db, old: &Schema, name: &str, m: &Migration, trial: bool) 
             tx.query(sql, &[t.clone().into(), f.clone().into()]).await?;
         }
     }
+    crate::history::follow(&mut tx, m, &m.renamed(old)?).await?;
     crate::files::mark(&mut tx, &new).await?;
     if db.dialect() == Dialect::Postgres {
         check_text(&mut tx, old, m).await?;

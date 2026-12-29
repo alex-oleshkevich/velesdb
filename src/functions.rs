@@ -148,6 +148,7 @@ async fn serve(app: &App, name: &str, setup: &Setup, ask: &Json) -> Result<Json>
         what @ ("create" | "update" | "delete") => {
             setup.can.need(table, "write")?;
             let mut tx = app.db.write(Who::Admin).await?;
+            tx.by(&format!("function:{name}")).await?;
             let row = match what {
                 "create" => Json::Object(scope.create_in(&mut tx, table, &body()?).await?),
                 "update" => Json::Object(scope.update_in(&mut tx, table, id, &body()?, None).await?),

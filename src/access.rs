@@ -209,6 +209,13 @@ pub fn unveils(old: &Schema, new: &Schema) -> Option<String> {
             }
         }
     }
+    // What goes and what stays would tell about the values.
+    if let Some((tn, _)) = new.tables.iter().find(|(tn, t)| {
+        let was = old.tables.get(*tn).and_then(|o| o.options.expire.as_ref());
+        t.options.expire.is_some() && t.options.expire.as_ref() != was && old.is_personal(tn)
+    }) {
+        return Some(format!("{tn}.options.expire"));
+    }
     // Every new person starts with these values, and rules trust them.
     let usual = |s: &Schema, n: &str| s.tables[USERS].fields.get(n).and_then(|f| f.default.clone());
     for n in old.trusted_user_fields().into_iter().chain(new.trusted_user_fields()) {

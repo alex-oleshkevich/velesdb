@@ -46,6 +46,14 @@ impl Leaving {
             &[since.into(), id.into()],
         )
         .await?;
+        tx.query(&format!("delete from _history where (table_name, record_id) in ({gone})"), &[since.into()]).await?;
+        tx.query(
+            &format!(
+                "update _files set table_name = null, record_id = null, field = null where (table_name, record_id) in ({gone})"
+            ),
+            &[since.into()],
+        )
+        .await?;
         tx.query("delete from _inbox where recipient = $1", &[email.into()]).await?;
         tx.query("delete from _codes where user_id = $1 or email = $2", &[id.into(), email.into()]).await?;
         tx.query("delete from _track where person = $1", &[id.into()]).await?;

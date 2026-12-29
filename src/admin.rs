@@ -48,6 +48,8 @@ pub fn router() -> Router<Arc<App>> {
         .route("/admin/team/{id}", put(team_set).delete(team_drop))
         .route("/admin/keys", get(keys).post(key_add))
         .route("/admin/keys/{id}", delete(key_drop))
+        .route("/admin/history", get(history))
+        .route("/admin/history/{id}/restore", post(history_restore))
         .route("/admin/logins", get(logins).post(login_add))
         .route("/admin/logins/{login}", delete(login_drop))
         .route("/admin/settings", get(settings).patch(settings_set))
@@ -562,6 +564,7 @@ fn rebase(c: &ChangeSet, main: &Schema) -> (Schema, Vec<String>) {
         let Some(t) = out.tables.get_mut(n) else { continue };
         part!(format!("{n}.rules"), b.rules, m.rules, x.rules, t.rules.clone_from(&m.rules));
         part!(format!("{n}.indexes"), b.indexes, m.indexes, x.indexes, t.indexes.clone_from(&m.indexes));
+        part!(format!("{n}.options"), b.options, m.options, x.options, t.options.clone_from(&m.options));
         part!(format!("{n}.note"), b.note, m.note, x.note, t.note.clone_from(&m.note));
         for f in b.fields.keys().chain(m.fields.keys()) {
             let (bf, mf, xf) = (b.fields.get(f), m.fields.get(f), x.fields.get(f));
@@ -849,6 +852,7 @@ async fn person_change(State(app): St, c: Caller, Path(id): Path<String>, Body2(
         crate::panel::dismiss(&app, &id).await?;
     }
     let mut tx = app.db.write(Who::Admin).await?;
+    tx.by(&who.user).await?;
     if let Some(u) = &until {
         let ms: Val = match u {
             Value::Null => Val::Null,
@@ -982,6 +986,16 @@ async fn logins(State(app): St, c: Caller) -> Out {
 async fn login_add(State(app): St, c: Caller, Body2(n): Body2<crate::logins::New>) -> Out {
     let who = careful(&c, "owner")?;
     crate::logins::create(&app, &who.user, n).await.map(Json)
+}
+
+async fn history(State(app): St, c: Caller, Query(a): Query<crate::history::Ask>) -> Out {
+    admin(&c, "viewer")?;
+    crate::history::list(&app, &c, &a).await.map(Json)
+}
+
+async fn history_restore(State(app): St, c: Caller, Path(id): Path<i64>) -> Out {
+    let who = admin(&c, "developer")?;
+    crate::history::restore(&app, &c, &who.user, id).await.map(Json)
 }
 
 async fn login_drop(State(app): St, c: Caller, Path(l): Path<String>) -> Result<StatusCode> {
@@ -1921,6 +1935,7 @@ async fn import(State(app): St, c: Caller, Path(t): Path<String>, Body2(i): Body
     let mut errors = Vec::new();
     let mut good = 0;
     let mut tx = app.db.write(Who::Admin).await?;
+    tx.by(&who.user).await?;
     for (k, r) in i.rows.iter().enumerate() {
         tx.batch("savepoint row_").await?;
         let done = match r.get("id").and_then(Value::as_str) {
