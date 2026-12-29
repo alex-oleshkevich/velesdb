@@ -128,6 +128,8 @@ pub fn indexes(name: &str, t: &Table) -> Vec<(String, String)> {
             out.push((n, sql));
         }
     };
+    // The order of a list when nobody asks for another.
+    add(vec!["created_at".into(), "id".into()], false);
     for (n, f) in &t.fields {
         if f.unique {
             add(vec![n.clone()], true);
@@ -189,8 +191,9 @@ pub fn find(table: &str, words: &[String], d: Dialect) -> (String, String) {
     let n = find_name(table);
     match d {
         // The rows are found first and the rules look at them after: under rules Postgres would not use the index.
+        // An array and not `in (select)`: the planner cannot see how many rows a function gives.
         Dialect::Postgres => (
-            format!("t.\"id\" in (select f from velesdb.{}($) f)", ident(&n)),
+            format!("t.\"id\" = any(array(select f from velesdb.{}($) f))", ident(&n)),
             words.iter().map(|w| format!("'{w}':*")).collect::<Vec<_>>().join(" & "),
         ),
         Dialect::Sqlite => (
@@ -382,7 +385,7 @@ end $$;
         if !t.options.search.is_empty() {
             let f = format!("velesdb.{}", ident(&find_name(tn)));
             out += &format!(
-                "create function {f}(q text) returns setof text language sql stable security definer set search_path = pg_catalog, pg_temp \
+                "create function {f}(q text) returns setof text language sql stable security definer set search_path = pg_catalog, pg_temp set enable_seqscan = off \
                  as $f$ select \"id\" from public.{tq} where {} @@ to_tsquery('simple'::regconfig, q) $f$;\n\
                  revoke all on function {f}(text) from public; grant execute on function {f}(text) to {role};\n",
                 words(t)

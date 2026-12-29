@@ -569,6 +569,9 @@ pub async fn prepare(db: &Db) -> Res<Schema> {
                 }
             }
         }
+        for (_, sql) in s.tables.iter().flat_map(|(n, t)| ddl::indexes(n, t)) {
+            tx.batch(&sql.replacen("index ", "index if not exists ", 1)).await?;
+        }
         crate::files::mark(&mut tx, &s).await?;
         after_tables(&mut tx, db, &s).await?;
         tx.commit().await?;
