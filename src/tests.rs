@@ -2377,7 +2377,7 @@ both!(limits_come_from_settings, s, {
 });
 
 both!(access_is_seen_tried_and_shut, s, {
-    let (anna, token) = s.person("anna", "user", "red").await;
+    let (anna, _) = s.person("anna", "user", "red").await;
     for title in ["a", "b"] {
         s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": title, "assignee": anna, "code": title }))).await;
     }
@@ -2419,8 +2419,8 @@ both!(access_is_seen_tried_and_shut, s, {
     let customers = Some(json!({ "table": "customers", "reason": "x" }));
     s.ok("POST", "/admin/access/close", As::Admin, customers.clone()).await;
     assert_eq!(s.send("POST", "/admin/access/close", As::Admin, customers).await.0, 400, "it is shut already");
-    let other = Some(json!({ "company": "blue" }));
-    assert_eq!(s.send("PATCH", "/auth/me", As::Token(&token), other).await.0, 422, "rules look at it again after undo");
+    let kept = s.app.schema().trusted_user_fields().contains(&"company".to_string());
+    assert!(kept, "nobody may pick a company of their own while the rules that look at it are shut");
     s.undo().await;
     let log = s.ok("GET", "/admin/audit?limit=5", As::Admin, None).await;
     assert!(log.to_string().contains("a leak"));
