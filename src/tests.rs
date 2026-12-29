@@ -2377,7 +2377,7 @@ both!(limits_come_from_settings, s, {
 });
 
 both!(access_is_seen_tried_and_shut, s, {
-    let (anna, _) = s.person("anna", "user", "red").await;
+    let (anna, token) = s.person("anna", "user", "red").await;
     for title in ["a", "b"] {
         s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": title, "assignee": anna, "code": title }))).await;
     }
@@ -2411,10 +2411,29 @@ both!(access_is_seen_tried_and_shut, s, {
     assert_eq!(s.send("POST", "/admin/access/close", As::Admin, close(" ")).await.0, 422);
     assert_eq!(s.send("POST", "/admin/access/close", As::Visitor, close("x")).await.0, 401);
     s.ok("POST", "/admin/access/close", As::Admin, close("a leak")).await;
-    assert_eq!(s.get("visits", &[], As::Visitor).await.0, 403);
+    assert!(s.titles("id != null", As::Visitor).await.is_empty());
+    assert_eq!(s.send("POST", "/api/visits", As::Visitor, Some(json!({ "title": "c" }))).await.0, 403);
     assert_eq!(s.titles("id != null", As::Admin).await, ["a", "b"]);
+    let customers = Some(json!({ "table": "customers", "reason": "x" }));
+    s.ok("POST", "/admin/access/close", As::Admin, customers.clone()).await;
+    assert_eq!(s.send("POST", "/admin/access/close", As::Admin, customers).await.0, 400, "it is shut already");
+    let other = Some(json!({ "company": "blue" }));
+    assert_eq!(s.send("PATCH", "/auth/me", As::Token(&token), other).await.0, 422, "rules look at it again after undo");
+    s.undo().await;
     let log = s.ok("GET", "/admin/audit?limit=5", As::Admin, None).await;
     assert!(log.to_string().contains("a leak"));
     s.undo().await;
-    assert_eq!(s.get("visits", &[], As::Visitor).await.0, 200, "undo opens it again");
+    assert_eq!(s.titles("id != null", As::Visitor).await, ["a"], "undo opens it again");
 });
+
+#[test]
+fn the_proxy_names_the_client() {
+    let of = |l: &[&[u8]]| {
+        let v = l.iter().map(|b| ("x-forwarded-for".parse().unwrap(), axum::http::HeaderValue::from_bytes(b).unwrap()));
+        http::forwarded(&v.collect())
+    };
+    assert_eq!(of(&[]), None);
+    assert_eq!(of(&[b"10.0.0.1, 1.2.3.4"]).unwrap(), "1.2.3.4");
+    assert_eq!(of(&[b"10.0.0.1", b"1.2.3.4"]).unwrap(), "1.2.3.4");
+    assert_eq!(of(&[b"\xff, 1.2.3.4"]).unwrap(), "1.2.3.4", "odd bytes must not bring the address of the proxy");
+}

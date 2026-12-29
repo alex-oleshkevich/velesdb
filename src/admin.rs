@@ -694,7 +694,12 @@ async fn access_close(State(app): St, c: Caller, Body2(s): Body2<Shut>) -> Out {
     let old = app.schema();
     let mut new = (*old).clone();
     let t = new.tables.get_mut(&s.table).ok_or_else(|| Error::field("table", "does not exist"))?;
-    t.rules = crate::schema::Rules::default();
+    // The words stay: fields of people that rules look at must not become theirs to change while the table is shut.
+    for r in [&mut t.rules.read, &mut t.rules.create, &mut t.rules.update, &mut t.rules.delete].into_iter().flatten() {
+        if !r.ends_with(" && false") {
+            *r = format!("({r}) && false");
+        }
+    }
     let m = Migration::diff(&old, &new, vec![], vec![]).map_err(wrong)?;
     apply(&app, &who.user, &migrate::stamped(&format!("close-{}", s.table)), &m, &s.reason).await.map(Json)
 }

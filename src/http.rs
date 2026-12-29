@@ -238,14 +238,17 @@ impl FromRequestParts<Arc<App>> for Client {
     }
 }
 
+/// The last address is the one our own proxy wrote, earlier ones are whatever the client sent, bytes of any kind too.
+pub fn forwarded(h: &HeaderMap) -> Option<String> {
+    let last = h.get_all("x-forwarded-for").iter().next_back()?.as_bytes().rsplit(|b| *b == b',').next()?;
+    Some(String::from_utf8_lossy(last).trim().to_string())
+}
+
 fn client(app: &App, h: &HeaderMap, e: &axum::http::Extensions) -> Client {
     let text = |n: &str| h.get(n).and_then(|v| v.to_str().ok());
     let direct = e.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_string());
-    // The last address is the one our own proxy wrote, earlier ones are whatever the client sent.
-    let last = h.get_all("x-forwarded-for").iter().next_back().and_then(|v| v.to_str().ok());
-    let proxied = last.filter(|_| app.config.trust_proxy).and_then(|v| v.rsplit(',').next());
     Client {
-        ip: proxied.map(|s| s.trim().to_string()).or(direct).unwrap_or_default(),
+        ip: forwarded(h).filter(|_| app.config.trust_proxy).or(direct).unwrap_or_default(),
         agent: text("user-agent").unwrap_or("").into(),
     }
 }
