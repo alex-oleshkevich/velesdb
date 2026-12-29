@@ -120,8 +120,14 @@ pub async fn events(
     let mut list = Vec::new();
     for s in subs {
         c.allows(&s.table, "read")?;
-        let l =
-            Listener { table: s.table, id: s.id, filter: s.filter, person: c.person().cloned(), can: c.can().cloned() };
+        let l = Listener {
+            table: s.table,
+            id: s.id,
+            filter: s.filter,
+            person: c.person().cloned(),
+            veil: c.veiled(),
+            can: c.can().cloned(),
+        };
         l.check(&schema)?;
         list.push(l);
     }
@@ -262,8 +268,12 @@ impl Line {
             }
             Opened::Person(id) | Opened::Admin(id) | Opened::As { session: id, .. } => id,
         };
-        let sql = "select s.user_id, s.sudo_at, a.role from _sessions s left join _admins a on a.user_id = s.user_id where s.id = $1 and s.expires_at > $2";
+        let sql = "select s.user_id, s.sudo_at, a.role, a.personal from _sessions s left join _admins a on a.user_id = s.user_id where s.id = $1 and s.expires_at > $2";
         let r = self.app.db.admin_read(sql, &[id.into(), now_ms().into()]).await?.pop().ok_or_else(Error::sign_in)?;
+        if matches!(self.from, Opened::Admin(_) | Opened::As { .. }) {
+            let veil = r[2].text() != "owner" && r[3].int() == 0;
+            self.list.iter_mut().for_each(|l| l.veil = veil);
+        }
         if matches!(self.from, Opened::Admin(_)) {
             return if r[2].opt().is_some() { Ok(()) } else { Err(Error::sign_in()) };
         }

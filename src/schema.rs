@@ -224,6 +224,9 @@ pub struct Problem {
 }
 
 impl Schema {
+    pub fn is_personal(&self, table: &str) -> bool {
+        self.tables.get(table).is_some_and(|t| t.fields.values().any(|f| f.personal))
+    }
     /// A schema with the `users` table every project has.
     pub fn base() -> Schema {
         let mut s = Schema::default();

@@ -248,7 +248,7 @@ impl App {
     }
 
     pub fn scope<'a>(&'a self, schema: &'a Schema, person: Option<&'a Auth>) -> Scope<'a> {
-        Scope { schema, db: &self.db, person, staff: false, me: None, can: None }
+        Scope { schema, db: &self.db, person, staff: false, me: None, veil: false, can: None }
     }
 
     /// The person as rules see them, or `None` when the account is gone.

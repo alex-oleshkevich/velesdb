@@ -23,6 +23,8 @@ pub struct Session {
     pub mfa: bool,
     /// Role in the studio, when this session may enter it.
     pub admin: Option<String>,
+    /// Sees personal fields of other people in the studio.
+    pub personal: bool,
     pub by_panel: bool,
     /// Who really sits there when an administrator signed in as this person.
     pub via: Option<String>,
@@ -156,7 +158,7 @@ pub async fn add_user(app: &App, mut fields: Row, password: Option<String>, trus
         None => None,
     };
     let mut tx = app.db.write(Who::Admin).await?;
-    let scope = Scope { schema: &schema, db: &app.db, person: None, staff: false, me: None, can: None };
+    let scope = Scope { schema: &schema, db: &app.db, person: None, staff: false, me: None, veil: false, can: None };
     let row = scope.create_in(&mut tx, USERS, &fields).await?;
     let id = row["id"].as_str().unwrap_or_default().to_string();
     tx.query("update _accounts set password = $1 where user_id = $2", &[hash.into(), id.clone().into()]).await?;
@@ -296,7 +298,7 @@ pub async fn session(app: &App, token: &str) -> Result<Option<Session>> {
     let r = app
         .db
         .admin_read(
-            "select s.id, s.user_id, s.sudo_at, s.mfa, a.role, s.via, s.seen_at, c.banned_until, s.expires_at, s.method
+            "select s.id, s.user_id, s.sudo_at, s.mfa, a.role, s.via, s.seen_at, c.banned_until, s.expires_at, s.method, a.personal
              from _sessions s join _accounts c on c.user_id = s.user_id left join _admins a on a.user_id = s.user_id
              where s.hash = $1 and (s.via is null or exists (
                  select 1 from _admins o join _accounts b on b.user_id = o.user_id
@@ -320,6 +322,7 @@ pub async fn session(app: &App, token: &str) -> Result<Option<Session>> {
         sudo_at: r[2].int(),
         mfa: r[3].int() != 0,
         by_panel: r[9].text().starts_with("panel"),
+        personal: r[4].text() == "owner" || r[10].int() != 0,
         admin: r[4].opt().filter(|_| via.is_none()),
         via,
     }))

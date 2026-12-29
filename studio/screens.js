@@ -1,4 +1,4 @@
-import { addPasskey, api, ask, av, bare, bars, btn, can, code, copy, day, draw, redrawWith, edit, forget, form, get, go, grid, html, ib, icon, input, kv, label, loadSchema, many, me, mono, none, num, pane, passkey, post, project, query, read, save, schema, sec, setChange, show, size, st, start, sure, sw, tag, titleOf, toast, turnTo, when } from '/studio/app.js';
+import { addPasskey, api, ask, av, bare, bars, btn, can, closed, code, copy, day, draw, redrawWith, edit, forget, form, get, go, grid, html, ib, icon, input, kv, label, loadSchema, many, me, mono, none, num, pane, passkey, post, project, query, read, save, schema, sec, setChange, show, size, st, start, sure, sw, tag, titleOf, toast, turnTo, when } from '/studio/app.js';
 
 export const screens = {};
 const enc = encodeURIComponent;
@@ -157,7 +157,9 @@ const tabs = (t, at) => [['Records', `data/${enc(t)}`, 'data'], ['Fields', `fiel
 
 /* records */
 const yes = () => html`<span role="img" aria-label="Yes">${icon('check')}</span>`;
+const veil = () => html`<span class="faint">Hidden</span>`;
 const cell = (f, v, name, known) => {
+    if (closed(f)) return veil();
     if (v === null || v === undefined) return html`<span class="faint">null</span>`;
     switch (f?.type) {
         case 'bool':
@@ -182,6 +184,8 @@ const cell = (f, v, name, known) => {
             return v;
     }
 };
+const HIDDEN = Symbol();
+const seen = (f, v) => (closed(f) ? HIDDEN : v);
 const RIGHT = ['int', 'float', 'decimal'];
 const allFields = (t) => ({ id: { type: 'text' }, ...t.fields, created_at: { type: 'datetime' }, updated_at: { type: 'datetime' } });
 const picked = new Map();
@@ -198,6 +202,7 @@ const here = (t) => {
 };
 const field = (n, f, v, known, files) => {
     const base = { name: n, label: n };
+    if (v === HIDDEN) return { ...base, off: true };
     if (f.type === 'bool') return f.required ? { ...base, type: 'bool', value: v } : { ...base, type: 'select', options: [['', ''], ['true', 'true'], ['false', 'false']], value: v ?? '' };
     if (f.type === 'choice') return { ...base, type: 'select', options: [...new Set([...(f.required ? [] : ['']), ...f.choices, v ?? f.choices[0]])], value: v };
     if (f.type === 'json') return { ...base, type: 'area', value: v === null || v === undefined ? '' : JSON.stringify(v, null, 2) };
@@ -231,7 +236,7 @@ const values = (t, form, old) => {
     const row = {};
     const lf = (s) => String(s).replace(/\r\n?/g, '\n');
     for (const [n, f] of Object.entries(t.fields)) {
-        if (!(n in form)) continue;
+        if (!(n in form) || (old && closed(f))) continue;
         if (old && lf(form[n]) === lf(field(n, f, old[n]).value ?? '')) continue;
         const v = parse({ ...f, name: n }, typeof form[n] === 'string' ? lf(form[n]) : form[n]);
         if (JSON.stringify(v) !== JSON.stringify(old ? (old[n] ?? null) : null) && !(v !== null && !old && Array.isArray(v) && !v.length)) row[n] = v;
@@ -312,8 +317,8 @@ screens.data = async ([t, id], q) => {
     const top = titleOf(t) || 'id';
     const under = Object.keys(def.fields).filter((n) => n !== top).slice(0, 8);
     const cols = Object.entries(fields).filter(([n]) => n !== 'updated_at').map(([n, f]) => ({
-        h: n, sort: ['json', 'choices', 'files', 'point'].includes(f.type) ? '' : n, r: RIGHT.includes(f.type),
-        sorted: sorted === n ? 'asc' : sorted === `-${n}` ? 'desc' : '', m: n === top ? 't' : under.includes(n) ? 's' : '', small: (r) => ((r[n] ?? null) !== null ? cell(f, r[n], n, known[f.to]) : n === top ? cell(fields.id, r.id, 'id') : ''), v: (r) => (f.hidden && !(n in r) ? '' : cell(f, r[n], n, known[f.to])),
+        h: n, sort: closed(f) || ['json', 'choices', 'files', 'point'].includes(f.type) ? '' : n, r: RIGHT.includes(f.type),
+        sorted: sorted === n ? 'asc' : sorted === `-${n}` ? 'desc' : '', m: n === top ? 't' : under.includes(n) ? 's' : '', small: (r) => ((r[n] ?? null) !== null || (closed(f) && n !== top) ? cell(f, r[n], n, known[f.to]) : n === top ? cell(fields.id, r.id, 'id') : ''), v: (r) => (f.hidden && !(n in r) ? '' : cell(f, r[n], n, known[f.to])),
     }));
     let side;
     const on = {
@@ -326,18 +331,20 @@ screens.data = async ([t, id], q) => {
         uncheck: () => (check.clear(), draw()),
         dropMany: () => sure(`Delete ${check.size} records`, 'Delete', () => post('/api/batch', [...check].map((x) => ({ do: 'delete', table: t, id: x })))).then((ok) => ok && (check.clear(), toast('Deleted'), draw())),
         changeMany: () =>
-            ask(`Change ${check.size} records`, [{ name: 'field', label: 'Field', type: 'select', options: Object.keys(def.fields) }, { name: 'value', label: 'Value' }], 'Save', (v) =>
+            ask(`Change ${check.size} records`, [{ name: 'field', label: 'Field', type: 'select', options: Object.keys(def.fields).filter((n) => !closed(def.fields[n])) }, { name: 'value', label: 'Value' }], 'Save', (v) =>
                 post('/api/batch', [...check].map((x) => ({ do: 'update', table: t, id: x, row: { [v.field]: parse({ ...def.fields[v.field], name: 'value' }, v.value) } }))),
             ).then((ok) => ok && (check.clear(), draw())),
         as: () =>
-            ask('See as', [{ name: 'as', label: 'Email of a person, or visitor', value: q.as ? '' : 'visitor' }], 'Show', async (v) => {
-                if (v.as === '' || v.as === 'visitor') return turnTo({ as: v.as });
+            ask('See as', [{ name: 'as', label: me.personal ? 'Email of a person, or visitor' : 'Id of a person, or visitor', value: q.as ? '' : 'visitor' }], 'Show', async (v) => {
+                if (v.as === '' || v.as === 'visitor' || !me.personal) return turnTo({ as: v.as });
                 const l = await get('/admin/people', { filter: `email == ${JSON.stringify(v.as.toLowerCase())}` });
                 if (!l.data[0]) throw { message: '', fields: { as: 'is not known' } };
                 turnTo({ as: l.data[0].id });
             }),
         unas: () => turnTo({ as: '' }),
         export: async () => {
+            const n = Object.keys(fields).filter((k) => !closed(fields[k]));
+            if (n.some((k) => fields[k].personal) && !(await ask('Export personal data', [{ name: 'reason', label: 'Reason' }], 'Export', (v) => post(`/admin/export/${enc(t)}`, v)))) return;
             const all = [];
             let after;
             do {
@@ -346,7 +353,6 @@ screens.data = async ([t, id], q) => {
                 after = p.next;
                 toast(`${num(all.length)} records`);
             } while (after);
-            const n = Object.keys(fields);
             save(`${t}.csv`, [n, ...all.map((r) => n.map((k) => r[k]))].map((r) => r.map(csvCell).join(',')).join('\n') + '\n', 'text/csv');
         },
         import: () =>
@@ -406,7 +412,7 @@ screens.data = async ([t, id], q) => {
         const files = Object.entries(def.fields).filter(([, f]) => f.type === 'files').flatMap(([n]) => (r[n] || []).map((x) => [n, x]));
         const view = q.view || 'fields';
         side = html`${sec(html`<span class="cut">${known || mono(id)}</span>`, ib('copy', 'Copy id', { do: 'copy', v: id }), ib('x', 'Close', { href: `#${base}${keep}` }))}<div class="tabs" style="padding:6px 6px 6px 0">${[['fields', 'Fields'], ['related', 'Related'], ['json', 'JSON']].map(([k, l]) => html`<a class="${view === k ? 'on' : ''}" href="#${base}/${enc(id)}${query({ ...q, view: k })}">${l}</a>`)}</div>
-${view === 'json' ? code(JSON.stringify(r, null, 2), 'json') : view === 'related' ? html`${files.length > 0 && sec('Files')}${files.map(([n, x]) => html`<a class="set" href="/files/${enc(x)}" target="_blank" rel="noopener"><span>${info.get(x)?.name || mono(x.slice(0, 13))}</span><span class="faint">${n}</span></a>`)}${from(t, id)}` : can('developer') && !q.as ? form(Object.entries(def.fields).map(([n, f]) => field(n, f, r[n], own, info)), 'Save', { extra: html`${btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>` }) : kv(Object.entries(fields).map(([n, f]) => [n, cell(f, r[n], n, own[f.to])]))}`;
+${view === 'json' ? code(JSON.stringify(r, null, 2), 'json') : view === 'related' ? html`${files.length > 0 && sec('Files')}${files.map(([n, x]) => html`<a class="set" href="/files/${enc(x)}" target="_blank" rel="noopener"><span>${info.get(x)?.name || mono(x.slice(0, 13))}</span><span class="faint">${n}</span></a>`)}${from(t, id)}` : can('developer') && !q.as ? form(Object.entries(def.fields).map(([n, f]) => field(n, f, seen(f, r[n]), own, info)), 'Save', { extra: html`${btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>` }) : kv(Object.entries(fields).map(([n, f]) => [n, cell(f, r[n], n, own[f.to])]))}`;
         on.save = async (v) => {
             const row = values(def, v, r);
             if (!Object.keys(row).length) return toast('No changes');
@@ -569,9 +575,9 @@ screens.rules = async ([t]) => {
                 draw();
             },
             explain: () =>
-                ask('Explain a rule', [{ name: 'id', label: 'Record id' }, { name: 'do', label: 'Action', type: 'select', options: ['read', 'create', 'update', 'delete'] }, { name: 'email', label: 'Email of a person, empty for a visitor' }], 'Explain', async (v) => {
-                    let user = null;
-                    if (v.email) {
+                ask('Explain a rule', [{ name: 'id', label: 'Record id' }, { name: 'do', label: 'Action', type: 'select', options: ['read', 'create', 'update', 'delete'] }, { name: 'email', label: me.personal ? 'Email of a person, empty for a visitor' : 'Id of a person, empty for a visitor' }], 'Explain', async (v) => {
+                    let user = me.personal ? null : v.email || null;
+                    if (v.email && me.personal) {
                         const l = await get('/admin/people', { filter: `email == ${JSON.stringify(v.email.toLowerCase())}` });
                         if (!l.data[0]) throw { message: '', fields: { email: 'is not known' } };
                         user = l.data[0].id;
@@ -757,7 +763,8 @@ screens.people = async ([id], q) => {
         next: () => turnTo({ after: l.next, before: '' }),
         prev: () => turnTo({ before: l.prev, after: '' }),
     };
-    const fields = (u, fresh) => [{ name: 'email', label: 'Email', type: 'email', value: u.email }, { name: 'name', label: 'Name', value: u.name }, { name: 'role', label: 'Role', type: 'select', options: [...new Set([...roles, u.role || 'user'])], value: u.role || 'user' }, ...(fresh ? [{ name: 'password', label: 'Password', type: 'password', auto: 'new-password' }, { name: 'invite', label: 'Send an invitation', type: 'bool', value: true }] : [{ name: 'verified', label: 'Address confirmed', type: 'bool', value: u.verified }]), ...extra.map(([n, f]) => field(n, f, u[n]))];
+    const uf = project.schema.tables.users.fields;
+    const fields = (u, fresh) => [{ name: 'email', label: 'Email', type: 'email', value: u.email, off: !fresh && closed(uf.email) }, { name: 'name', label: 'Name', value: u.name, off: !fresh && closed(uf.name) }, { name: 'role', label: 'Role', type: 'select', options: [...new Set([...roles, u.role || 'user'])], value: u.role || 'user' }, ...(fresh ? [{ name: 'password', label: 'Password', type: 'password', auto: 'new-password' }, { name: 'invite', label: 'Send an invitation', type: 'bool', value: true }] : [{ name: 'verified', label: 'Address confirmed', type: 'bool', value: u.verified }]), ...extra.map(([n, f]) => field(n, f, fresh ? u[n] : seen(f, u[n])))];
     const row = (v) => ({ ...values(project.schema.tables.users, v), role: v.role });
     let side;
     if (id === 'new') {
@@ -796,7 +803,7 @@ ${view === 'sessions' && grid([{ h: 'Device', m: 't', v: (s) => device(s.agent) 
         main: grid(
             [
                 { h: 'User', m: 't', v: (r) => html`<span class="who">${av(r.name || r.email)}${r.name || r.email || r.id}</span>` },
-                { h: 'Email', m: 's', v: (r) => html`${r.email} ${r.email && !r.verified && tag('Unconfirmed')}` },
+                { h: 'Email', m: 's', v: (r) => html`${closed(uf.email) ? veil() : r.email} ${r.email && !r.verified && tag('Unconfirmed')}` },
                 { h: 'Role', m: 'e', v: (r) => tag(r.role) },
                 { h: 'Studio', v: (r) => r.account?.studio },
                 { h: 'Two-factor', v: (r) => (r.account?.totp || r.account?.passkeys ? icon('check') : '') },
@@ -825,12 +832,12 @@ screens.files = async (_, q) => {
             seek: (v) => turnTo({ search: v.search, before: '' }),
             newest: () => turnTo({ before: '' }),
             older: () => turnTo({ before: f.next }),
-            drop: (el) => sure(`Delete ${f.data.find((r) => r.id === el.dataset.v).name}`, 'Delete', () => api('DELETE', `/files/${el.dataset.v}`)).then((ok) => ok && draw()),
+            drop: (el) => sure(`Delete ${f.data.find((r) => r.id === el.dataset.v).name || 'the file'}`, 'Delete', () => api('DELETE', `/files/${el.dataset.v}`)).then((ok) => ok && draw()),
             link: async (el) => copy((await post(`/files/${el.dataset.v}/link`, { minutes: 60 })).url),
         },
         main: grid(
             [
-                { h: 'Name', m: 't', v: (r) => html`<a class="link" href="/files/${r.id}" target="_blank" rel="noopener">${r.name}</a>` },
+                { h: 'Name', m: 't', v: (r) => (r.name === null ? veil() : html`<a class="link" href="/files/${r.id}" target="_blank" rel="noopener">${r.name}</a>`) },
                 { h: 'Type', m: 's', v: (r) => r.mime.split(';')[0] },
                 { h: 'Record', v: (r) => r.record_id && html`<a class="link" href="#data/${enc(r.table_name)}/${enc(r.record_id)}">${r.table_name}.${r.field}</a>` },
                 { h: 'Size', r: true, m: 's', v: (r) => size(r.size) },
@@ -942,15 +949,15 @@ const log = (key, o) => async ([id], q) => {
 };
 screens.inbox = log('inbox', {
     title: 'Sent', path: '/admin/inbox', states: [['queued', 'Queued'], ['sent', 'Sent'], ['failed', 'Failed'], ['suppressed', 'Blocked']],
-    cols: [{ h: 'To', m: 't', v: (r) => r.recipient }, { h: 'Subject', m: 's', v: (r) => r.subject }, { h: 'Channel', v: (r) => r.channel }, { h: 'State', m: 'e', v: (r) => st(r.status, MAILST[r.status]) }, { h: 'When', r: true, v: (r) => when(r.at) }],
-    head: (r) => r.subject || r.recipient,
-    view: (r) => html`${kv([['To', r.recipient], ['State', st(r.status, MAILST[r.status])], ['Template', r.template], ['Tries', r.tries], ...(r.error ? [['Error', html`<span class="bad">${r.error}</span>`]] : [])])}${r.body && html`<div class="pre">${r.body}</div>`}`,
+    cols: [{ h: 'To', m: 't', v: (r) => r.recipient ?? veil() }, { h: 'Subject', m: 's', v: (r) => r.subject ?? (me.personal ? '' : veil()) }, { h: 'Channel', v: (r) => r.channel }, { h: 'State', m: 'e', v: (r) => st(r.status, MAILST[r.status]) }, { h: 'When', r: true, v: (r) => when(r.at) }],
+    head: (r) => r.subject || r.recipient || r.template,
+    view: (r) => html`${kv([['To', r.recipient ?? veil()], ['State', st(r.status, MAILST[r.status])], ['Template', r.template], ['Tries', r.tries], ...(r.error ? [['Error', html`<span class="bad">${r.error}</span>`]] : [])])}${r.body && html`<div class="pre">${r.body}</div>`}`,
 });
 
 screens.stops = async () => ({
     title: 'Blocked',
     on: { drop: (el) => sure(`Allow ${el.dataset.v}`, 'Allow', () => api('DELETE', `/admin/stops/${enc(el.dataset.v)}`)).then((ok) => ok && draw()) },
-    main: grid([{ h: 'Address', m: 't', v: (r) => r.recipient }, { h: 'Reason', m: 's', v: (r) => r.reason }, { h: 'When', r: true, v: (r) => when(r.at) }, { h: '', r: true, m: 'e', v: (r) => btn('Allow', { do: 'drop', v: r.recipient }) }], (await get('/admin/stops')).data, { none: none('No blocked addresses') }),
+    main: grid([{ h: 'Address', m: 't', v: (r) => r.recipient ?? veil() }, { h: 'Reason', m: 's', v: (r) => r.reason ?? (me.personal ? '' : veil()) }, { h: 'When', r: true, v: (r) => when(r.at) }, { h: '', r: true, m: 'e', v: (r) => r.recipient && btn('Allow', { do: 'drop', v: r.recipient }) }], (await get('/admin/stops')).data, { none: none('No blocked addresses') }),
 });
 
 /* functions */
@@ -974,10 +981,10 @@ screens.functions = book('functions', {
 const JOBST = { ready: 'off', running: 'blue', done: 'blue', failed: 'bad' };
 screens.jobs = log('jobs', {
     title: 'Queue', path: '/admin/jobs', states: [['ready', 'Waiting'], ['running', 'Running'], ['done', 'Done'], ['failed', 'Failed']],
-    cols: [{ h: 'Job', m: 't', v: (r) => r.kind }, { h: 'Payload', m: 's', v: (r) => mono(r.payload.slice(0, 80)) }, { h: 'Tries', r: true, v: (r) => `${r.tries}/${r.max_tries}` }, { h: 'State', m: 'e', v: (r) => st(r.status, JOBST[r.status]) }, { h: 'Run at', r: true, v: (r) => when(r.run_at) }],
+    cols: [{ h: 'Job', m: 't', v: (r) => r.kind }, { h: 'Payload', m: 's', v: (r) => (r.payload === null ? veil() : mono(r.payload.slice(0, 80))) }, { h: 'Tries', r: true, v: (r) => `${r.tries}/${r.max_tries}` }, { h: 'State', m: 'e', v: (r) => st(r.status, JOBST[r.status]) }, { h: 'Run at', r: true, v: (r) => when(r.run_at) }],
     head: (r) => `${r.kind} ${r.id}`,
     on: (it) => ({ retry: async () => (await post(`/admin/jobs/${it.id}/retry`), toast('Queued'), draw()) }),
-    view: (r) => html`${kv([['State', st(r.status, JOBST[r.status])], ['Tries', `${r.tries}/${r.max_tries}`], ['Created', when(r.created_at)], ['Done', when(r.done_at)], ...(r.error ? [['Error', html`<span class="bad">${r.error}</span>`]] : [])])}${code(JSON.stringify(JSON.parse(r.payload), null, 2), 'json')}${r.status === 'failed' && can('developer') && html`<div class="end">${btn('Retry', { k: 'p', do: 'retry' })}</div>`}`,
+    view: (r) => html`${kv([['State', st(r.status, JOBST[r.status])], ['Tries', `${r.tries}/${r.max_tries}`], ['Created', when(r.created_at)], ['Done', when(r.done_at)], ...(r.error ? [['Error', html`<span class="bad">${r.error}</span>`]] : [])])}${r.payload !== null && code(JSON.stringify(JSON.parse(r.payload), null, 2), 'json')}${r.status === 'failed' && can('developer') && html`<div class="end">${btn('Retry', { k: 'p', do: 'retry' })}</div>`}`,
 });
 screens.webhooks = book('webhooks', {
     title: 'Webhooks', new: 'New webhook', path: '/admin/webhooks', id: 'id', name: 'url', change: false,
@@ -1017,7 +1024,7 @@ screens.ask = async () => ({
 const auditCols = [{ h: 'What', m: 't', v: (r) => r.action }, { h: 'Target', m: 's', v: (r) => r.about || mono(r.target.slice(0, 40)) }, { h: 'When', r: true, m: 'e', v: (r) => when(r.at) }, { h: 'Who', v: (r) => r.who || mono(r.actor.slice(0, 13)) }];
 screens.logs = log('logs', {
     title: 'Requests', path: '/admin/logs', who: 'user_id', states: [['errors', 'Refused'], ['broken', 'Failed'], ['functions', 'Functions']],
-    cols: [{ h: 'Status', m: 'e', v: (r) => (r.status ? st(r.status, r.status >= 500 ? 'bad' : r.status >= 400 ? 'attn' : 'blue') : '') }, { h: 'Method', m: 's', v: (r) => mono(r.method) }, { h: 'Path', m: 't', v: (r) => mono(r.path) }, { h: 'Who', v: (r) => r.who || (r.user_id && mono(r.user_id.slice(0, 13))) }, { h: 'Time', r: true, m: 's', v: (r) => (r.method === 'LOG' ? r.detail : `${Math.round(r.ms * 10) / 10} ms`) }, { h: 'When', r: true, v: (r) => when(r.at) }],
+    cols: [{ h: 'Status', m: 'e', v: (r) => (r.status ? st(r.status, r.status >= 500 ? 'bad' : r.status >= 400 ? 'attn' : 'blue') : '') }, { h: 'Method', m: 's', v: (r) => mono(r.method) }, { h: 'Path', m: 't', v: (r) => mono(r.path) }, { h: 'Who', v: (r) => r.who || (r.user_id && mono(r.user_id.slice(0, 13))) }, { h: 'Time', r: true, m: 's', v: (r) => (r.method === 'LOG' ? (me.personal ? r.detail : veil()) : `${Math.round(r.ms * 10) / 10} ms`) }, { h: 'When', r: true, v: (r) => when(r.at) }],
     head: (r) => mono(r.path),
     view: (r) => html`${kv([['Status', r.status], ['Method', r.method], ['Time', `${Math.round(r.ms * 10) / 10} ms`], ['When', new Date(r.at).toLocaleString()], ['Who', r.user_id && html`<a class="link" href="#people/${enc(r.user_id)}">${r.who || mono(r.user_id)}</a>`]])}${r.detail && html`<div class="pre">${r.detail}</div>`}`,
 });
@@ -1273,12 +1280,13 @@ screens.team = async () => {
         acts: [can('owner') && btn('Add', { i: 'plus', k: 'p', do: 'add' })],
         on: {
             add: () =>
-                ask('Add to the team', [{ name: 'email', label: 'Email', type: 'email' }, { name: 'role', label: 'Role', type: 'select', options: ROLES, value: 'developer' }], 'Add', async (v) => {
+                ask('Add to the team', [{ name: 'email', label: 'Email', type: 'email' }, { name: 'role', label: 'Role', type: 'select', options: ROLES, value: 'developer' }, { name: 'personal', label: 'Personal data', type: 'bool', value: false }], 'Add', async (v) => {
                     const p = await get('/admin/people', { filter: `email == ${JSON.stringify(v.email.toLowerCase())}` });
                     const id = p.data[0]?.id || (await post('/admin/people', { email: v.email, invite: true })).id;
-                    await api('PUT', `/admin/team/${id}`, { role: v.role });
+                    await api('PUT', `/admin/team/${id}`, { role: v.role, personal: v.personal });
                 }).then((ok) => ok && draw()),
             role: (el) => api('PUT', `/admin/team/${el.dataset.v}`, { role: el.value }).then(() => toast('Saved')).finally(draw),
+            personal: (el) => api('PUT', `/admin/team/${el.dataset.v}`, { role: l.find((r) => r.id === el.dataset.v).role, personal: el.getAttribute('aria-checked') !== 'true' }).then(() => toast('Saved')).finally(draw),
             drop: (el) => sure(`Remove ${l.find((r) => r.id === el.dataset.v).email} from the team`, 'Remove', () => api('DELETE', `/admin/team/${el.dataset.v}`)).then((ok) => ok && draw()),
         },
         main: grid(
@@ -1286,6 +1294,7 @@ screens.team = async () => {
                 { h: 'Person', m: 't', v: (r) => html`<span class="who">${av(r.name || r.email)}${r.name || r.email}</span>` },
                 { h: 'Email', m: 's', v: (r) => r.email },
                 { h: 'Last seen', v: (r) => when(r.last_seen) },
+                { h: 'Personal data', m: 'e', v: (r) => (can('owner') && r.role !== 'owner' ? sw(r.personal, { label: 'Personal data', do: 'personal', v: r.id }) : r.personal && yes()), small: (r) => (r.personal || can('owner')) && html`<span class="under">Personal${can('owner') && r.role !== 'owner' ? sw(r.personal, { label: 'Personal data', do: 'personal', v: r.id }) : yes()}</span>` },
                 { h: 'Role', m: 'e', v: (r) => (can('owner') ? html`<span class="in" style="width:120px"><select data-change="role" data-v="${r.id}" aria-label="Role">${ROLES.map((x) => html`<option ${x === r.role ? html`selected` : ''}>${x}</option>`)}</select></span>` : r.role) },
                 { h: '', r: true, m: 'e', v: (r) => can('owner') && ib('trash-2', 'Remove', { do: 'drop', v: r.id }) },
             ],

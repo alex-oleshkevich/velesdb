@@ -21,12 +21,15 @@ pub struct File {
     pub record: Option<String>,
     pub field: Option<String>,
     pub created_at: String,
+    /// Is or was in a personal field. Such a file never moves to an open one.
+    #[serde(skip)]
+    pub personal: bool,
     /// Waits for the sweep.
     #[serde(skip)]
     pub dropped: bool,
 }
 
-const COLUMNS: &str = "id, name, mime, size, sha256, owner, table_name, record_id, field, created_at";
+const COLUMNS: &str = "id, name, mime, size, sha256, owner, table_name, record_id, field, created_at, personal";
 
 fn file(r: &[Val]) -> File {
     File {
@@ -40,6 +43,7 @@ fn file(r: &[Val]) -> File {
         record: r[7].opt(),
         field: r[8].opt(),
         created_at: crate::value::iso(r[9].int()),
+        personal: r[10].int() != 0,
         dropped: r[9].int() == 0 && r[7].opt().is_none(),
     }
 }
@@ -152,11 +156,12 @@ pub async fn upload(app: &App, owner: Option<&str>, name: &str, body: Vec<u8>) -
 
 /// Ties files to the row that names them. Only the one who uploaded a file can give it to a row.
 pub async fn claim(tx: &mut Tx, t: &Table, table: &str, id: &str, row: &Row, person: Option<&Auth>) -> Result<()> {
-    for (n, _) in t.fields.iter().filter(|(n, f)| f.kind == Kind::Files && row.contains_key(*n)) {
+    for (n, f) in t.fields.iter().filter(|(n, f)| f.kind == Kind::Files && row.contains_key(*n)) {
         let ids = row[n].as_array().map_or_else(|| "[]".to_string(), |l| Json::Array(l.clone()).to_string());
-        let mut p: Vec<Val> = vec![table.into(), id.into(), n.into(), ids.into(), person.is_none().into()];
+        let mut p: Vec<Val> =
+            vec![table.into(), id.into(), n.into(), ids.into(), person.is_none().into(), f.personal.into()];
         let ok = if tx.dialect() == Dialect::Postgres {
-            tx.query("select velesdb.claim_files($1, $2, $3, $4, $5)", &p).await?[0][0].truthy()
+            tx.query("select velesdb.claim_files($1, $2, $3, $4, $5, $6)", &p).await?[0][0].truthy()
         } else {
             p.push(person.and_then(|a| a.id.clone()).into());
             let list = "(select value from json_each($4))";
@@ -164,7 +169,7 @@ pub async fn claim(tx: &mut Tx, t: &Table, table: &str, id: &str, row: &Row, per
                 .query(
                     &format!(
                         "select (select count(*) from _files where id in {list} and ((table_name = $1 and record_id = $2 and field = $3)
-                         or (record_id is null and ($5 or owner = $6)))) = json_array_length($4)"
+                         or (record_id is null and ($6 or personal = 0) and ($5 or owner = $7)))) = json_array_length($4)"
                     ),
                     &p,
                 )
@@ -178,15 +183,15 @@ pub async fn claim(tx: &mut Tx, t: &Table, table: &str, id: &str, row: &Row, per
                 )
                 .await?;
                 tx.query(
-                    &format!("update _files set table_name = $1, record_id = $2, field = $3 where id in {list}"),
-                    &p[..4],
+                    &format!("update _files set table_name = $1, record_id = $2, field = $3, personal = max(personal, $5) where id in {list}"),
+                    &[&p[..4], &p[5..6]].concat(),
                 )
                 .await?;
             }
             found
         };
         if !ok {
-            return Err(Error::field(n, "names a file you did not upload or another row uses"));
+            return Err(Error::field(n, "names a file you did not upload, another row uses or a personal field held"));
         }
     }
     Ok(())
@@ -197,9 +202,25 @@ pub async fn find(app: &App, id: &str) -> Result<File> {
     rows.first().map(|r| file(r)).ok_or_else(Error::not_found)
 }
 
+/// Marks the files of personal fields as the schema says now.
+pub async fn mark(tx: &mut Tx, schema: &crate::schema::Schema) -> std::result::Result<(), crate::db::DbError> {
+    for (t, d) in &schema.tables {
+        for (n, f) in d.fields.iter().filter(|(_, f)| f.kind == Kind::Files) {
+            let sql = "update _files set personal = $1 where table_name = $2 and field = $3 and personal <> $1";
+            tx.query(sql, &[i64::from(f.personal).into(), t.into(), n.into()]).await?;
+        }
+    }
+    Ok(())
+}
+
 /// A file is open to whoever can read the field that names it, and before that to its owner.
-pub async fn readable(app: &App, id: &str, person: Option<&Auth>) -> Result<File> {
+pub async fn readable(app: &App, id: &str, person: Option<&Auth>, veiled: Option<&str>) -> Result<File> {
     let f = find(app, id).await?;
+    if let Some(me) = veiled
+        && (f.personal || f.record.is_none() && f.owner.as_deref() != Some(me))
+    {
+        return Err(Error::forbidden(format!("this file {}", crate::records::CLOSED)));
+    }
     let Some(me) = person else { return Ok(f) };
     if let (Some(t), Some(r), Some(n)) = (&f.table, &f.record, &f.field) {
         let schema = app.schema();
