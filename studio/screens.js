@@ -1258,7 +1258,7 @@ screens.team = async () => {
                 { h: 'Person', m: 't', v: (r) => html`<span class="who">${av(r.name || r.email)}${r.name || r.email}</span>` },
                 { h: 'Email', m: 's', v: (r) => r.email },
                 { h: 'Last seen', v: (r) => when(r.last_seen) },
-                { h: 'Personal data', m: 'e', v: (r) => (can('owner') && r.role !== 'owner' ? sw(r.personal, { label: 'Personal data', do: 'personal', v: r.id }) : r.personal && yes()) },
+                { h: 'Personal data', m: 'e', v: (r) => (can('owner') && r.role !== 'owner' ? sw(r.personal, { label: 'Personal data', do: 'personal', v: r.id }) : r.personal && yes()), small: (r) => (r.personal || can('owner')) && html`<span class="under">Personal${can('owner') && r.role !== 'owner' ? sw(r.personal, { label: 'Personal data', do: 'personal', v: r.id }) : yes()}</span>` },
                 { h: 'Role', m: 'e', v: (r) => (can('owner') ? html`<span class="in" style="width:120px"><select data-change="role" data-v="${r.id}" aria-label="Role">${ROLES.map((x) => html`<option ${x === r.role ? html`selected` : ''}>${x}</option>`)}</select></span>` : r.role) },
                 { h: '', r: true, m: 'e', v: (r) => can('owner') && ib('trash-2', 'Remove', { do: 'drop', v: r.id }) },
             ],

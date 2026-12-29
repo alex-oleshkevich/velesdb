@@ -2029,7 +2029,9 @@ both!(personal_fields_need_the_right, s, {
     assert_eq!(call("GET", &file, json!({})).await.0, 403);
     assert_eq!(s.send("PATCH", &photo, As::Admin, Some(steal.clone())).await.0, 422, "a function would do the same");
     assert!(!call("GET", "/admin/files", json!({})).await.1.contains(&file[7..]));
-    assert!(!call("GET", "/admin/logs?search=files", json!({})).await.1.contains(&file[7..]));
+    assert!(!call("GET", "/admin/logs", json!({})).await.1.contains(&file[7..]));
+    let v = call("GET", &format!("/admin/logs?search={}", &file[7..]), json!({})).await.1;
+    assert!(v.contains("\"data\":[]"), "{v}");
     let back = json!({ "passport": steal["file"] });
     s.ok("PATCH", &format!("/api/customers/{customer}"), As::Admin, Some(back)).await;
 
@@ -2069,6 +2071,19 @@ both!(personal_fields_need_the_right, s, {
 });
 
 both!(an_old_project_gets_the_new_column, s, {
+    let part = reqwest::multipart::Part::bytes(b"x").file_name("x.txt");
+    let f = reqwest::multipart::Form::new().part("file", part);
+    s.http.post(format!("{}/files", s.url)).bearer_auth(&s.owner).multipart(f).send().await.unwrap();
+    s.app.db.admin("alter table _files drop column personal", &[]).await.unwrap();
+    let name = backup::create(&s.app, s.app.backups.as_ref()).await.unwrap();
+    let (db, data) = (s._dir.path().join("c.db"), s._dir.path().join("c"));
+    backup::restore(s.app.backups.as_ref(), &name, &backup::key(&s.app), db.to_str().unwrap(), &data).await.unwrap();
+    let copy = Config { database: db.to_str().unwrap().into(), data, ..s.app.config.clone() };
+    let copy = App::open(copy).await.unwrap();
+    let r = copy.db.admin_read("select personal from _files", &[]).await.unwrap();
+    assert_eq!((r.len(), r[0][0].int()), (1, 1), "an old backup does not say where a free file was");
+    s.app.db.admin("alter table _files add column personal bigint not null default 0", &[]).await.unwrap();
+
     let f = "insert into _files (id, bucket, name, mime, size, sha256, table_name, record_id, field, created_at)
         values ('a', 'main', 'a', 'x', 1, 'a', 'photos', 'r', 'file', 1), ('b', 'main', 'b', 'x', 1, 'b', 'photos', 'r', 'gone', 1)";
     s.app.db.admin(f, &[]).await.unwrap();

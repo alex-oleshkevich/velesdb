@@ -1073,7 +1073,11 @@ async fn logs(State(app): St, c: Caller, Query(q): Query<PageQuery>) -> Out {
         Some("functions") => "method = 'LOG'",
         _ => "1 = 1",
     };
-    let look: &[&str] = if c.veiled() { &["path", "user_id"] } else { &["path", "user_id", "detail"] };
+    let look: &[&str] = if c.veiled() {
+        &["case when path like '/files/%' then '' else path end", "user_id"]
+    } else {
+        &["path", "user_id", "detail"]
+    };
     let cols = ["id", "at", "method", "path", "status", "ms", "user_id", "detail"];
     let Json(mut r) = page(&app, "_logs", &cols, &q, look, cond).await?;
     if c.veiled() {
