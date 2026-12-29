@@ -818,6 +818,19 @@ impl<'a> Scope<'a> {
         Ok(seen.unwrap_or_else(|| Row::from_iter([("id".to_string(), id.into())])))
     }
 
+    /// The row that holds this value of a unique field.
+    pub async fn same(&self, tx: &mut Tx, table: &str, name: &str, v: &Json) -> Result<Option<String>> {
+        let f = self.table(table)?.field(name).ok_or_else(|| Error::field(name, "does not exist"))?;
+        if self.veil && f.personal {
+            return Err(Error::field(name, CLOSED));
+        }
+        let v = encode(&f, v).map_err(|e| Error::field(name, e))?.swap_remove(0);
+        let mut params = Vec::new();
+        let v = self.compiler(&mut params).bind(v, ty(&f));
+        let sql = format!("select \"id\" from {} where {} = {v}", ident(table), ident(name));
+        Ok(tx.query(&sql, &params).await?.first().map(|r| r[0].text()))
+    }
+
     /// Puts a deleted row back as it was. Its files were never let go.
     pub async fn bring_back(&self, tx: &mut Tx, table: &str, row: &Row) -> Result<Row> {
         let mut row = row.clone();

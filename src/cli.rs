@@ -245,6 +245,9 @@ enum DbCmd {
         /// Save good rows when some are bad
         #[arg(long)]
         skip_bad: bool,
+        /// Change rows with the same value of this unique field, instead of `id`
+        #[arg(long)]
+        key: Option<String>,
     },
 }
 /// Server keys
@@ -1086,11 +1089,11 @@ async fn database(c: DbCmd, out: &Output) -> Result<()> {
                 by.entry(t).or_default().push(r.into());
             }
             for (t, r) in by {
-                import(&s, &t, r, false).await?;
+                import(&s, &t, r, false, None).await?;
             }
             Ok(())
         }
-        DbCmd::Import { table: t, file, skip_bad } => {
+        DbCmd::Import { table: t, file, skip_bad, key } => {
             let src = std::fs::read_to_string(&file).with_context(|| format!("cannot read {}", file.display()))?;
             let rows: Vec<Value> = if file.extension().is_some_and(|e| e == "json") {
                 serde_json::from_str(&src)?
@@ -1112,17 +1115,17 @@ async fn database(c: DbCmd, out: &Output) -> Result<()> {
                 })
                 .collect()
             };
-            import(&s, &t, rows, skip_bad).await
+            import(&s, &t, rows, skip_bad, key.as_deref()).await
         }
     }
 }
 
-async fn import(s: &Server, t: &str, rows: Vec<Value>, skip_bad: bool) -> Result<()> {
+async fn import(s: &Server, t: &str, rows: Vec<Value>, skip_bad: bool, key: Option<&str>) -> Result<()> {
     let (mut saved, mut bad) = (0, 0);
     // All rows are tried before the first is saved: a file is not left half in the table.
     for check in [true, false] {
         for (k, part) in rows.chunks(500).enumerate() {
-            let b = json!({ "rows": part, "skip_bad": skip_bad, "check": check });
+            let b = json!({ "rows": part, "skip_bad": skip_bad, "check": check, "key": key });
             let v = s.call("POST", &format!("/admin/import/{t}"), Some(b)).await?;
             saved += v["saved"].as_i64().unwrap_or(0);
             for e in v["errors"].as_array().into_iter().flatten().filter(|_| check) {

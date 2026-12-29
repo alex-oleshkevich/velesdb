@@ -1,4 +1,4 @@
-import { addPasskey, api, ask, av, bare, bars, btn, can, closed, code, copy, day, draw, redrawWith, edit, forget, form, get, go, grid, html, ib, icon, input, kv, label, loadSchema, many, me, mono, none, num, pane, passkey, post, project, query, read, save, schema, sec, setChange, show, size, st, start, sure, sw, tag, titleOf, toast, turnTo, when } from '/studio/app.js';
+import { addPasskey, api, ask, av, bare, bars, btn, can, closed, code, copy, day, draw, redrawWith, edit, forget, form, get, go, grid, html, ib, icon, input, kv, label, loadSchema, many, me, mono, none, num, pane, passkey, pin, pins, post, project, query, read, save, schema, sec, setChange, show, size, st, start, sure, sw, tag, titleOf, toast, turnTo, when } from '/studio/app.js';
 
 export const screens = {};
 const enc = encodeURIComponent;
@@ -153,7 +153,7 @@ screens.tables = async () => {
         ),
     };
 };
-const tabs = (t, at) => [['Records', `data/${enc(t)}`, 'data'], ['Fields', `fields/${enc(t)}`, 'fields'], ['Access', `rules/${enc(t)}`, 'rules'], ['API', `api/${enc(t)}`, 'api']].map((x) => [x[0], x[1], x[2] === at]);
+const tabs = (t, at, q = {}) => [['Records', `data/${enc(t)}`, 'data'], ['Fields', `fields/${enc(t)}`, 'fields'], ['Access', `rules/${enc(t)}`, 'rules'], ['API', `api/${enc(t)}${query({ filter: q.filter, search: q.search, sort: q.sort })}`, 'api']].map((x) => [x[0], x[1], x[2] === at]);
 
 /* records */
 const yes = () => html`<span role="img" aria-label="Yes">${icon('check')}</span>`;
@@ -263,10 +263,16 @@ const separator = (src) => {
     const head = src.split('\n', 1)[0].replace(/"[^"]*"/g, '');
     return [',', ';', '\t'].map((s) => [head.split(s).length, s]).sort((a, b) => b[0] - a[0])[0][1];
 };
-const typedCell = (f, s, comma) => {
+const typedCell = (f, s, comma, sheet) => {
     if (s === '') return null;
     s = s.replace(/(^|[;\t\r\n])("*)'(?='*[=+@-])/g, '$1$2');
     const t = f?.type;
+    if (sheet && /^\d+(\.\d+)?$/.test(s) && ['date', 'datetime', 'time'].includes(t)) {
+        // Excel counts days from 1900 and keeps no time zone.
+        const d = new Date(Math.round((Number(s) - 25569) * 86400) * 1000).toISOString();
+        return t === 'date' ? d.slice(0, 10) : t === 'time' ? d.slice(11, 19) : new Date(d.slice(0, 19)).toISOString();
+    }
+    if (sheet && t === 'decimal' && Math.abs(Number(s) - Number(Number(s).toFixed(f.scale ?? 2))) < 1e-9) return Number(s).toFixed(f.scale ?? 2);
     if (RIGHT.includes(t)) {
         const n = comma && /^-?[\d. ]*,\d+$/.test(s) ? s.replace(/[. ]/g, '').replace(',', '.') : s;
         return t !== 'decimal' && n.trim() && !Number.isNaN(Number(n)) && (t === 'float' || Number.isSafeInteger(Number(n)) || !/^-?\d+$/.test(n)) ? Number(n) : n;
@@ -295,6 +301,64 @@ function parseCsv(src, sep) {
     }
     if (c || row.length) row.push(c), rows.push(row);
     return rows.filter((r) => r.length > 1 || r[0]);
+}
+/** The first sheet of an Excel file as rows of texts. */
+async function readXlsx(file) {
+    const b = new DataView(await file.arrayBuffer());
+    let e = b.byteLength - 22;
+    while (e >= 0 && b.getUint32(e, true) !== 0x06054b50) e--;
+    const parts = new Map();
+    for (let n = e < 0 ? 0 : b.getUint16(e + 10, true), k = n && b.getUint32(e + 16, true); n > 0; n--) {
+        const len = b.getUint16(k + 28, true);
+        parts.set(new TextDecoder().decode(new Uint8Array(b.buffer, k + 46, len)), { packed: b.getUint16(k + 10, true) === 8, size: b.getUint32(k + 20, true), at: b.getUint32(k + 42, true) });
+        k += 46 + len + b.getUint16(k + 30, true) + b.getUint16(k + 32, true);
+    }
+    const all = (x, name) => [...(x?.getElementsByTagNameNS('*', name) || [])];
+    const xml = async (name) => {
+        const p = parts.get(name);
+        if (!p) return null;
+        const from = p.at + 30 + b.getUint16(p.at + 26, true) + b.getUint16(p.at + 28, true);
+        const s = new Blob([new Uint8Array(b.buffer, from, p.size)]).stream();
+        return new DOMParser().parseFromString(await new Response(p.packed ? s.pipeThrough(new DecompressionStream('deflate-raw')) : s).text(), 'application/xml');
+    };
+    const sheet = all(await xml('xl/workbook.xml'), 'sheet')[0];
+    const id = sheet && [...sheet.attributes].find((a) => a.localName === 'id' && a.prefix)?.value;
+    const path = all(await xml('xl/_rels/workbook.xml.rels'), 'Relationship').find((r) => r.getAttribute('Id') === id)?.getAttribute('Target');
+    const main = path && (await xml(path.startsWith('/') ? path.slice(1) : `xl/${path}`));
+    if (!main) throw { message: 'The file is not an Excel workbook', fields: {} };
+    const text = (x) => all(x, 't').filter((t) => t.parentNode.localName !== 'rPh').map((t) => t.textContent).join('');
+    const shared = all(await xml('xl/sharedStrings.xml'), 'si').map(text);
+    return all(main, 'row').map((r) => {
+        const row = [];
+        for (const c of all(r, 'c')) {
+            const at = [...(c.getAttribute('r') || '').replace(/\d+$/, '')].reduce((n, x) => n * 26 + x.charCodeAt(0) - 64, 0) - 1;
+            const v = all(c, 'v')[0]?.textContent ?? '';
+            const t = c.getAttribute('t');
+            row[at < 0 ? row.length : at] = t === 's' ? shared[v] : t === 'inlineStr' ? text(c) : t === 'b' ? (v === '1' ? 'true' : 'false') : t === 'e' ? '' : v;
+        }
+        return Array.from(row, (x) => x ?? '');
+    }).filter((r) => r.some(Boolean));
+}
+/** Columns and rows of a file, and what turns a cell into a value of a field. */
+async function readTable(file) {
+    const bad = (m) => ({ message: '', fields: { file: m } });
+    const as = (rows, cell) => ({ names: rows[0]?.map((n) => String(n).trim()) || [], rows: rows.slice(1), cell });
+    if (/\.xlsx$/i.test(file.name)) return as(await readXlsx(file), (f, s) => typedCell(f, s, false, true));
+    const text = (await file.text()).replace(/^\ufeff/, '');
+    if (!/\.(geo)?json$/i.test(file.name)) {
+        const sep = separator(text);
+        return as(parseCsv(text, sep), (f, s) => typedCell(f, s, sep !== ','));
+    }
+    let l;
+    try {
+        l = JSON.parse(text);
+    } catch {
+        throw bad('is not JSON');
+    }
+    if (l?.type === 'FeatureCollection') l = (l.features || []).map((f) => ({ ...(f.id === undefined ? {} : { id: f.id }), ...f.properties, geometry: f.geometry }));
+    if (!Array.isArray(l) || l.some((r) => !r || typeof r !== 'object' || Array.isArray(r))) throw bad('must hold a list of objects or GeoJSON features');
+    const names = [...new Set(l.flatMap(Object.keys))];
+    return { names, rows: l.map((r) => names.map((n) => r[n])), cell: (f, v) => v };
 }
 const from = (t, id) => {
     const back = Object.entries(project.schema.tables).flatMap(([n, d]) => Object.entries(d.fields).filter(([, f]) => f.to === t).map(([f]) => [n, f]));
@@ -352,7 +416,15 @@ screens.data = async ([t, id], q) => {
         unas: () => turnTo({ as: '' }),
         export: async () => {
             const n = Object.keys(fields).filter((k) => !closed(fields[k]));
-            if (n.some((k) => fields[k].personal) && !(await ask('Export personal data', [{ name: 'reason', label: 'Reason' }], 'Export', (v) => post(`/admin/export/${enc(t)}`, v)))) return;
+            const point = n.find((k) => fields[k].type === 'point');
+            const personal = n.some((k) => fields[k].personal);
+            let format;
+            const ok = await ask('Export', [{ name: 'format', label: 'Format', type: 'select', options: ['CSV', 'JSON', ...(point ? ['GeoJSON'] : [])] }, ...(personal ? [{ name: 'reason', label: 'Why you need personal data' }] : [])], 'Export', async (v) => {
+                format = v.format;
+                if (personal) await post(`/admin/export/${enc(t)}`, { reason: v.reason });
+                return true;
+            });
+            if (!ok) return;
             const all = [];
             let after;
             do {
@@ -361,33 +433,46 @@ screens.data = async ([t, id], q) => {
                 after = p.next;
                 toast(`${num(all.length)} records`);
             } while (after);
+            const only = (r) => Object.fromEntries(n.map((k) => [k, r[k]]));
+            if (format === 'JSON') return save(`${t}.json`, JSON.stringify(all.map(only), null, 2) + '\n', 'application/json');
+            if (format === 'GeoJSON') {
+                const feature = ({ id, [point]: geometry, ...properties }) => ({ type: 'Feature', id, geometry: geometry ?? null, properties });
+                return save(`${t}.geojson`, JSON.stringify({ type: 'FeatureCollection', features: all.map((r) => feature(only(r))) }) + '\n', 'application/geo+json');
+            }
             save(`${t}.csv`, [n, ...all.map((r) => n.map((k) => r[k]))].map((r) => r.map(csvCell).join(',')).join('\n') + '\n', 'text/csv');
         },
-        import: () =>
-            ask('Import', [html`<label class="field"><span>CSV or JSON file</span><input type="file" name="file" accept=".csv,.json" required></label>`, { name: 'skip', label: 'Skip bad rows', type: 'bool', value: false }], 'Import', async (v) => {
-                const text = (await v.file.text()).replace(/^\ufeff/, '');
-                const bad = (m) => ({ message: m, fields: {} });
-                let rows;
-                if (v.file.name.endsWith('.json')) {
-                    try {
-                        rows = JSON.parse(text);
-                    } catch {
-                        throw bad('The file is not JSON');
-                    }
-                    if (!Array.isArray(rows) || rows.some((r) => !r || typeof r !== 'object' || Array.isArray(r))) throw bad('The file must be a list of objects');
-                } else {
-                    const sep = separator(text);
-                    const [head = [], ...body] = parseCsv(text, sep);
-                    rows = body.map((r) => Object.fromEntries(head.map((n, k) => [n.trim(), typedCell(fields[n.trim()], r[k] ?? '', sep !== ',')])));
-                }
-                if (!rows.length) throw bad('The file has no rows');
-                rows.forEach((r) => (delete r.created_at, delete r.updated_at));
+        import: async () => {
+            let file;
+            const read = [html`<label class="field"><span>CSV, Excel, JSON or GeoJSON file</span><input type="file" name="file" accept=".csv,.tsv,.xlsx,.json,.geojson" required><span class="bad" data-bad="file"></span></label>`];
+            const got = await ask('Import', read, 'Next', async (v) => {
+                file = await readTable(v.file);
+                if (!file.rows.length) throw { message: '', fields: { file: 'has no rows' } };
+                return true;
+            });
+            if (!got) return;
+            const into = ['id', ...Object.keys(def.fields).filter((n) => !made(def.fields[n]) && !closed(def.fields[n]))];
+            const plain = (x) => x.toLowerCase().replace(/[^\p{L}\d]+/gu, '_');
+            const guess = (n, k) => {
+                if (n === 'geometry') return into.find((x) => def.fields[x]?.type === 'point') || '';
+                // An id of another system is no id here.
+                if (n === 'id' && file.rows.some((r) => r[k] && !/^[0-9a-f-]{36}$/i.test(r[k]))) return '';
+                return into.find((x) => x === plain(n)) || '';
+            };
+            const keys = into.filter((n) => n === 'id' || def.fields[n].unique);
+            const columns = file.names.map((n, k) => ({ name: `c${k}`, label: n || `Column ${k + 1}`, type: 'select', options: [['', 'Skip'], ...into.map((x) => [x, x])], value: guess(n, k) }));
+            const done = await ask(`Import ${many(file.rows.length, 'row')}`, [...columns, { name: 'key', label: 'Update records with the same', type: 'select', options: keys, value: 'id' }, { name: 'skip', label: 'Skip bad rows', type: 'bool', value: false }], 'Import', async (v) => {
+                const to = file.names.map((_, k) => v[`c${k}`]);
+                const twice = to.findIndex((x, k) => x && to.indexOf(x) < k);
+                if (twice >= 0) throw { message: '', fields: { [`c${twice}`]: 'is taken by another column' } };
+                if (!to.some(Boolean)) throw { message: 'Choose a field for a column', fields: {} };
+                if (v.key !== 'id' && !to.includes(v.key)) throw { message: '', fields: { key: 'is not in the file' } };
+                const rows = file.rows.map((r) => Object.fromEntries(to.map((n, k) => [n, n && r[k] !== undefined ? file.cell(fields[n], r[k]) : undefined]).filter(([n, x]) => n && x !== undefined)));
                 const why = (e) => Object.entries(e.fields).map((x) => x.join(' ')).join(', ') || e.message;
                 const run = async (o) => {
                     let saved = 0;
                     const errors = [];
                     for (let k = 0; k < rows.length; k += 500) {
-                        const r = await post(`/admin/import/${enc(t)}`, { rows: rows.slice(k, k + 500), ...o });
+                        const r = await post(`/admin/import/${enc(t)}`, { rows: rows.slice(k, k + 500), key: v.key, ...o });
                         saved += r.saved;
                         errors.push(...r.errors.map((e) => [k + e.row, why(e)]));
                     }
@@ -402,7 +487,10 @@ screens.data = async ([t, id], q) => {
                 if (errors.length) show(`${num(saved)} saved, ${num(errors.length)} skipped`, grid([{ h: 'Row', m: 's', v: (e) => num(e[0]) }, { h: 'Error', m: 't', v: (e) => e[1] }], errors.slice(0, 100)));
                 else toast(`${num(saved)} saved`);
                 return true;
-            }).then((ok) => ok && draw()),
+            });
+            if (done) draw();
+        },
+        pin: () => (pin(t), draw()),
     };
     if (id === 'new') {
         side = html`${sec('New record', ib('x', 'Close', { href: `#${base}${keep}` }))}${form(Object.entries(def.fields).filter(([, f]) => !made(f)).map(([n, f]) => field(n, f, f.default)), 'Create')}`;
@@ -440,8 +528,8 @@ ${view === 'json' ? code(JSON.stringify(r, null, 2), 'json') : view === 'history
     }
     const asName = q.as && (q.as === 'visitor' ? 'visitor' : await person(q.as));
     return {
-        title: t, sec: 'data', at: base, tabs: tabs(t, 'data'), detail: !!id, back: id ? base + keep : 'tables', w: 380, side, on,
-        acts: [can('developer') && !q.as && btn('Import', { i: 'upload', do: 'import' }), btn('Export', { i: 'download', do: 'export' }), (def.options?.trash || def.options?.history) && t !== 'users' && btn('Trash', { i: 'trash-2', href: `#trash/${enc(t)}` }), can('developer') && !q.as && t !== 'users' && btn('New', { i: 'plus', k: 'p', href: `#${base}/new${keep}` })],
+        title: t, sec: 'data', at: base, tabs: tabs(t, 'data', q), detail: !!id, back: id ? base + keep : 'tables', w: 380, side, on,
+        acts: [can('developer') && !q.as && btn('Import', { i: 'upload', do: 'import' }), btn('Export', { i: 'download', do: 'export' }), btn(pins().includes(t) ? 'Unpin' : 'Pin', { i: 'pin', do: 'pin' }), (def.options?.trash || def.options?.history) && t !== 'users' && btn('Trash', { i: 'trash-2', href: `#trash/${enc(t)}` }), can('developer') && !q.as && t !== 'users' && btn('New', { i: 'plus', k: 'p', href: `#${base}/new${keep}` })],
         bar: check.size
             ? html`<b>${check.size} selected</b>${can('developer') && html`${btn('Change', { i: 'pencil', do: 'changeMany' })}${btn('Delete', { i: 'trash-2', k: 'd', do: 'dropMany' })}`}${btn('Cancel', { k: 'g', do: 'uncheck' })}`
             : html`<form data-form="filter" class="expr ${wrong ? 'wrong' : ''}">${icon('list-filter')}<input name="filter" aria-label="Filter" value="${q.filter}" placeholder='status == "open"' spellcheck="false"></form><form data-form="filter" class="in" style="width:170px;flex:none">${icon('search')}<input name="search" aria-label="Search" placeholder="Search" value="${q.search}"></form>${btn(q.as ? `As ${asName}` : 'As admin', { i: 'eye', k: q.as ? 'a' : '', do: q.as ? 'unas' : 'as' })}`,
@@ -689,9 +777,11 @@ screens.roles = async ([n]) => {
 screens.api = async ([t], q) => {
     const lang = q.lang || 'js';
     const base = location.origin;
+    const ask = Object.entries({ filter: q.filter, search: q.search, sort: q.sort }).filter(([, v]) => v);
+    const list = [...ask.map(([k, v]) => `${k}: ${JSON.stringify(v)}`), 'limit: 20'].join(', ');
     const text = {
-        js: `import { createClient, filter } from "./velesdb/client";\n\nconst db = createClient("${base}");\n\nconst page = await db.from("${t}").list({ limit: 20 });\nconst row = await db.from("${t}").get(id);\nconst made = await db.from("${t}").create({ });\nawait db.from("${t}").update(id, { });\nawait db.from("${t}").delete(id);\n\nconst stop = db.from("${t}").listen({}, (change) => { });\n`,
-        curl: `curl ${base}/api/${t}?limit=20 \\\n  -H "Authorization: Bearer $TOKEN"\n\ncurl -X POST ${base}/api/${t} \\\n  -H "Authorization: Bearer $TOKEN" \\\n  -H "Content-Type: application/json" \\\n  -d '{}'\n`,
+        js: `import { createClient, filter } from "./velesdb/client";\n\nconst db = createClient("${base}");\n\nconst page = await db.from("${t}").list({ ${list} });\nconst row = await db.from("${t}").get(id);\nconst made = await db.from("${t}").create({ });\nawait db.from("${t}").update(id, { });\nawait db.from("${t}").delete(id);\n\nconst stop = db.from("${t}").listen({}, (change) => { });\n`,
+        curl: `curl -G ${base}/api/${t} \\\n${ask.map(([k, v]) => `  --data-urlencode '${k}=${v.replaceAll("'", "'\\''")}' \\\n`).join('')}  -d limit=20 \\\n  -H "Authorization: Bearer $TOKEN"\n\ncurl -X POST ${base}/api/${t} \\\n  -H "Authorization: Bearer $TOKEN" \\\n  -H "Content-Type: application/json" \\\n  -d '{}'\n`,
     }[lang];
     const types = await get('/admin/codegen/ts');
     const name = t.split('_').map((x) => x[0].toUpperCase() + x.slice(1)).join('');

@@ -378,9 +378,13 @@ const PANEL = [
 const NEED = { inbox: 'developer', stops: 'developer', secrets: 'developer', sql: 'developer', ask: 'developer' };
 const alone = (n) => inside(n).flatMap(([, l]) => l).length < 2;
 const nav = () => (project.panel ? PANEL : NAV).filter((n) => !n[3] || inside(n)[0][1].length);
+export const pins = () => JSON.parse(localStorage.pins || '[]');
+export const pin = (t) => (localStorage.pins = JSON.stringify(pins().includes(t) ? pins().filter((x) => x !== t) : [...pins(), t]));
+const tableLink = (t) => [`data/${encodeURIComponent(t)}`, t, t === 'users' ? 'lock' : 'table', project.counts[t]];
 const dataNav = () => [
     ['', [['tables', 'All tables', 'layers'], ['sql', 'SQL', 'terminal'], ['queries', 'Queries', 'braces'], ['changes', 'Changes', 'file-diff']]],
-    ['Tables', Object.keys(schema().tables).map((t) => [`data/${encodeURIComponent(t)}`, t, t === 'users' ? 'lock' : 'table', project.counts[t]])],
+    ...[['Pinned', pins().filter((t) => schema().tables[t]).map(tableLink)]].filter(([, l]) => l.length),
+    ['Tables', Object.keys(schema().tables).filter((t) => !pins().includes(t)).map(tableLink)],
 ];
 const inside = (n) => (n[3] || dataNav()).map(([h, l]) => [h, l.filter(([k]) => can(NEED[k] || 'viewer') && (k !== 'sql' || me.personal) && (k !== 'logins' || project.postgres))]);
 const dock = () => (project.panel ? PANEL.map((n) => n[0]) : ['overview', 'data', 'people', 'logs']);

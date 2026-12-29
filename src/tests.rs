@@ -2788,3 +2788,15 @@ both!(fields_check_and_fill_themselves, s, {
     assert_eq!(known.0, 422, "{}", known.1);
     assert_eq!(known, s.send("POST", "/auth/sign-up", As::Visitor, up("new@x.de")).await);
 });
+
+both!(import_changes_rows_by_a_unique_field, s, {
+    let send = async |b: Value| s.ok("POST", "/admin/import/visits", As::Admin, Some(b)).await;
+    send(json!({ "rows": [{ "title": "One", "code": "a" }, { "title": "Two", "code": "b" }] })).await;
+    let rows = json!([{ "title": "One, again", "code": "a" }, { "title": "Three", "code": "c" }, { "title": "Four" }]);
+    assert_eq!(send(json!({ "rows": rows, "key": "code" })).await["saved"], 3);
+    assert_eq!(s.titles("id != null", As::Admin).await, ["Four", "One, again", "Three", "Two"]);
+    for key in ["title", "nope"] {
+        let b = json!({ "rows": rows, "key": key });
+        assert_eq!(s.send("POST", "/admin/import/visits", As::Admin, Some(b)).await.0, 422, "{key}");
+    }
+});
