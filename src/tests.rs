@@ -2706,7 +2706,7 @@ both!(fields_check_and_fill_themselves, s, {
     assert_eq!((&v["opens"], &v["total"]), (&json!("09:30:00"), &json!(42.0)), "{v}");
     assert!(v["touched"].is_string());
     let late = s.send("PATCH", &path, As::Token(&token), Some(json!({ "opens": "18:00" }))).await;
-    assert_eq!((late.0, &late.1["error"]["fields"]["ends"]), (422, &json!("is not valid here")), "{}", late.1);
+    assert_eq!((late.0, &late.1["error"]["fields"]["ends"]), (422, &json!("does not pass its check")), "{}", late.1);
     assert_eq!(
         s.send("PATCH", &path, As::Token(&token), Some(json!({ "hours": 400, "ends": "00:00" }))).await.0,
         403,
@@ -2761,4 +2761,12 @@ both!(fields_check_and_fill_themselves, s, {
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n, "reason": "test" }))).await;
     let (st, v) = s.send("PATCH", "/auth/me", As::Token(&token), Some(json!({ "company": "TOP" }))).await;
     assert!(st >= 400 && v["error"]["fields"]["company"].is_string(), "the source of a trusted field: {st} {v}");
+
+    s.ok("PATCH", "/admin/settings", As::Admin, Some(json!({ "verify_email": true }))).await;
+    n.tables.get_mut("users").unwrap().fields["name"].check = Some("length(record.name) > 3".into());
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n, "reason": "test" }))).await;
+    let up = |email: &str| Some(json!({ "email": email, "password": "long enough", "name": "Al" }));
+    let known = s.send("POST", "/auth/sign-up", As::Visitor, up("anna@x.de")).await;
+    assert_eq!(known.0, 422, "{}", known.1);
+    assert_eq!(known, s.send("POST", "/auth/sign-up", As::Visitor, up("new@x.de")).await);
 });

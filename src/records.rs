@@ -734,7 +734,7 @@ impl<'a> Scope<'a> {
         Ok(out)
     }
 
-    /// Called after the change is written: a caller the rules refuse learns nothing from a check.
+    /// For a person it is called after the change is written: a caller the rules refuse learns nothing from a check.
     async fn hold_checks(&self, tx: &mut Tx, table: &str, row: &Row, old: Option<&Row>) -> Result<()> {
         let t = self.table(table)?;
         let whole: Row = old.cloned().into_iter().flatten().chain(row.clone()).collect();
@@ -749,11 +749,10 @@ impl<'a> Scope<'a> {
         let mut params = Vec::new();
         let sql = crate::sql::checks(self.schema, table, &whole, &list, self.db.dialect(), &mut params);
         let said = tx.query(&sql.map_err(Error::internal)?, &params).await?.swap_remove(0);
+        // The text of the check may name fields the caller does not know.
         let failed = list.iter().zip(said).filter(|(_, ok)| !ok.truthy());
-        // A person may not know the other fields a check reads.
-        let why =
-            |src: &str| if self.person.is_some() { "is not valid here".into() } else { format!("must hold: {src}") };
-        let errors: IndexMap<String, String> = failed.map(|((n, src), _)| ((*n).clone(), why(src))).collect();
+        let errors: IndexMap<String, String> =
+            failed.map(|((n, _), _)| ((*n).clone(), "does not pass its check".into())).collect();
         if errors.is_empty() { Ok(()) } else { Err(Error::invalid(errors)) }
     }
 
@@ -796,8 +795,14 @@ impl<'a> Scope<'a> {
         let mut params = Vec::new();
         let (cols, vals): (Vec<_>, Vec<_>) = self.stored(table, &row, &mut params)?.into_iter().unzip();
         let sql = format!("insert into {} ({}) values ({})", ident(table), cols.join(", "), vals.join(", "));
+        if self.person.is_none() {
+            // Before the database finds a taken address: signing up must not tell that it is known.
+            self.hold_checks(tx, table, &row, None).await?;
+        }
         tx.query(&sql, &params).await?;
-        self.hold_checks(tx, table, &row, None).await?;
+        if self.person.is_some() {
+            self.hold_checks(tx, table, &row, None).await?;
+        }
         if table == USERS {
             tx.query(
                 "insert into _accounts (user_id, created_at) values ($1, $2)",
