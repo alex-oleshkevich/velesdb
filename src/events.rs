@@ -135,6 +135,7 @@ pub struct Listener {
     pub id: Option<String>,
     pub filter: Option<String>,
     pub person: Option<Auth>,
+    pub veil: bool,
     pub can: Option<crate::functions::Can>,
 }
 
@@ -156,7 +157,7 @@ impl Listener {
             return Ok(None);
         }
         let schema = app.schema();
-        let scope = Scope { can: self.can.as_ref(), ..app.scope(&schema, self.person.as_ref()) };
+        let scope = Scope { veil: self.veil, can: self.can.as_ref(), ..app.scope(&schema, self.person.as_ref()) };
         if e.action != "delete" {
             let mut tx = app.db.read(self.person.as_ref().map_or(Who::Admin, Who::Person)).await?;
             let filter = match &self.filter {
@@ -188,6 +189,7 @@ impl Listener {
             auth: AuthSrc::Values(self.person.as_ref().unwrap_or(&nobody)),
             params: Params::Bound(&mut params),
             bypass: self.person.is_none(),
+            veil: self.veil,
             can: self.can.as_ref(),
         };
         let mut all = Vec::new();

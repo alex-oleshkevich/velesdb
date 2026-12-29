@@ -85,6 +85,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/admin/ask", post(ask))
         .route("/admin/codegen/{what}", get(codegen))
         .route("/admin/import/{table}", post(import))
+        .route("/admin/export/{table}", post(export))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
 }
 
@@ -110,6 +111,18 @@ pub fn careful<'a>(c: &'a Caller, need: &str) -> Result<&'a Session> {
     let s = admin(c, need)?;
     auth::need_sudo(s)?;
     Ok(s)
+}
+
+fn personal(s: &Session) -> Result<()> {
+    if s.personal { Ok(()) } else { Err(Error::forbidden("this shows personal data, and your account may not see it")) }
+}
+
+fn hide(list: &mut Value, names: &[&str]) {
+    for r in list["data"].as_array_mut().into_iter().flatten() {
+        for n in names {
+            r[*n] = Value::Null;
+        }
+    }
 }
 
 fn rows(a: Vec<Vec<Val>>, names: &[&str]) -> Vec<Value> {
@@ -190,11 +203,11 @@ pub async fn make_owner(app: &App, email: &str, password: String) -> Result<Stri
     let email = auth::good_email(email)?;
     let f = Row::from_iter([("email".to_string(), email.into()), ("verified".into(), true.into())]);
     let id = auth::add_user(app, f, Some(password), true).await?;
-    set_role(app, &id, "owner").await?;
+    set_role(app, &id, "owner", true).await?;
     Ok(id)
 }
 
-async fn set_role(app: &App, id: &str, role: &str) -> Result<()> {
+async fn set_role(app: &App, id: &str, role: &str, personal: bool) -> Result<()> {
     if !["owner", "developer", "viewer"].contains(&role) {
         return Err(Error::field("role", "is owner, developer or viewer"));
     }
@@ -203,10 +216,13 @@ async fn set_role(app: &App, id: &str, role: &str) -> Result<()> {
         crate::http::keep_an_owner(&mut tx, id).await?;
     }
     tx.query(
-        "insert into _admins (user_id, role, created_at) values ($1, $2, $3) on conflict (user_id) do update set role = excluded.role",
-        &[id.into(), role.into(), now_ms().into()],
+        "insert into _admins (user_id, role, created_at, personal) values ($1, $2, $3, $4)
+         on conflict (user_id) do update set role = excluded.role, personal = excluded.personal",
+        &[id.into(), role.into(), now_ms().into(), i64::from(personal).into()],
     )
     .await?;
+    // Kept answers were made with the rights of before.
+    tx.query("delete from _idempotency where key like $1 || ':%'", &[id.into()]).await?;
     tx.commit().await?;
     app.rights.send_replace(());
     Ok(())
@@ -301,7 +317,7 @@ async fn schema_diff(State(app): St, c: Caller, Body2(s): Body2<Step>) -> Out {
 async fn schema_check(State(app): St, c: Caller, Body2(s): Body2<Step>) -> Out {
     let who = admin(&c, "developer")?;
     let m = migration_of(&app, &s)?;
-    raw_is_for_owners(&c, &m)?;
+    may_migrate(&app, &c, &m)?;
     if !m.raw.is_empty() {
         app.audit(&who.user, "schema.check", "", json!({ "migration": m.to_toml() })).await?;
     }
@@ -323,13 +339,28 @@ async fn schema_apply(State(app): St, c: Caller, Body2(s): Body2<Step>) -> Out {
     let who = careful(&c, "developer")?;
     let _one = app.migrating.lock().await;
     let m = migration_of(&app, &s)?;
-    raw_is_for_owners(&c, &m)?;
+    may_migrate(&app, &c, &m)?;
     let name = if s.name.is_empty() { migrate::stamped("studio") } else { s.name.clone() };
     apply(&app, &who.user, &name, &m, &s.reason).await.map(Json)
 }
 
-fn raw_is_for_owners(c: &Caller, m: &Migration) -> Result<()> {
-    if m.raw.is_empty() { Ok(()) } else { careful(c, "owner").map(drop) }
+/// Raw SQL is for owners, and personal data is opened only by those who see it.
+fn may_migrate(app: &App, c: &Caller, m: &Migration) -> Result<()> {
+    if !m.raw.is_empty() {
+        careful(c, "owner")?;
+    }
+    if c.veiled() {
+        let old = app.schema();
+        // A function or a webhook made for the new name would get this table.
+        if let Some(r) = m.rename_table.iter().find(|r| old.is_personal(&r.from)) {
+            return Err(Error::forbidden(format!("{} holds personal data, and your account may not see it", r.from)));
+        }
+        let (was, new) = (m.renamed(&old).map_err(wrong)?, m.apply_to(&old).map_err(wrong)?);
+        if let Some(at) = access::unveils(&was, &new) {
+            return Err(Error::forbidden(format!("{at} holds personal data, and your account may not see it")));
+        }
+    }
+    Ok(())
 }
 
 /// The only way a schema changes on a running server.
@@ -401,6 +432,7 @@ async fn undo(State(app): St, c: Caller, Body2(last): Body2<Last>) -> Out {
     if !empty.is_empty() {
         back.note += &format!(". Empty now: {}", empty.join(", "));
     }
+    may_migrate(&app, &c, &back)?;
     let mut done = apply(&app, &who.user, &migrate::stamped("undo"), &back, "undo").await?;
     done["migration"] = back.to_toml().into();
     Ok(Json(done))
@@ -609,6 +641,7 @@ async fn change_apply(State(app): St, c: Caller, Path(name): Path<String>, Body2
     if !r.hash.is_empty() && r.hash != crypto::sha(m.to_toml()) {
         return Err(Error::conflict("changed", "this change set is not what you saw any more"));
     }
+    may_migrate(&app, &c, &m)?;
     let step = migrate::stamped(&name);
     let out = apply(&app, &who.user, &step, &m, &r.reason).await?;
     app.db
@@ -678,7 +711,7 @@ async fn people(State(app): St, c: Caller, Query(mut q): Query<crate::records::L
     admin(&c, "viewer")?;
     q.count.get_or_insert_with(|| "about".into());
     let schema = app.schema();
-    let mut out = app.scope(&schema, None).list(USERS, &q).await?;
+    let mut out = c.scope(&app, &schema).list(USERS, &q).await?;
     let ids: Vec<Value> = out["data"].as_array().into_iter().flatten().map(|r| r["id"].clone()).collect();
     let list = match app.db.dialect() {
         crate::sql::Dialect::Sqlite => "(select value from json_each($1))",
@@ -700,7 +733,7 @@ async fn people(State(app): St, c: Caller, Query(mut q): Query<crate::records::L
 async fn person(State(app): St, c: Caller, Path(id): Path<String>) -> Out {
     admin(&c, "viewer")?;
     let schema = app.schema();
-    let user = app.scope(&schema, None).get(USERS, &id, None).await?;
+    let user = c.scope(&app, &schema).get(USERS, &id, None).await?;
     let p: [Val; 1] = [id.clone().into()];
     let acc = app
         .db
@@ -711,11 +744,16 @@ async fn person(State(app): St, c: Caller, Path(id): Path<String>) -> Out {
         .admin_read("select id, created_at, seen_at, method, ip, agent from _sessions where user_id = $1 order by seen_at desc limit 50", &p)
         .await?;
     let ids = app.db.admin_read("select provider, email, created_at from _identities where user_id = $1", &p).await?;
+    let mut ses = json!({ "data": rows(ses, &["id", "created_at", "seen_at", "method", "ip", "agent"]) });
+    let mut ids = json!({ "data": rows(ids, &["provider", "email", "created_at"]) });
+    if c.veiled() {
+        hide(&mut ses, &["ip", "agent"]);
+        hide(&mut ids, &["email"]);
+    }
     let keys = app.db.admin_read("select id, name, created_at, used_at from _passkeys where user_id = $1", &p).await?;
     Ok(Json(json!({
         "user": user, "account": rows(acc, &["created_at", "last_seen", "banned_until", "totp"]).pop(),
-        "sessions": rows(ses, &["id", "created_at", "seen_at", "method", "ip", "agent"]),
-        "identities": rows(ids, &["provider", "email", "created_at"]), "passkeys": rows(keys, &["id", "name", "created_at", "used_at"]),
+        "sessions": ses["data"], "identities": ids["data"], "passkeys": rows(keys, &["id", "name", "created_at", "used_at"]),
     })))
 }
 
@@ -723,6 +761,14 @@ async fn person_add(State(app): St, c: Caller, Body2(mut r): Body2<Row>) -> Out 
     let who = admin(&c, "developer")?;
     let password = r.shift_remove("password").and_then(|p| p.as_str().map(str::to_string)).filter(|p| !p.is_empty());
     let invite = r.shift_remove("invite") == Some(true.into());
+    let schema = app.schema();
+    let scope = c.scope(&app, &schema);
+    if let Some(n) = r.iter().find(|(n, v)| !scope.may_grant(n, v, true)).map(|x| x.0) {
+        return Err(Error::field(n, crate::records::GRANTS));
+    }
+    let mut tx = app.db.read(Who::Admin).await?;
+    scope.own_files(&mut tx, USERS, "", &r).await?;
+    drop(tx);
     let id = auth::add_user(&app, r.clone(), password, true).await?;
     app.audit(&who.user, "people.add", &id, json!({})).await?;
     if invite && let Some(email) = r.get("email").and_then(Value::as_str) {
@@ -766,7 +812,7 @@ async fn person_change(State(app): St, c: Caller, Path(id): Path<String>, Body2(
         tx.query("update _accounts set banned_until = $1 where user_id = $2", &[ms, id.clone().into()]).await?;
         tx.query("delete from _sessions where user_id = $1", &[id.clone().into()]).await?;
     }
-    let row = crate::records::Scope { staff: true, me: Some(&who.user), ..app.scope(&schema, None) }
+    let row = crate::records::Scope { staff: true, ..c.scope(&app, &schema) }
         .update_in(&mut tx, USERS, &id, &r, None)
         .await?;
     let fields: Vec<&String> = r.keys().collect();
@@ -831,23 +877,32 @@ async fn person_sign_out(State(app): St, c: Caller, Path(id): Path<String>) -> R
 
 async fn team(State(app): St, c: Caller) -> Out {
     admin(&c, "viewer")?;
-    let sql = "select a.user_id, u.\"email\", u.\"name\", a.role, a.created_at, c.last_seen from _admins a
+    let sql = "select a.user_id, u.\"email\", u.\"name\", a.role, a.created_at, c.last_seen, case when a.role = 'owner' then 1 else a.personal end from _admins a
                join \"users\" u on u.\"id\" = a.user_id join _accounts c on c.user_id = a.user_id order by a.created_at";
-    Ok(Json(
-        json!({ "data": rows(app.db.admin_read(sql, &[]).await?, &["id", "email", "name", "role", "created_at", "last_seen"]) }),
-    ))
+    let mut list = rows(
+        app.db.admin_read(sql, &[]).await?,
+        &["id", "email", "name", "role", "created_at", "last_seen", "personal"],
+    );
+    for r in &mut list {
+        r["personal"] = (r["personal"] == 1).into();
+    }
+    Ok(Json(json!({ "data": list })))
 }
 
 #[derive(Deserialize)]
-struct RoleOnly {
+struct Member {
     role: String,
+    /// Sees personal fields. An owner always does.
+    personal: Option<bool>,
 }
 
-async fn team_set(State(app): St, c: Caller, Path(id): Path<String>, Body2(r): Body2<RoleOnly>) -> Result<StatusCode> {
+async fn team_set(State(app): St, c: Caller, Path(id): Path<String>, Body2(r): Body2<Member>) -> Result<StatusCode> {
     let who = careful(&c, "owner")?;
-    set_role(&app, &id, &r.role).await?;
+    let had = app.db.admin_read("select personal from _admins where user_id = $1", &[id.clone().into()]).await?;
+    let personal = r.personal.unwrap_or_else(|| had.first().is_some_and(|h| h[0].int() != 0));
+    set_role(&app, &id, &r.role, personal).await?;
     crate::panel::dismiss(&app, &id).await?;
-    app.audit(&who.user, "team.set", &id, json!({ "role": r.role })).await?;
+    app.audit(&who.user, "team.set", &id, json!({ "role": r.role, "personal": personal })).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1018,15 +1073,22 @@ async fn logs(State(app): St, c: Caller, Query(q): Query<PageQuery>) -> Out {
         Some("functions") => "method = 'LOG'",
         _ => "1 = 1",
     };
-    page(
-        &app,
-        "_logs",
-        &["id", "at", "method", "path", "status", "ms", "user_id", "detail"],
-        &q,
-        &["path", "user_id", "detail"],
-        cond,
-    )
-    .await
+    let look: &[&str] = if c.veiled() {
+        &["case when path like '/files/%' then '' else path end", "user_id"]
+    } else {
+        &["path", "user_id", "detail"]
+    };
+    let cols = ["id", "at", "method", "path", "status", "ms", "user_id", "detail"];
+    let Json(mut r) = page(&app, "_logs", &cols, &q, look, cond).await?;
+    if c.veiled() {
+        hide(&mut r, &["detail"]);
+        for l in r["data"].as_array_mut().into_iter().flatten() {
+            if l["path"].as_str().is_some_and(|p| p.starts_with("/files/")) {
+                l["path"] = "/files/…".into();
+            }
+        }
+    }
+    Ok(Json(r))
 }
 
 async fn audit(State(app): St, c: Caller, Query(q): Query<PageQuery>) -> Out {
@@ -1041,9 +1103,7 @@ async fn audit(State(app): St, c: Caller, Query(q): Query<PageQuery>) -> Out {
     )
     .await?;
     if s.admin.as_deref() == Some("viewer") {
-        for r in list["data"].as_array_mut().into_iter().flatten() {
-            r["detail"] = Value::Null;
-        }
+        hide(&mut list, &["detail"]);
     }
     Ok(list)
 }
@@ -1055,15 +1115,13 @@ fn status_is(q: &PageQuery, known: &[&'static str]) -> String {
 async fn jobs(State(app): St, c: Caller, Query(q): Query<PageQuery>) -> Out {
     admin(&c, "viewer")?;
     let cond = status_is(&q, &["ready", "running", "done", "failed"]);
-    page(
-        &app,
-        "_jobs",
-        &["id", "kind", "payload", "run_at", "tries", "max_tries", "status", "error", "created_at", "done_at"],
-        &q,
-        &["kind", "payload", "error"],
-        &cond,
-    )
-    .await
+    let look: &[&str] = if c.veiled() { &["kind"] } else { &["kind", "payload", "error"] };
+    let cols = ["id", "kind", "payload", "run_at", "tries", "max_tries", "status", "error", "created_at", "done_at"];
+    let Json(mut r) = page(&app, "_jobs", &cols, &q, look, &cond).await?;
+    if c.veiled() {
+        hide(&mut r, &["payload", "error"]);
+    }
+    Ok(Json(r))
 }
 
 async fn job_retry(State(app): St, c: Caller, Path(id): Path<i64>) -> Result<StatusCode> {
@@ -1094,7 +1152,11 @@ async fn inbox(State(app): St, c: Caller, Query(q): Query<PageQuery>) -> Out {
         "tries",
         "sent_at",
     ];
-    let Json(mut r) = page(&app, "_inbox", &cols, &q, &["recipient", "subject"], &cond).await?;
+    let look: &[&str] = if c.veiled() { &["template"] } else { &["recipient", "subject"] };
+    let Json(mut r) = page(&app, "_inbox", &cols, &q, look, &cond).await?;
+    if c.veiled() {
+        hide(&mut r, &["recipient", "subject", "body", "html", "error"]);
+    }
     for m in r["data"].as_array_mut().into_iter().flatten() {
         if m["body"].as_str().is_some_and(|b| b.starts_with(crate::mail::SEALED)) {
             m["body"] = Value::Null;
@@ -1131,7 +1193,11 @@ async fn send(State(app): St, c: Caller, Body2(s): Body2<Send>) -> Result<Status
 async fn stops(State(app): St, c: Caller) -> Out {
     admin(&c, "developer")?;
     let sql = "select recipient, reason, at from _suppressed order by at desc limit 1000";
-    Ok(Json(json!({ "data": rows(app.db.admin_read(sql, &[]).await?, &["recipient", "reason", "at"]) })))
+    let mut r = json!({ "data": rows(app.db.admin_read(sql, &[]).await?, &["recipient", "reason", "at"]) });
+    if c.veiled() {
+        hide(&mut r, &["recipient", "reason"]);
+    }
+    Ok(Json(r))
 }
 
 async fn stop_drop(State(app): St, c: Caller, Path(to): Path<String>) -> Result<StatusCode> {
@@ -1244,6 +1310,9 @@ async fn hook_add(State(app): St, c: Caller, Body2(h): Body2<NewHook>) -> Out {
         return Err(Error::field("events", "is a list like visits.update"));
     }
     let events = crate::hooks::known(&app.schema(), &h.events).map_err(|e| Error::field("events", e))?;
+    if crate::hooks::personal(&app.schema(), &events) {
+        personal(who)?;
+    }
     let (id, secret) = (uuid::Uuid::now_v7().to_string(), crypto::token("wh"));
     app.db
         .admin(
@@ -1307,6 +1376,9 @@ async fn function_set(
         return Err(Error::field("secrets", "only an owner gives secrets to a function or changes one that has them"));
     }
     f.config.on = crate::hooks::known(&app.schema(), &f.config.on).map_err(|e| Error::field("on", e))?;
+    if f.config.can.personal(&app.schema()) || crate::hooks::personal(&app.schema(), &f.config.on) {
+        personal(who)?;
+    }
     let wasm = if f.wasm.is_empty() {
         old.and_then(|r| crypto::unb64(&r[0].text())).ok_or_else(|| Error::field("wasm", "is required"))?
     } else {
@@ -1331,6 +1403,11 @@ async fn function_drop(State(app): St, c: Caller, Path(n): Path<String>) -> Resu
 
 async fn function_run(State(app): St, c: Caller, Path(n): Path<String>, Body2(input): Body2<Value>) -> Out {
     let who = admin(&c, "developer")?;
+    let r = app.db.admin_read("select config from _functions where name = $1", &[n.clone().into()]).await?;
+    let config: Setup = r.first().and_then(|r| serde_json::from_str(&r[0].text()).ok()).unwrap_or_default();
+    if config.can.personal(&app.schema()) {
+        personal(who)?;
+    }
     app.audit(&who.user, "function.run", &n, json!({})).await?;
     crate::functions::run(&app, &n, input).await.map(Json)
 }
@@ -1345,7 +1422,7 @@ struct FileQuery {
 
 async fn files(State(app): St, c: Caller, Query(q): Query<FileQuery>) -> Out {
     admin(&c, "viewer")?;
-    let cols = ["id", "name", "mime", "size", "owner", "table_name", "record_id", "field", "created_at"];
+    let cols = ["id", "name", "mime", "size", "owner", "table_name", "record_id", "field", "created_at", "personal"];
     // Dropped files have the time 0 and wait for the sweep.
     let mut sql = format!("select {} from _files where created_at > 0 and lower(name) like $1", cols.join(", "));
     let mut p: Vec<Val> = vec![format!("%{}%", q.search.to_lowercase().replace('%', "")).into()];
@@ -1355,7 +1432,18 @@ async fn files(State(app): St, c: Caller, Query(q): Query<FileQuery>) -> Out {
             sql += &format!(" and {cond}${}", p.len());
         }
     }
-    let r = app.db.admin_read(&format!("{sql} order by id desc limit 100"), &p).await?;
+    if let Some(me) = c.behind_veil() {
+        // The id of a free file is enough to have a function put it into an open field.
+        p.push(me.into());
+        sql += &format!(" and (record_id is not null or owner = ${})", p.len());
+        if !q.search.is_empty() {
+            sql += " and personal = 0";
+        }
+    }
+    let mut r = app.db.admin_read(&format!("{sql} order by id desc limit 100"), &p).await?;
+    if c.veiled() {
+        r.iter_mut().filter(|f| f[9].int() != 0).for_each(|f| f[1] = Val::Null);
+    }
     let next = (r.len() == 100).then(|| r[99][0].text());
     let sum = app
         .db
@@ -1452,6 +1540,7 @@ fn without_values(sql: &str) -> String {
 async fn sql(State(app): St, c: Caller, Body2(q): Body2<Sql>) -> Out {
     // Written SQL can make anybody an owner.
     let who = if q.write { careful(&c, "owner")? } else { admin(&c, "developer")? };
+    personal(who)?;
     let start = std::time::Instant::now();
     let fail = |e: crate::db::DbError| Error::new(StatusCode::UNPROCESSABLE_ENTITY, "sql", e.to_string());
     let mut tx = if q.write { app.db.write(Who::Admin).await? } else { app.db.read(Who::Reader).await? };
@@ -1488,6 +1577,7 @@ struct NewQuery {
 
 async fn query_set(State(app): St, c: Caller, Path(n): Path<String>, Body2(q): Body2<NewQuery>) -> Result<StatusCode> {
     let who = careful(&c, "developer")?;
+    personal(who)?;
     let known = ["anyone", "user", "key"].contains(&q.who.as_str()) || app.schema().roles.contains_key(&q.who);
     if !known {
         return Err(Error::field("who", "is anyone, user, key or a role"));
@@ -1533,6 +1623,9 @@ pub async fn run_saved(
     };
     if !ok {
         return Err(Error::not_found());
+    }
+    if let Caller::Admin { session, .. } | Caller::As { session, .. } = &c {
+        personal(session)?;
     }
     let names: Vec<String> = serde_json::from_str(&r[1].text()).unwrap_or_default();
     let mut params = Vec::new();
@@ -1703,6 +1796,20 @@ struct Import {
     /// Tries every row and saves none.
     #[serde(default)]
     check: bool,
+}
+
+/// The studio asks before it saves a file with personal fields.
+async fn export(State(app): St, c: Caller, Path(t): Path<String>, Body2(r): Body2<Reason>) -> Result<StatusCode> {
+    let who = careful(&c, "viewer")?;
+    personal(who)?;
+    if !app.schema().tables.contains_key(&t) {
+        return Err(Error::not_found());
+    }
+    if r.reason.trim().is_empty() {
+        return Err(Error::field("reason", "is required"));
+    }
+    app.audit(&who.user, "export", &t, json!({ "reason": r.reason })).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn import(State(app): St, c: Caller, Path(t): Path<String>, Body2(i): Body2<Import>) -> Out {

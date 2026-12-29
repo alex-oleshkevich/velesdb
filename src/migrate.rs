@@ -521,6 +521,23 @@ pub async fn prepare(db: &Db) -> Res<Schema> {
     if let Some(s) = stored_schema(db).await? {
         let mut tx = db.write(Who::Admin).await?;
         tx.batch(&ddl::system(db.dialect(), app_role(db))).await?;
+        // Projects made before these columns. SQLite has no `add column if not exists`.
+        for t in ["_admins", "_files"] {
+            let has = match db.dialect() {
+                Dialect::Sqlite => format!("select 1 from pragma_table_info('{t}') where name = 'personal'"),
+                Dialect::Postgres => format!(
+                    "select 1::int8 from pg_attribute where attrelid = '{t}'::regclass and attname = 'personal'"
+                ),
+            };
+            if tx.query(&has, &[]).await?.is_empty() {
+                tx.batch(&format!("alter table {t} add column personal bigint not null default 0")).await?;
+                if t == "_files" {
+                    // Nobody knows where a free file was before. `mark` opens the ones in open fields again.
+                    tx.batch("update _files set personal = 1").await?;
+                }
+            }
+        }
+        crate::files::mark(&mut tx, &s).await?;
         after_tables(&mut tx, db, &s).await?;
         tx.commit().await?;
         return Ok(s);
@@ -624,6 +641,18 @@ pub async fn run(db: &Db, old: &Schema, name: &str, m: &Migration, trial: bool) 
         let sql = "update _files set field = $1 where table_name = $2 and field = $3";
         tx.query(sql, &[r.to.clone().into(), r.table.clone().into(), r.from.clone().into()]).await?;
     }
+    for (t, d) in &m.renamed(old)?.tables {
+        let now = new.tables.get(t);
+        for (f, _) in d.fields.iter().filter(|(_, f)| f.kind == Kind::Files) {
+            if now.and_then(|n| n.fields.get(f)).is_some_and(|f| f.kind == Kind::Files) {
+                continue;
+            }
+            // Another field with the same name later must not open them. The sweep removes the content.
+            let sql = "update _files set table_name = null, record_id = null, field = null, created_at = 0 where table_name = $1 and field = $2";
+            tx.query(sql, &[t.clone().into(), f.clone().into()]).await?;
+        }
+    }
+    crate::files::mark(&mut tx, &new).await?;
     if db.dialect() == Dialect::Postgres {
         check_text(&mut tx, old, m).await?;
     }

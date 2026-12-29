@@ -39,6 +39,14 @@ impl Can {
         }
         Ok(())
     }
+    /// Whether it may hand out personal data. A saved query or another function can return any of it.
+    pub fn personal(&self, schema: &crate::schema::Schema) -> bool {
+        self.0.iter().filter_map(|c| c.split_once(':')).any(|(what, action)| match action {
+            "query" | "call" => true,
+            "send" | "use" => false,
+            _ => matches!(what, "*" | "files") || schema.is_personal(what),
+        })
+    }
     pub fn need(&self, what: &str, action: &str) -> Result<()> {
         if self.allows(what, action) {
             return Ok(());

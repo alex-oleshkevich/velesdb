@@ -27,8 +27,15 @@ pub fn literal(schema: &Schema, f: &Field, d: Dialect) -> Option<String> {
     if v.len() != 1 || v[0] == Val::Null {
         return None;
     }
-    let mut c =
-        Compiler { schema, dialect: d, auth: AuthSrc::Session, params: Params::Inline, bypass: true, can: None };
+    let mut c = Compiler {
+        schema,
+        dialect: d,
+        auth: AuthSrc::Session,
+        params: Params::Inline,
+        bypass: true,
+        veil: false,
+        can: None,
+    };
     Some(c.bind(v.into_iter().next()?, ty(f)))
 }
 
@@ -144,6 +151,7 @@ fn rule_sql(s: &Schema, table: &str, e: &expr::Expr, record: &str, next: Option<
         auth: AuthSrc::Session,
         params: Params::Inline,
         bypass: false,
+        veil: false,
         can: None,
     };
     let env = Env {
@@ -356,12 +364,14 @@ create table if not exists _keys (
   id text primary key, name text not null, hash text not null unique, hint text not null, can text not null,
   created_at bigint not null, used_at bigint, expires_at bigint, revoked_at bigint);
 create table if not exists _admins (
-  user_id text primary key references users (id) on delete cascade, role text not null, created_at bigint not null);
+  user_id text primary key references users (id) on delete cascade, role text not null, created_at bigint not null,
+  personal bigint not null default 0);
 create table if not exists _audit (
   id KEY, at bigint not null, actor text not null, action text not null, target text not null, detail text not null);
 create table if not exists _files (
   id text primary key, bucket text not null, name text not null, mime text not null, size bigint not null,
-  sha256 text not null, owner text, table_name text, record_id text, field text, created_at bigint not null);
+  sha256 text not null, owner text, table_name text, record_id text, field text, created_at bigint not null,
+  personal bigint not null default 0);
 create index if not exists _files_sha on _files (sha256);
 create index if not exists _files_record on _files (table_name, record_id);
 create table if not exists _inbox (
@@ -424,20 +434,22 @@ declare r record; begin
   return null;
 end $f$;
 revoke all on function velesdb.event() from public;
-create or replace function velesdb.claim_files(tab text, rec text, fld text, ids text, everything boolean) returns boolean
+drop function if exists velesdb.claim_files(text, text, text, text, boolean);
+create or replace function velesdb.claim_files(tab text, rec text, fld text, ids text, everything boolean, closed boolean) returns boolean
 language plpgsql security definer set search_path = '' as $f$
 declare list text[] := array(select jsonb_array_elements_text(ids::jsonb)); n int; begin
   if session_user = '{role}' then everything := false; end if;
   select count(*) into n from public._files f where f.id = any (list)
     and ((f.table_name = tab and f.record_id = rec and f.field = fld)
-      or (f.record_id is null and (everything or f.owner = velesdb.auth('id'))));
+      or (f.record_id is null and (closed or f.personal = 0) and (everything or f.owner = velesdb.auth('id'))));
   if n <> cardinality(list) then return false; end if;
   update public._files f set table_name = null, record_id = null, field = null
     where f.table_name = tab and f.record_id = rec and f.field = fld and not (f.id = any (list));
-  update public._files f set table_name = tab, record_id = rec, field = fld where f.id = any (list);
+  update public._files f set table_name = tab, record_id = rec, field = fld, personal = case when closed then 1 else f.personal end
+    where f.id = any (list);
   return true;
 end $f$;
-revoke all on function velesdb.claim_files(text, text, text, text, boolean) from public;
+revoke all on function velesdb.claim_files(text, text, text, text, boolean, boolean) from public;
 create or replace function velesdb.auth(name text) returns text language plpgsql stable set search_path = '' as $f$
 declare claims text := current_setting('velesdb.auth', true); begin
   if claims is null or claims = '' then return null; end if;
@@ -448,7 +460,7 @@ end $f$;\n"
                 + crate::geo::POSTGRES
                 + &format!(
                     "grant execute on function velesdb.auth(text), \
-                     velesdb.claim_files(text, text, text, text, boolean), velesdb.distance(float8, float8, float8, float8), \
+                     velesdb.claim_files(text, text, text, text, boolean, boolean), velesdb.distance(float8, float8, float8, float8), \
                      velesdb.in_polygon(float8, float8, jsonb) to {};\n",
                     ident(app_role)
                 )

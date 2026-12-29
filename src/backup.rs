@@ -257,6 +257,12 @@ async fn load(
                     });
                     vals.push(format!("${}", params.len()));
                 }
+                if table.0 == "_files" && !v.contains_key("personal") {
+                    // An older copy does not say. `mark` opens the files of open fields below.
+                    cols.push("personal".into());
+                    params.push(1.into());
+                    vals.push(format!("${}", params.len()));
+                }
             } else {
                 let t = schema.tables.get(&table.0).with_context(|| format!("unknown table {}", table.0))?;
                 let mut c = Compiler {
@@ -265,6 +271,7 @@ async fn load(
                     auth: crate::sql::AuthSrc::Session,
                     params: Params::Bound(&mut params),
                     bypass: true,
+                    veil: false,
                     can: None,
                 };
                 for (k, v) in &v {
@@ -284,6 +291,7 @@ async fn load(
             *rows.get_mut(&table.0).context("a row before its table")? += 1;
         }
     }
+    crate::files::mark(&mut tx, &schema).await?;
     ensure!(rows == m.rows, "the backup holds other rows than its list says");
     if d == Dialect::Postgres {
         for (_, _, sql) in ddl::foreign_keys(&schema) {
