@@ -228,7 +228,7 @@ fn views(s: &Schema, app_role: &str) -> Res<String> {
     let mut out = format!(
         "drop schema if exists velesdb_data cascade; create schema velesdb_data;
 grant usage on schema velesdb, velesdb_data to {direct};
-create or replace function velesdb.login(what text) returns text language sql stable security definer set search_path = '' as $f$
+create or replace function velesdb.login(what text) returns text language sql stable security definer set search_path = pg_catalog, pg_temp as $f$
   select case what when 'id' then p.id when 'role' then p.role end from (
     select u.id, coalesce(u.role, l.role) as role from public._logins l
     left join public.users u on u.id = l.user_id left join public._accounts a on a.user_id = l.user_id
@@ -296,7 +296,7 @@ end $$;
     for (table, col, kind) in linked_columns(s) {
         let f = format!("velesdb.{}", ident(&format!("{table}.{col}")));
         out += &format!(
-            "create function {f}(id text) returns {kind} language sql stable security definer set search_path = '' \
+            "create function {f}(id text) returns {kind} language sql stable security definer set search_path = pg_catalog, pg_temp \
              as $f$ select t.{} from public.{} t where t.\"id\" = $1 $f$;\n\
              revoke all on function {f}(text) from public; grant execute on function {f}(text) to {role};\n",
             ident(&col),
@@ -435,7 +435,7 @@ create table if not exists _codes (
   created_at bigint not null, expires_at bigint not null);
 create table if not exists _keys (
   id text primary key, name text not null, hash text not null unique, hint text not null, can text not null,
-  created_at bigint not null, used_at bigint, expires_at bigint, revoked_at bigint);
+  created_at bigint not null, used_at bigint, expires_at bigint, revoked_at bigint, nets text not null default '[]');
 create table if not exists _logins (
   login text primary key, name text not null, user_id text references users (id) on delete cascade, role text,
   created_at bigint not null);
@@ -501,7 +501,7 @@ pub fn system(d: Dialect, app_role: &str) -> String {
   seq bigint generated always as identity primary key, xid xid8 not null default pg_current_xact_id(),
   table_name text not null, record_id text not null, action text not null, body jsonb not null, before jsonb, at bigint not null);
 create index if not exists _events_xid on _events (xid, seq);
-create or replace function velesdb.event() returns trigger language plpgsql security definer set search_path = '' as $f$
+create or replace function velesdb.event() returns trigger language plpgsql security definer set search_path = pg_catalog, pg_temp as $f$
 declare r record; begin
   if tg_op = 'DELETE' then r := old; else r := new; end if;
   insert into public._events (table_name, record_id, action, body, before, at)
@@ -512,7 +512,7 @@ end $f$;
 revoke all on function velesdb.event() from public;
 drop function if exists velesdb.claim_files(text, text, text, text, boolean);
 create or replace function velesdb.claim_files(tab text, rec text, fld text, ids text, everything boolean, closed boolean) returns boolean
-language plpgsql security definer set search_path = '' as $f$
+language plpgsql security definer set search_path = pg_catalog, pg_temp as $f$
 declare list text[] := array(select jsonb_array_elements_text(ids::jsonb)); n int; begin
   if session_user = '{role}' then everything := false; end if;
   select count(*) into n from public._files f where f.id = any (list)
@@ -526,7 +526,7 @@ declare list text[] := array(select jsonb_array_elements_text(ids::jsonb)); n in
   return true;
 end $f$;
 revoke all on function velesdb.claim_files(text, text, text, text, boolean, boolean) from public;
-create or replace function velesdb.auth(name text) returns text language plpgsql stable set search_path = '' as $f$
+create or replace function velesdb.auth(name text) returns text language plpgsql stable set search_path = pg_catalog, pg_temp as $f$
 declare claims text := current_setting('velesdb.auth', true); begin
   if claims is null or claims = '' then return null; end if;
   return claims::jsonb ->> name;

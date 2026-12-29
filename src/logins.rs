@@ -6,6 +6,8 @@ use crate::sql::ident;
 use crate::value::now_ms;
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
+use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Deserialize)]
 pub struct New {
@@ -86,16 +88,52 @@ pub async fn tidy(app: &App) -> Result<()> {
     let sql = "select rolname::text from pg_roles where starts_with(rolname, $1) and length(rolname) = $2
                and right(rolname, 8) !~ '[^0-9a-f]' and rolname::text not in (select login from _logins)";
     let size = i64::try_from(start.len() + 8).map_err(Error::internal)?;
-    for r in app.db.admin_read(sql, &[start.into(), size.into()]).await? {
+    let gone = app.db.admin_read(sql, &[start.into(), size.into()]).await?;
+    if gone.is_empty() {
+        return Ok(());
+    }
+    // Every door shuts first: a role that cannot be dropped must not keep the others open.
+    let shut: Vec<String> = gone.iter().map(|r| format!("alter role {} nologin", ident(&r[0].text()))).collect();
+    let mut tx = app.db.write(Who::Admin).await?;
+    tx.batch(&shut.join("; ")).await?;
+    tx.commit().await?;
+    for r in &gone {
+        app.db.admin("select pg_terminate_backend(pid) from pg_stat_activity where usename::text = $1", r).await?;
+    }
+    for r in &gone {
         let l = ident(&r[0].text());
         let mut tx = app.db.write(Who::Admin).await?;
-        tx.batch(&format!("alter role {l} nologin")).await?;
-        tx.commit().await?;
-        let mut tx = app.db.write(Who::Admin).await?;
-        tx.query("select pg_terminate_backend(pid) from pg_stat_activity where usename::text = $1", &r).await?;
-        tx.batch(&format!("drop role {l}")).await?;
-        tx.commit().await?;
+        let done = match tx.batch(&format!("drop owned by {l}; drop role {l}")).await {
+            Ok(()) => tx.commit().await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = done {
+            tracing::warn!("{l} is shut and could not be dropped: {e}");
+        }
     }
+    Ok(())
+}
+
+pub fn start(app: &Arc<App>) {
+    if pg(app).is_err() {
+        return;
+    }
+    let app = app.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if let Err(e) = overdue(&app, 5).await {
+                tracing::warn!("logins: {e}");
+            }
+        }
+    });
+}
+
+/// A login can lift the time limits of its role, and an open transaction with a number holds back every event.
+pub async fn overdue(app: &App, secs: i64) -> Result<()> {
+    let sql = "select pg_terminate_backend(pid) from pg_stat_activity where usename::text in (select login from _logins)
+               and xact_start < clock_timestamp() - make_interval(secs => case when backend_xid is null then 60 else $1::int8 end)";
+    app.db.admin(sql, &[secs.into()]).await?;
     Ok(())
 }
 

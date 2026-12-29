@@ -98,6 +98,7 @@ impl Server {
             .unwrap();
         crate::jobs::start(&app);
         crate::events::start(&app);
+        crate::logins::start(&app);
         crate::panel::start(&app).await.unwrap();
         let service = http::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>();
         tokio::spawn(async move { axum::serve(listener, service).await });
@@ -2164,8 +2165,10 @@ both!(an_old_project_gets_the_new_column, s, {
     for t in ["_admins", "_files"] {
         s.app.db.admin(&format!("alter table {t} drop column personal"), &[]).await.unwrap();
     }
+    s.app.db.admin("alter table _keys drop column nets", &[]).await.unwrap();
     crate::migrate::prepare(&s.app.db).await.unwrap();
     assert_eq!(s.count("select personal from _admins").await, 0);
+    s.app.db.admin_read("select nets from _keys", &[]).await.unwrap();
     assert_eq!(s.count("select personal from _files where id = 'a'").await, 0);
     assert_eq!(s.count("select personal from _files where id = 'b'").await, 1, "its field is gone, so it stays shut");
     assert_eq!(s.ok("GET", "/auth/me", As::Admin, None).await["personal"], true, "an owner needs no mark");
@@ -2203,7 +2206,7 @@ both!(a_login_in_postgres_sees_what_the_rules_open, s, {
         Ok(c)
     }
     async fn ask(c: &tokio_postgres::Client, sql: &str) -> Result<Vec<String>, String> {
-        let r = c.simple_query(sql).await.map_err(|e| e.to_string())?;
+        let r = c.simple_query(sql).await.map_err(|e| format!("{e:?}"))?;
         let first = |m| match m {
             tokio_postgres::SimpleQueryMessage::Row(r) => Some(r.get(0).unwrap_or("null").to_string()),
             _ => None,
@@ -2216,7 +2219,7 @@ both!(a_login_in_postgres_sees_what_the_rules_open, s, {
     assert_eq!(ask(&a, "select note from visits").await.unwrap(), ["null"], "a field with a rule");
     assert_eq!(ask(&a, "select caption from photos").await.unwrap(), ["of anna"], "a rule over a link");
     assert_eq!(ask(&a, "select name from customers").await.unwrap(), ["C"], "a rule over a field of the person");
-    assert_eq!(ask(&a, "select email from users").await.unwrap().len(), 0, "users has no read rule here");
+    assert!(ask(&a, "select email from users").await.is_err(), "users has no read rule here");
     let linked = "select velesdb.\"visits.assignee\"(id) from visits";
     let forge = format!("select set_config('velesdb.auth', '{{\"id\":\"{bob}\",\"role\":\"dispatcher\"}}', false)");
     ask(&a, &forge).await.unwrap();
@@ -2234,12 +2237,24 @@ both!(a_login_in_postgres_sees_what_the_rules_open, s, {
         "update visits set title = 'x'",
         "insert into public.visits (id, title) values ('x', 'x')",
         "create table public.x (n int)",
+        "create temp table x (n int)",
+        "create domain pg_temp.text as pg_catalog.text",
+        "select lo_create(0)",
         linked,
         &format!("set role \"{app}\""),
         &format!("set session authorization \"{app}\""),
     ] {
         assert!(ask(&a, sql).await.is_err(), "{sql}");
     }
+    let open_path =
+        "select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where nspname = 'velesdb'
+        and prosecdef and not coalesce(proconfig @> array['search_path=pg_catalog, pg_temp'], false)";
+    assert_eq!(s.count(open_path).await, 0, "a login must not put its own types before those of Postgres");
+    let long = open(v["url"].as_str().unwrap()).await.unwrap();
+    ask(&long, "begin read write; select pg_current_xact_id()").await.unwrap();
+    crate::logins::overdue(&s.app, 0).await.unwrap();
+    assert!(ask(&long, "select 1").await.is_err(), "it held back the events");
+    ask(&a, "select 1").await.unwrap();
 
     let d = s.ok("POST", "/admin/logins", As::Admin, new(json!({ "role": "dispatcher" }))).await;
     let d = open(d["url"].as_str().unwrap()).await.unwrap();
@@ -2295,4 +2310,111 @@ both!(a_login_in_postgres_sees_what_the_rules_open, s, {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     panic!("the login outlived the person");
+});
+
+both!(a_key_works_only_from_its_addresses, s, {
+    let key = |nets: Value| json!({ "name": "k", "can": ["visits:read"], "nets": nets });
+    for (nets, st) in [
+        (json!([]), 200),
+        (json!(["127.0.0.0/8"]), 200),
+        (json!(["10.0.0.1", "127.0.0.1"]), 200),
+        (json!(["10.0.0.0/8", "::1"]), 401),
+        (json!(["127.0.0.2"]), 401),
+    ] {
+        let k = s.ok("POST", "/admin/keys", As::Admin, Some(key(nets.clone()))).await;
+        let r = s.send("GET", "/api/visits", As::Token(k["key"].as_str().unwrap()), None).await;
+        assert_eq!(r.0, st, "{nets}: {}", r.1);
+    }
+    for bad in ["", "10.0.0.0/33", "10.0.0", "x", "10.0.0.0/-1", "::/129"] {
+        assert_eq!(s.send("POST", "/admin/keys", As::Admin, Some(key(json!([bad])))).await.0, 422, "{bad}");
+    }
+    let holds = |n: &str, ip: &str| n.parse::<crate::auth::Net>().unwrap().holds(ip);
+    assert!(holds("0.0.0.0/0", "1.2.3.4") && holds("10.1.0.0/16", "::ffff:10.1.2.3") && holds("fd00::/8", "fd12::1"));
+    assert!(!holds("10.1.0.0/16", "10.2.0.1") && !holds("::/0", "1.2.3.4") && !holds("0.0.0.0/0", ""));
+});
+
+both!(limits_come_from_settings, s, {
+    let set = |v: Value| s.send("PATCH", "/admin/settings", As::Admin, Some(v));
+    for bad in [
+        json!({ "requests_key": 0 }),
+        json!({ "requests_table": ["visits"] }),
+        json!({ "requests_table": ["visits:0"] }),
+        json!({ "requests_table": ["nosuch:5"] }),
+    ] {
+        assert_eq!(set(bad.clone()).await.0, 422, "{bad}");
+    }
+    let (_, anna) = s.person("anna", "user", "red").await;
+    let (_, bob) = s.person("bob", "user", "red").await;
+    async fn hit(s: &Server, path: &str, who: As<'_>, n: usize) -> Vec<u16> {
+        let mut l = Vec::new();
+        for _ in 0..n {
+            l.push(s.send("GET", path, who, None).await.0);
+        }
+        l
+    }
+    assert_eq!(set(json!({ "requests_table": ["visits:12"] })).await.0, 200);
+    assert_eq!(hit(&s, "/api/visits", As::Token(&anna), 3).await, [200, 200, 429]);
+    assert_eq!(hit(&s, "/api/v%69sits", As::Token(&anna), 1).await, [429], "the same table spelled another way");
+    let step = json!([{ "do": "delete", "table": "visits", "id": uuid::Uuid::now_v7() }]);
+    assert_eq!(s.send("POST", "/api/batch", As::Token(&anna), Some(step)).await.0, 429);
+    assert_eq!(hit(&s, "/api/customers", As::Token(&anna), 1).await, [200], "another table");
+    assert_eq!(hit(&s, "/api/visits", As::Token(&bob), 1).await, [200], "another person");
+    assert_eq!(hit(&s, "/api/visits", As::Admin, 4).await, [200; 4], "the studio");
+
+    let mut n = (*s.app.schema()).clone();
+    let photos = n.tables.shift_remove("photos").unwrap();
+    n.tables.insert("pictures".into(), photos);
+    let rename = json!({ "schema": n, "rename_table": [{ "from": "photos", "to": "pictures" }] });
+    assert_eq!(
+        set(json!({ "requests_table": ["photos:6"], "requests_person": 12, "requests_address": 6 })).await.0,
+        200
+    );
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(rename)).await;
+    assert_eq!(s.app.settings().requests_table, ["pictures:6"]);
+    assert!(hit(&s, "/health", As::Token(&bob), 4).await.contains(&429));
+    assert!(hit(&s, "/health", As::Visitor, 3).await.contains(&429));
+    assert_eq!(hit(&s, "/admin/settings", As::Admin, 4).await, [200; 4], "the way back stays open");
+});
+
+both!(access_is_seen_tried_and_shut, s, {
+    let (anna, _) = s.person("anna", "user", "red").await;
+    for title in ["a", "b"] {
+        s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": title, "assignee": anna, "code": title }))).await;
+    }
+    let find = |v: &Value, t: &str| v["data"].as_array().unwrap().iter().find(|r| r["table"] == t).unwrap().clone();
+    let r = s.ok("POST", "/admin/access/probe", As::Admin, Some(json!({}))).await;
+    let shut = json!({ "table": "visits", "read": 0, "create": false, "update": false, "delete": false });
+    assert_eq!(find(&r, "visits"), shut);
+    assert_eq!(find(&r, "users")["create"], false);
+
+    let mut n = (*s.app.schema()).clone();
+    let rules = &mut n.tables.get_mut("visits").unwrap().rules;
+    (rules.read, rules.create) = (Some("record.title == 'a'".into()), Some("true".into()));
+    (rules.update, rules.delete) = (Some("record.title == 'a'".into()), None);
+    let step = json!({ "schema": n, "reason": "test" });
+    let d = s.ok("POST", "/admin/schema/diff", As::Admin, Some(step.clone())).await;
+    let has = |k: &str, action: &str, role: Value| {
+        d[k].as_array().unwrap().iter().any(|w| w["action"] == action && w["role"] == role)
+    };
+    assert!(has("wider", "create", Value::Null) && !has("narrower", "create", Value::Null));
+    assert!(has("narrower", "delete", json!("dispatcher")) && !has("wider", "delete", json!("dispatcher")));
+    let w = d["narrower"].as_array().unwrap().iter().find(|w| w["action"] == "delete").unwrap();
+    assert_eq!((w["was"].as_str(), w["now"].as_str()), (Some("always"), Some("never")));
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(step)).await;
+
+    let r = s.ok("POST", "/admin/access/probe", As::Admin, Some(json!({}))).await;
+    let open = json!({ "table": "visits", "read": 1, "create": true, "update": true, "delete": false });
+    assert_eq!(find(&r, "visits"), open);
+    assert_eq!(s.count("select count(*) from visits").await, 2, "nothing stays of a try");
+
+    let close = |reason: &str| Some(json!({ "table": "visits", "reason": reason }));
+    assert_eq!(s.send("POST", "/admin/access/close", As::Admin, close(" ")).await.0, 422);
+    assert_eq!(s.send("POST", "/admin/access/close", As::Visitor, close("x")).await.0, 401);
+    s.ok("POST", "/admin/access/close", As::Admin, close("a leak")).await;
+    assert_eq!(s.get("visits", &[], As::Visitor).await.0, 403);
+    assert_eq!(s.titles("id != null", As::Admin).await, ["a", "b"]);
+    let log = s.ok("GET", "/admin/audit?limit=5", As::Admin, None).await;
+    assert!(log.to_string().contains("a leak"));
+    s.undo().await;
+    assert_eq!(s.get("visits", &[], As::Visitor).await.0, 200, "undo opens it again");
 });

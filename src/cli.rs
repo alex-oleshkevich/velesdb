@@ -191,6 +191,14 @@ enum RulesCmd {
     },
     /// Print the Postgres policies made from the rules
     Sql,
+    /// Try to read and change every table as a visitor, and roll it back
+    Probe,
+    /// Close a table to everybody right now
+    Close {
+        table: String,
+        #[arg(long)]
+        reason: String,
+    },
 }
 /// Encrypted copies of everything
 #[derive(Subcommand)]
@@ -250,6 +258,9 @@ enum KeyCmd {
         can: Vec<String>,
         #[arg(long)]
         days: Option<i64>,
+        /// Address or network it works from, like 10.0.0.0/8, can be repeated
+        #[arg(long)]
+        from: Vec<String>,
     },
     Revoke {
         id: String,
@@ -369,8 +380,9 @@ async fn run(cli: Cli) -> Result<()> {
             let s = Server::saved()?;
             let v = match c {
                 KeyCmd::List => s.call("GET", "/admin/keys", None).await?,
-                KeyCmd::Create { name, can, days } => {
-                    s.call("POST", "/admin/keys", Some(json!({ "name": name, "can": can, "days": days }))).await?
+                KeyCmd::Create { name, can, days, from } => {
+                    let k = json!({ "name": name, "can": can, "days": days, "nets": from });
+                    s.call("POST", "/admin/keys", Some(k)).await?
                 }
                 KeyCmd::Revoke { id } => s.call("DELETE", &format!("/admin/keys/{id}"), None).await?,
             };
@@ -426,6 +438,14 @@ fn table(v: &Value) -> String {
                 + "\n"
         })
         .collect()
+}
+
+fn access(r: &Value) -> String {
+    let part = |title: &str, l: &Value| match table(l) {
+        t if t.is_empty() => t,
+        t => format!("{title}\n{t}"),
+    };
+    part("more access", &r["wider"]) + &part("less access", &r["narrower"])
 }
 
 fn ask(what: &str, no_input: bool) -> Result<String> {
@@ -496,6 +516,7 @@ async fn serve(s: Run, panel: Option<crate::panel::Setup>) -> Result<()> {
     backup::clean(&app.config.data);
     crate::jobs::start(&app);
     crate::events::start(&app);
+    crate::logins::start(&app);
     crate::panel::start(&app).await?;
     tracing::info!("studio: {}/studio", app.config.public_url);
     if let Some(t) = admin::setup_token(&app).await? {
@@ -769,7 +790,7 @@ async fn migration(c: MigrationCmd, out: &Output) -> Result<()> {
                 return Ok(());
             };
             let r = s.call("POST", "/admin/schema/check", Some(json!({ "migration": m.to_toml() }))).await?;
-            out.show(&r, || format!("{n}: {} ms\n{}", r["took_ms"], table(&r["wider"])))?;
+            out.show(&r, || format!("{n}: {} ms\n{}", r["took_ms"], access(&r)))?;
             let bad = r["problems"].as_array().is_some_and(|p| !p.is_empty()) || !r["error"].is_null();
             ensure!(!bad, "{n}: {}{}", r["error"].as_str().unwrap_or(""), table(&r["problems"]));
             Ok(())
@@ -848,7 +869,7 @@ async fn changes(c: ChangesCmd, out: &Output) -> Result<()> {
     out.show(&v, || {
         let clash: Vec<&str> = v["conflicts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let clash = if clash.is_empty() { String::new() } else { format!("conflicts: {}\n", clash.join(", ")) };
-        format!("{clash}{}{}", v["migration"].as_str().or(v["name"].as_str()).unwrap_or(""), table(&v["wider"]))
+        format!("{clash}{}{}", v["migration"].as_str().or(v["name"].as_str()).unwrap_or(""), access(&v))
     })
 }
 
@@ -922,6 +943,15 @@ async fn rules(c: RulesCmd, out: &Output) -> Result<()> {
                 v["parts"].as_array().into_iter().flatten().fold(own, |s, p| s + &tree(p, deep + 1))
             }
             out.show(&v, || tree(&v, 0))
+        }
+        RulesCmd::Probe => {
+            let v = Server::saved()?.call("POST", "/admin/access/probe", Some(json!({}))).await?;
+            out.show(&v, || table(&v["data"]))
+        }
+        RulesCmd::Close { table, reason } => {
+            let b = json!({ "table": table, "reason": reason });
+            let v = Server::saved()?.call("POST", "/admin/access/close", Some(b)).await?;
+            out.show(&v, || format!("closed {table}"))
         }
         RulesCmd::Sql => {
             let sql = crate::ddl::policies(&read_schema(Path::new("schema.toml"))?, "app")?;

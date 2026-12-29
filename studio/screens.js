@@ -566,7 +566,7 @@ screens.rules = async ([t]) => {
     const rules = def.rules || {};
     return {
         title: t, sec: 'data', at: `data/${enc(t)}`, tabs: tabs(t, 'rules'), back: 'tables', w: 400,
-        acts: [btn('Explain', { i: 'search', do: 'explain' }), btn('Policies', { i: 'shield', href: '#policies' })],
+        acts: [btn('Explain', { i: 'search', do: 'explain' }), btn('Policies', { i: 'shield', href: '#policies' }), can('developer') && m?.roles.some((r) => ACTS.some((a) => r[a] !== 'never')) && btn('Close access', { i: 'lock', k: 'd', do: 'close' })],
         on: {
             save: async (v) => {
                 const next = Object.fromEntries(Object.entries(v).filter(([, x]) => x.trim()));
@@ -574,6 +574,8 @@ screens.rules = async ([t]) => {
                 toast('Saved');
                 draw();
             },
+            close: () =>
+                ask(`Close ${t} to everyone`, [{ name: 'reason', label: 'Reason' }], 'Close access', (v) => post('/admin/access/close', { table: t, reason: v.reason }), { danger: true }).then(async (r) => r && (toast(`${t} is closed`), await loadSchema(), draw())),
             explain: () =>
                 ask('Explain a rule', [{ name: 'id', label: 'Record id' }, { name: 'do', label: 'Action', type: 'select', options: ['read', 'create', 'update', 'delete'] }, { name: 'email', label: me.personal ? 'Email of a person, empty for a visitor' : 'Id of a person, empty for a visitor' }], 'Explain', async (v) => {
                     let user = me.personal ? null : v.email || null;
@@ -597,10 +599,13 @@ screens.rules = async ([t]) => {
     };
 };
 screens.policies = async () => ({ title: 'Policies', sec: 'data', at: 'tables', back: 'tables', main: code((await get('/admin/rules/sql')).sql, 'sql') });
+const did = (v) => (v === null ? html`<span class="faint">Unknown</span>` : v ? html`<b class="attn">${typeof v === 'number' ? num(v) : 'Yes'}</b>` : html`<span class="faint">No</span>`);
 screens.access = async () => {
     const m = await get('/admin/access');
     return {
         title: 'Access',
+        acts: [can('developer') && btn('Try as a visitor', { i: 'flask-conical', do: 'probe' })],
+        on: { probe: async () => show('Visitor', grid([{ h: 'Table', m: 't', v: (r) => r.table }, { h: 'Rows read', m: 's', v: (r) => did(r.read), small: (r) => (r.read ? `${num(r.read)} rows` : did(r.read)) }, ...ACTS.slice(1).map((a) => ({ h: a[0].toUpperCase() + a.slice(1), v: (r) => did(r[a]), small: (r) => r[a] && a }))], (await post('/admin/access/probe', {})).data)) },
         main: html`<div class="even">${m.tables.map((t) => html`${sec(html`<a href="#rules/${enc(t.table)}">${t.table}</a>`)}${grid([{ h: 'Role', m: 't', v: (r) => r.role || 'visitor' }, ...roleCols], t.roles)}`)}</div>`,
     };
 };
@@ -682,7 +687,7 @@ screens.changes = async ([n]) => {
         },
         note: c.conflicts.length ? html`<div class="note bad">${icon('circle-alert')}<span>Also changed on main: ${c.conflicts.join(', ')}</span></div>` : c.problems.length ? html`<div class="note bad">${icon('circle-alert')}<span>${c.problems.map((p) => html`<div>${p.at}: ${p.problem}</div>`)}</span></div>` : opens ? html`<div class="note">${icon('shield-alert')}<span>Opens a table to everyone</span></div>` : '',
         main: c.empty ? none('No changes') : code(c.migration, 'toml', (l) => (/^\[?\[?drop_/.test(l) ? 'del' : '')),
-        side: c.wider.length > 0 && html`${sec('More access')}${wider(c.wider)}`,
+        side: c.wider.length + c.narrower.length > 0 && html`${c.wider.length > 0 && html`${sec('More access')}${wider(c.wider)}`}${c.narrower.length > 0 && html`${sec('Less access')}${wider(c.narrower)}`}`,
     };
 };
 screens.migration = async ([n]) => {
@@ -1195,6 +1200,10 @@ screens.settings = async () => {
         { name: 'session_days', label: 'Session, days', type: 'number', value: s.session_days },
         { name: 'idle_days', label: 'Sign out when idle, days', type: 'number', value: s.idle_days },
         { name: 'file_limit_mb', label: 'File limit, MB', type: 'number', value: s.file_limit_mb },
+        { name: 'requests_address', label: 'Requests a minute, one address', type: 'number', value: s.requests_address },
+        { name: 'requests_person', label: 'Requests a minute, one person', type: 'number', value: s.requests_person },
+        { name: 'requests_key', label: 'Requests a minute, one key', type: 'number', value: s.requests_key },
+        { name: 'requests_table', label: 'Requests a minute to a table', value: s.requests_table.join(', '), ph: 'photos:60' },
         { name: 'log_days', label: 'Keep request logs, days', type: 'number', value: s.log_days },
         { name: 'event_days', label: 'Keep changes for reconnecting, days', type: 'number', value: s.event_days },
         { name: 'track_days', label: 'Keep analytics, days', type: 'number', value: s.track_days },
@@ -1206,7 +1215,7 @@ screens.settings = async () => {
         { name: 'closed', label: 'Closed for maintenance, message', value: s.closed },
     ];
     const HEAD = { sign_up: 'Sign-in', session_days: 'Sessions', file_limit_mb: 'Limits', backup_hour: 'Backups', analytics: 'Services', read_only: 'Maintenance' };
-    const f = all.filter((x) => !project.panel || !['app_url', 'origins', 'mail_domains', 'file_limit_mb', 'event_days', 'track_days', 'analytics', 'ai', 'read_only'].includes(x.name)).flatMap((x) => (HEAD[x.name] ? [sec(HEAD[x.name]), x] : [x]));
+    const f = all.filter((x) => !project.panel || !['app_url', 'origins', 'mail_domains', 'file_limit_mb', 'requests_address', 'requests_person', 'requests_key', 'requests_table', 'event_days', 'track_days', 'analytics', 'ai', 'read_only'].includes(x.name)).flatMap((x) => (HEAD[x.name] ? [sec(HEAD[x.name]), x] : [x]));
     return {
         title: project.panel ? 'Panel' : 'Project',
         on: {
@@ -1228,10 +1237,10 @@ screens.settings = async () => {
 };
 screens.keys = book('keys', {
     title: 'API keys', new: 'New key', path: '/admin/keys', id: 'id', name: 'name', role: 'owner', change: false, gone: (r) => r.revoked_at,
-    cols: [{ h: 'Name', m: 't', v: (r) => r.name }, { h: 'Key', v: (r) => mono(`${r.hint}…`) }, { h: 'Permissions', m: 's', v: (r) => mono(r.can.join(', ')) }, { h: 'Last used', v: (r) => when(r.used_at) }, { h: 'State', m: 'e', v: (r) => (r.revoked_at ? st('Revoked') : r.expires_at && new Date(r.expires_at) < new Date() ? st('Expired') : st('Active', 'blue')) }],
-    fields: () => [{ name: 'name', label: 'Name' }, { name: 'can', label: 'Permissions', type: 'area', rows: 3, ph: 'visits:read, visits:write' }, { name: 'days', label: 'Expires in days', type: 'number' }],
-    view: (r) => kv([['Permissions', mono(r.can.join(', '))], ['Created', when(r.created_at)], ['Last used', when(r.used_at)], ['Expires', when(r.expires_at)], ['Revoked', when(r.revoked_at)]]),
-    save: async (v) => ({ once: (await post('/admin/keys', { name: v.name, can: list(v.can), days: v.days ? Number(v.days) : null })).key }),
+    cols: [{ h: 'Name', m: 't', v: (r) => r.name }, { h: 'Key', v: (r) => mono(`${r.hint}…`) }, { h: 'Permissions', m: 's', v: (r) => mono(r.can.join(', ')) }, { h: 'From', v: (r) => mono(r.nets.join(', ')) }, { h: 'Last used', v: (r) => when(r.used_at) }, { h: 'State', m: 'e', v: (r) => (r.revoked_at ? st('Revoked') : r.expires_at && new Date(r.expires_at) < new Date() ? st('Expired') : st('Active', 'blue')) }],
+    fields: () => [{ name: 'name', label: 'Name' }, { name: 'can', label: 'Permissions', type: 'area', rows: 3, ph: 'visits:read, visits:write' }, { name: 'days', label: 'Expires in days', type: 'number' }, { name: 'nets', label: 'Allowed addresses', ph: '10.0.0.0/8, 203.0.113.7' }],
+    view: (r) => kv([['Permissions', mono(r.can.join(', '))], ['Allowed addresses', r.nets.length ? mono(r.nets.join(', ')) : 'Any'], ['Created', when(r.created_at)], ['Last used', when(r.used_at)], ['Expires', when(r.expires_at)], ['Revoked', when(r.revoked_at)]]),
+    save: async (v) => ({ once: (await post('/admin/keys', { name: v.name, can: list(v.can), days: v.days ? Number(v.days) : null, nets: list(v.nets || '') })).key }),
 });
 screens.logins = book('logins', {
     title: 'Database logins', new: 'New login', path: '/admin/logins', id: 'login', name: 'name', role: 'owner', change: false,

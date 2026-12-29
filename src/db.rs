@@ -320,7 +320,14 @@ impl Pg {
         if c.query_opt("select 1 from pg_roles where rolname = $1", &[&direct]).await?.is_none() {
             c.batch_execute(&format!("create role {} nologin", crate::sql::ident(&direct))).await?;
         }
-        c.batch_execute("revoke create on schema public from public").await?;
+        // Without these a login leaves nothing behind and cannot put its own type before one of Postgres.
+        let db: String = c.query_one("select current_database()::text", &[]).await?.get(0);
+        c.batch_execute(&format!(
+            "revoke create on schema public from public; revoke temporary on database {} from public;
+             revoke execute on function lo_create(oid), lo_creat(int), lo_from_bytea(oid, bytea) from public",
+            crate::sql::ident(&db)
+        ))
+        .await?;
         Ok(())
     }
 

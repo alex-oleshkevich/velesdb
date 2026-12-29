@@ -1,10 +1,11 @@
 use crate::db::{Tx, Who};
 use crate::error::{Error, Result};
 use crate::expr::{self, Expr, Op};
-use crate::records::Scope;
+use crate::records::{ListQuery, Scope};
 use crate::schema::{Action, Field, Schema, USERS};
 use crate::sql::{Auth, AuthSrc, Base, Compiler, Dialect, Env, Params};
 use crate::value::Row;
+use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
@@ -128,6 +129,71 @@ pub fn wider(old: &Schema, new: &Schema) -> Vec<Json> {
         }
     }
     out
+}
+
+/// Places where a role is left with less than before.
+pub fn narrower(old: &Schema, new: &Schema) -> Vec<Json> {
+    let mut out = wider(new, old);
+    out.retain_mut(|w| {
+        let (now, was) = (w["was"].take(), w["now"].take());
+        let less = was != now;
+        w["was"] = was;
+        w["now"] = now;
+        less
+    });
+    out
+}
+
+/// What a visitor can really do now, tried on the first rows and rolled back. `null`: the tries said nothing.
+pub async fn probe(scope: &Scope<'_>) -> Result<Vec<Json>> {
+    let nobody = Auth::default();
+    let (whole, visitor) = (Scope { person: None, ..*scope }, Scope { person: Some(&nobody), ..*scope });
+    let said = |r: Result<()>| match r {
+        Ok(()) => Some(true),
+        // Unique fields are looked at after the rules.
+        Err(e) if e.code == "taken" => Some(true),
+        Err(e) if [StatusCode::FORBIDDEN, StatusCode::NOT_FOUND].contains(&e.status) => Some(false),
+        Err(_) => None,
+    };
+    let list = |v: &Json| -> Vec<Row> { serde_json::from_value(v["data"].clone()).unwrap_or_default() };
+    let few = ListQuery { limit: Some(3), ..ListQuery::default() };
+    let mut out = Vec::new();
+    for (tn, t) in &scope.schema.tables {
+        let open = |n: &str| {
+            t.fields.get(n).is_some_and(|f| !f.hidden && f.write.is_none() && f.kind != crate::schema::Kind::Files)
+        };
+        let filled = |r: &Row| -> Row {
+            r.iter().filter(|(n, v)| open(n) && !v.is_null()).map(|(n, v)| (n.clone(), v.clone())).collect()
+        };
+        let mut read = Json::Null;
+        let mut seen = Vec::new();
+        match visitor.list(tn, &ListQuery { count: Some("about".into()), ..few.clone() }).await {
+            Ok(v) => (read, seen) = (v["count"].clone(), list(&v)),
+            Err(e) if e.status == StatusCode::FORBIDDEN => read = 0.into(),
+            Err(_) => {}
+        }
+        let mut create = None;
+        for r in list(&whole.list(tn, &few).await?).iter().chain([&Row::new()]) {
+            let mut tx = scope.db.write(visitor.who()).await?;
+            create = create.max(said(visitor.create_in(&mut tx, tn, &filled(r)).await.map(drop)));
+        }
+        let shut = seen.is_empty().then_some(false);
+        let (mut update, mut delete) = (shut, shut);
+        for r in &seen {
+            let id = r["id"].as_str().unwrap_or_default();
+            let same: Row = filled(r).into_iter().take(1).collect();
+            if !same.is_empty() {
+                let mut tx = scope.db.write(visitor.who()).await?;
+                update = update.max(said(visitor.update_in(&mut tx, tn, id, &same, None).await.map(drop)));
+            }
+            let mut tx = scope.db.write(visitor.who()).await?;
+            // A link that holds the row is met after the rules, and only here.
+            let r = visitor.delete_in(&mut tx, tn, id, None).await;
+            delete = delete.max(if r.as_ref().is_err_and(|e| e.code == "link") { Some(true) } else { said(r) });
+        }
+        out.push(json!({ "table": tn, "read": read, "create": create, "update": update, "delete": delete }));
+    }
+    Ok(out)
 }
 
 /// The place where a change opens personal data, or could. Only those who see it already may do that.

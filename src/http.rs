@@ -17,6 +17,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -146,7 +147,7 @@ fn same_site(app: &App, h: &HeaderMap) -> bool {
     }
 }
 
-async fn who(app: &App, h: &HeaderMap, method: &Method, path: &str) -> Result<Caller> {
+async fn who(app: &App, h: &HeaderMap, method: &Method, path: &str, ip: &str) -> Result<Caller> {
     let bearer = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
     let token = match (bearer, cookie(app, h)) {
         (Some(t), _) => t,
@@ -159,11 +160,17 @@ async fn who(app: &App, h: &HeaderMap, method: &Method, path: &str) -> Result<Ca
         _ => return Ok(Caller::Visitor(Auth::default())),
     };
     if token.starts_with("vk_") {
-        let sql = "select id, can, expires_at, revoked_at, used_at from _keys where hash = $1";
+        let sql = "select id, can, expires_at, revoked_at, used_at, nets from _keys where hash = $1";
         let r = app.db.admin_read(sql, &[crate::crypto::sha(token).into()]).await?.pop();
         let now = now_ms();
         let r = r.filter(|r| r[3].opt().is_none() && r[2].opt().is_none_or(|_| r[2].int() > now));
-        let r = r.ok_or_else(|| Error::new(StatusCode::UNAUTHORIZED, "key", "this key does not work"))?;
+        let bad = || Error::new(StatusCode::UNAUTHORIZED, "key", "this key does not work");
+        let r = r.ok_or_else(bad)?;
+        let nets: Vec<String> = serde_json::from_str(&r[5].text()).map_err(Error::internal)?;
+        if !nets.is_empty() && !nets.iter().any(|n| n.parse::<auth::Net>().is_ok_and(|n| n.holds(ip))) {
+            tracing::warn!("key {} was used from {ip}, which it does not allow", r[0].text());
+            return Err(bad());
+        }
         if r[4].int() < now - 60_000 {
             app.db.admin("update _keys set used_at = $1 where id = $2", &[now.into(), r[0].clone()]).await?;
         }
@@ -220,7 +227,7 @@ impl FromRequestParts<Arc<App>> for Caller {
         if let Some(c) = p.extensions.get::<Caller>() {
             return Ok(c.clone());
         }
-        who(app, &p.headers, &p.method, p.uri.path()).await
+        who(app, &p.headers, &p.method, p.uri.path(), &client(app, &p.headers, &p.extensions).ip).await
     }
 }
 
@@ -268,6 +275,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/{table}/group", get(group))
         .route("/api/{table}/{id}", get(one).patch(update).delete(remove).put(upsert))
         .layer(middleware::from_fn_with_state(app.clone(), once))
+        .layer(middleware::from_fn_with_state(app.clone(), of_table))
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024));
     let own = Router::new()
         .route("/auth/sign-up", post(sign_up))
@@ -332,8 +340,9 @@ async fn around(State(app): St, mut req: Request, next: Next) -> Response {
     let origin = req.headers().get(header::ORIGIN).cloned();
     let open =
         origin.as_ref().and_then(|o| o.to_str().ok()).is_some_and(|o| s.origins.iter().any(|a| a == o || a == "*"));
-    let net = client(&app, req.headers(), req.extensions()).net();
-    let caller = who(&app, req.headers(), &method, &path).await;
+    let from = client(&app, req.headers(), req.extensions());
+    let net = from.net();
+    let caller = who(&app, req.headers(), &method, &path, &from.ip).await;
     let name = caller.as_ref().map_or("visitor".into(), Caller::name);
     let studio = path.starts_with("/admin")
         || path.starts_with("/panel")
@@ -342,8 +351,12 @@ async fn around(State(app): St, mut req: Request, next: Next) -> Response {
     // Guessing tokens counts too, and has its own count: a page with an old token must not stop its neighbours.
     let limit = match &caller {
         Err(_) => app.limit(format!("refused {net}"), 100.0, 60_000.0),
-        Ok(Caller::Visitor(_)) => app.limit(format!("all {net}"), 600.0, 10_000.0),
-        Ok(_) => app.limit(format!("all {name}"), 600.0, 10_000.0),
+        // Settings must not lock their own screen.
+        Ok(Caller::Visitor(_)) if studio => app.limit(format!("studio {net}"), 600.0, 10_000.0),
+        Ok(Caller::Admin { .. } | Caller::As { .. }) => app.limit(format!("studio {name}"), 600.0, 10_000.0),
+        Ok(Caller::Visitor(_)) => app.per_minute(format!("all {net}"), s.requests_address),
+        Ok(Caller::Person { .. }) => app.per_minute(format!("all {name}"), s.requests_person),
+        Ok(Caller::Key { .. }) => app.per_minute(format!("all {name}"), s.requests_key),
     };
     let refused = if method == Method::OPTIONS {
         Some(StatusCode::NO_CONTENT.into_response())
@@ -398,6 +411,32 @@ fn finish(app: &App, mut res: Response, origin: Option<HeaderValue>) -> Response
         h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
     }
     res
+}
+
+async fn of_table(
+    State(app): St,
+    c: Caller,
+    from: Client,
+    Path(at): Path<HashMap<String, String>>,
+    req: Request,
+    next: Next,
+) -> Result<Response> {
+    if let Some(t) = at.get("table") {
+        table_limit(&app, &c, &from, t)?;
+    }
+    Ok(next.run(req).await)
+}
+
+fn table_limit(app: &App, c: &Caller, from: &Client, table: &str) -> Result<()> {
+    let who = match c {
+        Caller::Admin { .. } | Caller::As { .. } => return Ok(()),
+        Caller::Visitor(_) => from.net(),
+        c => c.name(),
+    };
+    match app.settings().table_limits().find(|(t, _)| *t == table) {
+        Some((t, n)) => app.per_minute(format!("table {t} {who}"), n),
+        None => Ok(()),
+    }
 }
 
 /// A request with `Idempotency-Key` runs once: a repeat gets the first answer.
@@ -614,9 +653,12 @@ async fn remove(State(app): St, c: Caller, h: HeaderMap, Path((t, id)): Path<(St
     change(&app, &c, vec![step("delete", t, Some(id), None, Some(&h))]).await.map(|_| StatusCode::NO_CONTENT)
 }
 
-async fn batch(State(app): St, c: Caller, Body2(steps): Body2<Vec<Step>>) -> Result<Json<Value>> {
+async fn batch(State(app): St, c: Caller, from: Client, Body2(steps): Body2<Vec<Step>>) -> Result<Json<Value>> {
     if steps.len() > 1000 {
         return Err(Error::bad("a batch holds at most 1000 steps"));
+    }
+    for t in steps.iter().map(|s| s.table.as_str()).collect::<std::collections::BTreeSet<_>>() {
+        table_limit(&app, &c, &from, t)?;
     }
     change(&app, &c, steps).await.map(|d| Json(json!({ "data": d })))
 }

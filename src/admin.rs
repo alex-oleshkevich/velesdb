@@ -35,6 +35,8 @@ pub fn router() -> Router<Arc<App>> {
         .route("/admin/changes/{name}", get(change_show).put(change_save).delete(change_drop))
         .route("/admin/changes/{name}/apply", post(change_apply))
         .route("/admin/access", get(matrix))
+        .route("/admin/access/probe", post(access_probe))
+        .route("/admin/access/close", post(access_close))
         .route("/admin/rules/test", post(rules_test))
         .route("/admin/rules/explain", post(rules_explain))
         .route("/admin/rules/sql", get(rules_sql))
@@ -303,10 +305,10 @@ fn migration_of(app: &App, s: &Step) -> Result<Migration> {
 
 fn report(app: &App, m: &Migration) -> Result<Value> {
     let old = app.schema();
-    let new = m.apply_to(&old).map_err(wrong)?;
+    let (new, was) = (m.apply_to(&old).map_err(wrong)?, m.renamed(&old).map_err(wrong)?);
     Ok(json!({
         "migration": m.to_toml(), "empty": m.is_empty(), "risky": m.is_risky(), "problems": new.problems(),
-        "wider": access::wider(&m.renamed(&old).map_err(wrong)?, &new), "schema": new.to_toml(),
+        "wider": access::wider(&was, &new), "narrower": access::narrower(&was, &new), "schema": new.to_toml(),
     }))
 }
 
@@ -396,6 +398,17 @@ pub async fn apply(app: &App, who: &str, name: &str, m: &Migration, reason: &str
     let kept = if m.loses(&old) { Some(backup::create(app, app.backups.as_ref()).await?) } else { None };
     let o = migrate::run(&app.db, &old, name, m, false).await.map_err(wrong)?;
     app.set_schema(o.schema);
+    if !m.rename_table.is_empty() {
+        let mut s = (*app.settings()).clone();
+        for l in &mut s.requests_table {
+            if let Some((t, n)) = l.split_once(':')
+                && let Some(r) = m.rename_table.iter().find(|r| r.from == t)
+            {
+                *l = format!("{}:{n}", r.to);
+            }
+        }
+        app.set_settings(s).await?;
+    }
     app.audit(who, "schema.apply", name, json!({ "reason": reason, "backup": kept })).await?;
     app.written.notify_waiters();
     Ok(json!({ "name": name, "took_ms": o.took_ms, "backup": kept }))
@@ -658,6 +671,32 @@ async fn change_apply(State(app): St, c: Caller, Path(name): Path<String>, Body2
 async fn matrix(State(app): St, c: Caller) -> Out {
     admin(&c, "viewer")?;
     Ok(Json(access::matrix(&app.schema())))
+}
+
+async fn access_probe(State(app): St, c: Caller) -> Out {
+    admin(&c, "developer")?;
+    let schema = app.schema();
+    Ok(Json(json!({ "data": access::probe(&app.scope(&schema, None)).await? })))
+}
+
+#[derive(Deserialize)]
+struct Shut {
+    table: String,
+    reason: String,
+}
+
+async fn access_close(State(app): St, c: Caller, Body2(s): Body2<Shut>) -> Out {
+    let who = careful(&c, "developer")?;
+    if s.reason.trim().is_empty() {
+        return Err(Error::field("reason", "is required"));
+    }
+    let _one = app.migrating.lock().await;
+    let old = app.schema();
+    let mut new = (*old).clone();
+    let t = new.tables.get_mut(&s.table).ok_or_else(|| Error::field("table", "does not exist"))?;
+    t.rules = crate::schema::Rules::default();
+    let m = Migration::diff(&old, &new, vec![], vec![]).map_err(wrong)?;
+    apply(&app, &who.user, &migrate::stamped(&format!("close-{}", s.table)), &m, &s.reason).await.map(Json)
 }
 
 #[derive(Deserialize)]
@@ -944,14 +983,16 @@ async fn login_drop(State(app): St, c: Caller, Path(l): Path<String>) -> Result<
     Ok(StatusCode::NO_CONTENT)
 }
 
-const KEY: [&str; 8] = ["id", "name", "hint", "can", "created_at", "used_at", "expires_at", "revoked_at"];
+const KEY: [&str; 9] = ["id", "name", "hint", "can", "nets", "created_at", "used_at", "expires_at", "revoked_at"];
 
 async fn keys(State(app): St, c: Caller) -> Out {
     admin(&c, "viewer")?;
     let r = app.db.admin_read(&format!("select {} from _keys order by created_at desc", KEY.join(", ")), &[]).await?;
     let mut list = rows(r, &KEY);
     for k in &mut list {
-        k["can"] = k["can"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
+        for n in ["can", "nets"] {
+            k[n] = k[n].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
+        }
     }
     Ok(Json(json!({ "data": list })))
 }
@@ -961,6 +1002,9 @@ struct NewKey {
     name: String,
     can: Can,
     days: Option<i64>,
+    /// Addresses and networks it works from. Without them it works from everywhere.
+    #[serde(default)]
+    nets: Vec<String>,
 }
 
 async fn key_add(State(app): St, c: Caller, Body2(k): Body2<NewKey>) -> Out {
@@ -972,10 +1016,13 @@ async fn key_add(State(app): St, c: Caller, Body2(k): Body2<NewKey>) -> Out {
         return Err(Error::field("can", "is a list like visits:read"));
     }
     k.can.check(&app.schema())?;
+    if let Some(n) = k.nets.iter().find(|n| n.parse::<crate::auth::Net>().is_err()) {
+        return Err(Error::field("nets", format!("{n} is not an address or a network like 10.0.0.0/8")));
+    }
     let (token, id, now) = (crypto::token("vk"), uuid::Uuid::now_v7().to_string(), now_ms());
     app.db
         .admin(
-            "insert into _keys (id, name, hash, hint, can, created_at, expires_at) values ($1, $2, $3, $4, $5, $6, $7)",
+            "insert into _keys (id, name, hash, hint, can, created_at, expires_at, nets) values ($1, $2, $3, $4, $5, $6, $7, $8)",
             &[
                 id.clone().into(),
                 k.name.clone().into(),
@@ -984,10 +1031,11 @@ async fn key_add(State(app): St, c: Caller, Body2(k): Body2<NewKey>) -> Out {
                 json!(k.can).to_string().into(),
                 now.into(),
                 k.days.map(|d| now + d.clamp(1, 3650) * 86_400_000).into(),
+                json!(k.nets).to_string().into(),
             ],
         )
         .await?;
-    app.audit(&who.user, "key.add", &id, json!({ "name": k.name, "can": k.can })).await?;
+    app.audit(&who.user, "key.add", &id, json!({ "name": k.name, "can": k.can, "nets": k.nets })).await?;
     Ok(Json(json!({ "id": id, "key": token })))
 }
 
@@ -1042,6 +1090,17 @@ pub fn changed(now: &Settings, r: &Row) -> Result<Settings> {
     if !(1..=1024).contains(&s.file_limit_mb) {
         return Err(Error::field("file_limit_mb", "is from 1 to 1024"));
     }
+    let limits = [
+        ("requests_address", s.requests_address),
+        ("requests_person", s.requests_person),
+        ("requests_key", s.requests_key),
+    ];
+    if let Some((n, _)) = limits.iter().find(|(_, n)| !(1..=1_000_000).contains(n)) {
+        return Err(Error::field(n, "is from 1 to 1000000"));
+    }
+    if s.table_limits().filter(|(_, n)| (1..=1_000_000).contains(n)).count() != s.requests_table.len() {
+        return Err(Error::field("requests_table", "is a list like photos:60"));
+    }
     if s.origins
         .iter()
         .any(|o| o == "*" || !(o.starts_with("https://") || o.starts_with("http://")) || o.matches('/').count() != 2)
@@ -1057,6 +1116,11 @@ pub fn changed(now: &Settings, r: &Row) -> Result<Settings> {
 async fn settings_set(State(app): St, c: Caller, Body2(r): Body2<Row>) -> Out {
     let who = careful(&c, "owner")?;
     let s = changed(&app.settings(), &r)?;
+    if let Some((t, _)) = s.table_limits().find(|(t, _)| !app.schema().tables.contains_key(*t))
+        && r.contains_key("requests_table")
+    {
+        return Err(Error::field("requests_table", format!("there is no table {t}")));
+    }
     app.set_settings(s).await?;
     app.audit(&who.user, "settings.set", "", json!({ "fields": r.keys().collect::<Vec<_>>() })).await?;
     settings(State(app), c).await
