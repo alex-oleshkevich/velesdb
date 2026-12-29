@@ -742,7 +742,7 @@ const list = (s) => s.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
 screens.queries = book('queries', {
     title: 'Queries', new: 'New query', path: '/admin/queries', id: 'name', w: 460,
     cols: [{ h: 'Name', m: 't', v: (r) => r.name }, { h: 'Address', v: (r) => mono(`/q/${r.name}`) }, { h: 'Who', m: 's', v: (r) => r.who }, { h: 'Description', m: 's', v: (r) => r.note }, { h: 'Updated', r: true, m: 'e', v: (r) => when(r.updated_at) }],
-    fields: (r, fresh) => [...(fresh ? [{ name: 'name', label: 'Name', ph: 'nearby_visits' }] : []), { name: 'sql', label: 'SQL', type: 'area', rows: 10, value: r.sql }, { name: 'params', label: 'Parameters in the order of $1, $2', value: JSON.parse(r.params || '[]').join(', '), ph: 'auth.id, day' }, { name: 'who', label: 'Who can call it', type: 'select', options: ['key', 'user', 'anyone', ...Object.keys(schema().roles)], value: r.who }, { name: 'note', label: 'Description', value: r.note }],
+    fields: (r, fresh) => [...(fresh ? [{ name: 'name', label: 'Name', ph: 'nearby_visits' }] : []), { name: 'sql', label: 'SQL', type: 'area', rows: 10, value: r.sql }, { name: 'params', label: 'Parameters in the order of $1, $2', value: JSON.parse(r.params || '[]').join(', '), ph: 'auth.id, day' }, { name: 'who', label: 'Who can call it', type: 'select', options: [...new Set(['key', 'user', 'anyone', ...Object.keys(schema().roles)])], value: r.who }, { name: 'note', label: 'Description', value: r.note }],
     save: (v, it) => api('PUT', `/admin/queries/${enc(it.name || v.name)}`, { sql: v.sql, params: list(v.params), who: v.who, note: v.note }),
 });
 

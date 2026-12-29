@@ -33,7 +33,7 @@ impl Can {
                 _ => false,
             };
             if !ok {
-                let how = "names nothing here. Say read, write, send, use, query, call or * of a thing that exists";
+                let how = "is not here. Say read, write, send, use, query, call or * of a thing that exists";
                 return Err(Error::field("can", format!("{c} {how}")));
             }
         }
