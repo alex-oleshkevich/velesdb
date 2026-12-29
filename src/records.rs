@@ -590,15 +590,16 @@ impl<'a> Scope<'a> {
         usual.map_or(v.is_null(), |d| d == v)
     }
 
-    /// A free file may come from a personal field: in an open one, whoever sees no personal data would read it.
-    async fn own_files(&self, tx: &mut Tx, t: &Table, table: &str, record: &str, row: &Row) -> Result<()> {
+    /// A free file of somebody else waits for a field, and that may be a personal one. Whoever sees no personal data
+    /// must not put it into an open field.
+    pub async fn own_files(&self, tx: &mut Tx, table: &str, record: &str, row: &Row) -> Result<()> {
         if !self.veil {
             return Ok(());
         }
-        for (n, _) in t.fields.iter().filter(|(_, f)| f.kind == Kind::Files) {
+        for (n, _) in self.table(table)?.fields.iter().filter(|(_, f)| f.kind == Kind::Files) {
             for id in row.get(n).and_then(Json::as_array).into_iter().flatten().filter_map(Json::as_str) {
-                let sql = "select 1 from _files where id = $1 and (owner = $2 or table_name = $3 and record_id = $4)";
-                let p = [id.into(), self.me.map(str::to_string).into(), table.into(), record.into()];
+                let sql = "select 1 from _files where id = $1 and (owner = $2 or table_name = $3 and record_id = $4 and field = $5)";
+                let p = [id.into(), self.me.map(str::to_string).into(), table.into(), record.into(), n.into()];
                 if tx.query(sql, &p).await?.is_empty() {
                     return Err(Error::field(n, "names a file you did not upload"));
                 }
@@ -742,7 +743,7 @@ impl<'a> Scope<'a> {
             )
             .await?;
         }
-        self.own_files(tx, t, table, &id, &row).await?;
+        self.own_files(tx, table, &id, &row).await?;
         crate::files::claim(tx, t, table, &id, &row, self.person).await?;
         // The creator may have no right to read the row: then only its id comes back.
         let open = if self.person.is_none() { self.reach(table).is_ok() } else { t.rules.read.is_some() };
@@ -820,7 +821,7 @@ impl<'a> Scope<'a> {
         if tx.query(&sql, &params).await?.is_empty() {
             return Err(Error::forbidden("the update rule does not allow this"));
         }
-        self.own_files(tx, t, table, id, &row).await?;
+        self.own_files(tx, table, id, &row).await?;
         crate::files::claim(tx, t, table, id, &row, self.person).await?;
         if moved {
             // Letters and sessions of the old address must not open the account any more.

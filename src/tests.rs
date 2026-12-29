@@ -2027,6 +2027,9 @@ both!(personal_fields_need_the_right, s, {
     assert_eq!(call("PATCH", &photo, steal.clone()).await.0, 422, "a free file of somebody else");
     assert_eq!(call("POST", "/api/photos", json!({ "visit": visit, "file": steal["file"] })).await.0, 422);
     assert_eq!(call("GET", &file, json!({})).await.0, 403);
+    assert_eq!(s.send("PATCH", &photo, As::Admin, Some(steal.clone())).await.0, 422, "a function would do the same");
+    assert!(!call("GET", "/admin/files", json!({})).await.1.contains(&file[7..]));
+    assert!(!call("GET", "/admin/logs?search=files", json!({})).await.1.contains(&file[7..]));
     let back = json!({ "passport": steal["file"] });
     s.ok("PATCH", &format!("/api/customers/{customer}"), As::Admin, Some(back)).await;
 
@@ -2066,8 +2069,15 @@ both!(personal_fields_need_the_right, s, {
 });
 
 both!(an_old_project_gets_the_new_column, s, {
-    s.app.db.admin("alter table _admins drop column personal", &[]).await.unwrap();
+    let f = "insert into _files (id, bucket, name, mime, size, sha256, table_name, record_id, field, created_at)
+        values ('a', 'main', 'a', 'x', 1, 'a', 'photos', 'r', 'file', 1), ('b', 'main', 'b', 'x', 1, 'b', 'photos', 'r', 'gone', 1)";
+    s.app.db.admin(f, &[]).await.unwrap();
+    for t in ["_admins", "_files"] {
+        s.app.db.admin(&format!("alter table {t} drop column personal"), &[]).await.unwrap();
+    }
     crate::migrate::prepare(&s.app.db).await.unwrap();
     assert_eq!(s.count("select personal from _admins").await, 0);
+    assert_eq!(s.count("select personal from _files where id = 'a'").await, 0);
+    assert_eq!(s.count("select personal from _files where id = 'b'").await, 1, "its field is gone, so it stays shut");
     assert_eq!(s.ok("GET", "/auth/me", As::Admin, None).await["personal"], true, "an owner needs no mark");
 });

@@ -521,16 +521,23 @@ pub async fn prepare(db: &Db) -> Res<Schema> {
     if let Some(s) = stored_schema(db).await? {
         let mut tx = db.write(Who::Admin).await?;
         tx.batch(&ddl::system(db.dialect(), app_role(db))).await?;
-        // Projects made before this column. SQLite has no `add column if not exists`.
-        let has = match db.dialect() {
-            Dialect::Sqlite => "select 1 from pragma_table_info('_admins') where name = 'personal'",
-            Dialect::Postgres => {
-                "select 1 from pg_attribute where attrelid = '_admins'::regclass and attname = 'personal'"
+        // Projects made before these columns. SQLite has no `add column if not exists`.
+        for t in ["_admins", "_files"] {
+            let has = match db.dialect() {
+                Dialect::Sqlite => format!("select 1 from pragma_table_info('{t}') where name = 'personal'"),
+                Dialect::Postgres => format!(
+                    "select 1::int8 from pg_attribute where attrelid = '{t}'::regclass and attname = 'personal'"
+                ),
+            };
+            if tx.query(&has, &[]).await?.is_empty() {
+                tx.batch(&format!("alter table {t} add column personal bigint not null default 0")).await?;
+                if t == "_files" {
+                    // Nobody knows where a free file was before. `mark` opens the ones in open fields again.
+                    tx.batch("update _files set personal = 1").await?;
+                }
             }
-        };
-        if tx.query(has, &[]).await?.is_empty() {
-            tx.batch("alter table _admins add column personal bigint not null default 0").await?;
         }
+        crate::files::mark(&mut tx, &s).await?;
         after_tables(&mut tx, db, &s).await?;
         tx.commit().await?;
         return Ok(s);
@@ -645,6 +652,7 @@ pub async fn run(db: &Db, old: &Schema, name: &str, m: &Migration, trial: bool) 
             tx.query(sql, &[t.clone().into(), f.clone().into()]).await?;
         }
     }
+    crate::files::mark(&mut tx, &new).await?;
     if db.dialect() == Dialect::Postgres {
         check_text(&mut tx, old, m).await?;
     }

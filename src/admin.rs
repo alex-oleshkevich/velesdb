@@ -766,6 +766,9 @@ async fn person_add(State(app): St, c: Caller, Body2(mut r): Body2<Row>) -> Out 
     if let Some(n) = r.iter().find(|(n, v)| !scope.may_grant(n, v, true)).map(|x| x.0) {
         return Err(Error::field(n, crate::records::GRANTS));
     }
+    let mut tx = app.db.read(Who::Admin).await?;
+    scope.own_files(&mut tx, USERS, "", &r).await?;
+    drop(tx);
     let id = auth::add_user(&app, r.clone(), password, true).await?;
     app.audit(&who.user, "people.add", &id, json!({})).await?;
     if invite && let Some(email) = r.get("email").and_then(Value::as_str) {
@@ -1075,6 +1078,11 @@ async fn logs(State(app): St, c: Caller, Query(q): Query<PageQuery>) -> Out {
     let Json(mut r) = page(&app, "_logs", &cols, &q, look, cond).await?;
     if c.veiled() {
         hide(&mut r, &["detail"]);
+        for l in r["data"].as_array_mut().into_iter().flatten() {
+            if l["path"].as_str().is_some_and(|p| p.starts_with("/files/")) {
+                l["path"] = "/files/…".into();
+            }
+        }
     }
     Ok(Json(r))
 }
@@ -1410,7 +1418,7 @@ struct FileQuery {
 
 async fn files(State(app): St, c: Caller, Query(q): Query<FileQuery>) -> Out {
     admin(&c, "viewer")?;
-    let cols = ["id", "name", "mime", "size", "owner", "table_name", "record_id", "field", "created_at"];
+    let cols = ["id", "name", "mime", "size", "owner", "table_name", "record_id", "field", "created_at", "personal"];
     // Dropped files have the time 0 and wait for the sweep.
     let mut sql = format!("select {} from _files where created_at > 0 and lower(name) like $1", cols.join(", "));
     let mut p: Vec<Val> = vec![format!("%{}%", q.search.to_lowercase().replace('%', "")).into()];
@@ -1420,26 +1428,17 @@ async fn files(State(app): St, c: Caller, Query(q): Query<FileQuery>) -> Out {
             sql += &format!(" and {cond}${}", p.len());
         }
     }
-    let schema = app.schema();
-    if let Some(me) = c.behind_veil().filter(|_| !q.search.is_empty()) {
+    if let Some(me) = c.behind_veil() {
+        // The id of a free file is enough to have a function put it into an open field.
         p.push(me.into());
-        sql += &format!(" and (table_name is null and owner = ${}", p.len());
-        for (t, d) in &schema.tables {
-            for (f, _) in d.fields.iter().filter(|(_, f)| f.kind == crate::schema::Kind::Files && !f.personal) {
-                p.extend([t.clone().into(), f.clone().into()]);
-                sql += &format!(" or table_name = ${} and field = ${}", p.len() - 1, p.len());
-            }
+        sql += &format!(" and (record_id is not null or owner = ${})", p.len());
+        if !q.search.is_empty() {
+            sql += " and personal = 0";
         }
-        sql += ")";
     }
     let mut r = app.db.admin_read(&format!("{sql} order by id desc limit 100"), &p).await?;
-    if let Some(me) = c.behind_veil() {
-        for f in &mut r {
-            let own = f[4].opt().as_deref() == Some(me);
-            if crate::files::closed(&schema, f[5].opt().as_deref(), f[7].opt().as_deref(), own) {
-                f[1] = Val::Null;
-            }
-        }
+    if c.veiled() {
+        r.iter_mut().filter(|f| f[9].int() != 0).for_each(|f| f[1] = Val::Null);
     }
     let next = (r.len() == 100).then(|| r[99][0].text());
     let sum = app

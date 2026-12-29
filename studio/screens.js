@@ -157,9 +157,9 @@ const tabs = (t, at) => [['Records', `data/${enc(t)}`, 'data'], ['Fields', `fiel
 
 /* records */
 const yes = () => html`<span role="img" aria-label="Yes">${icon('check')}</span>`;
-const hidden = html`<span class="faint">Hidden</span>`;
+const veil = () => html`<span class="faint">Hidden</span>`;
 const cell = (f, v, name, known) => {
-    if (closed(f)) return hidden;
+    if (closed(f)) return veil();
     if (v === null || v === undefined) return html`<span class="faint">null</span>`;
     switch (f?.type) {
         case 'bool':
@@ -803,7 +803,7 @@ ${view === 'sessions' && grid([{ h: 'Device', m: 't', v: (s) => device(s.agent) 
         main: grid(
             [
                 { h: 'User', m: 't', v: (r) => html`<span class="who">${av(r.name || r.email)}${r.name || r.email || r.id}</span>` },
-                { h: 'Email', m: 's', v: (r) => html`${closed(uf.email) ? hidden : r.email} ${r.email && !r.verified && tag('Unconfirmed')}` },
+                { h: 'Email', m: 's', v: (r) => html`${closed(uf.email) ? veil() : r.email} ${r.email && !r.verified && tag('Unconfirmed')}` },
                 { h: 'Role', m: 'e', v: (r) => tag(r.role) },
                 { h: 'Studio', v: (r) => r.account?.studio },
                 { h: 'Two-factor', v: (r) => (r.account?.totp || r.account?.passkeys ? icon('check') : '') },
@@ -837,7 +837,7 @@ screens.files = async (_, q) => {
         },
         main: grid(
             [
-                { h: 'Name', m: 't', v: (r) => (r.name === null ? hidden : html`<a class="link" href="/files/${r.id}" target="_blank" rel="noopener">${r.name}</a>`) },
+                { h: 'Name', m: 't', v: (r) => (r.name === null ? veil() : html`<a class="link" href="/files/${r.id}" target="_blank" rel="noopener">${r.name}</a>`) },
                 { h: 'Type', m: 's', v: (r) => r.mime.split(';')[0] },
                 { h: 'Record', v: (r) => r.record_id && html`<a class="link" href="#data/${enc(r.table_name)}/${enc(r.record_id)}">${r.table_name}.${r.field}</a>` },
                 { h: 'Size', r: true, m: 's', v: (r) => size(r.size) },
@@ -949,15 +949,15 @@ const log = (key, o) => async ([id], q) => {
 };
 screens.inbox = log('inbox', {
     title: 'Sent', path: '/admin/inbox', states: [['queued', 'Queued'], ['sent', 'Sent'], ['failed', 'Failed'], ['suppressed', 'Blocked']],
-    cols: [{ h: 'To', m: 't', v: (r) => r.recipient ?? hidden }, { h: 'Subject', m: 's', v: (r) => r.subject ?? (me.personal ? '' : hidden) }, { h: 'Channel', v: (r) => r.channel }, { h: 'State', m: 'e', v: (r) => st(r.status, MAILST[r.status]) }, { h: 'When', r: true, v: (r) => when(r.at) }],
+    cols: [{ h: 'To', m: 't', v: (r) => r.recipient ?? veil() }, { h: 'Subject', m: 's', v: (r) => r.subject ?? (me.personal ? '' : veil()) }, { h: 'Channel', v: (r) => r.channel }, { h: 'State', m: 'e', v: (r) => st(r.status, MAILST[r.status]) }, { h: 'When', r: true, v: (r) => when(r.at) }],
     head: (r) => r.subject || r.recipient || r.template,
-    view: (r) => html`${kv([['To', r.recipient ?? hidden], ['State', st(r.status, MAILST[r.status])], ['Template', r.template], ['Tries', r.tries], ...(r.error ? [['Error', html`<span class="bad">${r.error}</span>`]] : [])])}${r.body && html`<div class="pre">${r.body}</div>`}`,
+    view: (r) => html`${kv([['To', r.recipient ?? veil()], ['State', st(r.status, MAILST[r.status])], ['Template', r.template], ['Tries', r.tries], ...(r.error ? [['Error', html`<span class="bad">${r.error}</span>`]] : [])])}${r.body && html`<div class="pre">${r.body}</div>`}`,
 });
 
 screens.stops = async () => ({
     title: 'Blocked',
     on: { drop: (el) => sure(`Allow ${el.dataset.v}`, 'Allow', () => api('DELETE', `/admin/stops/${enc(el.dataset.v)}`)).then((ok) => ok && draw()) },
-    main: grid([{ h: 'Address', m: 't', v: (r) => r.recipient ?? hidden }, { h: 'Reason', m: 's', v: (r) => r.reason ?? (me.personal ? '' : hidden) }, { h: 'When', r: true, v: (r) => when(r.at) }, { h: '', r: true, m: 'e', v: (r) => r.recipient && btn('Allow', { do: 'drop', v: r.recipient }) }], (await get('/admin/stops')).data, { none: none('No blocked addresses') }),
+    main: grid([{ h: 'Address', m: 't', v: (r) => r.recipient ?? veil() }, { h: 'Reason', m: 's', v: (r) => r.reason ?? (me.personal ? '' : veil()) }, { h: 'When', r: true, v: (r) => when(r.at) }, { h: '', r: true, m: 'e', v: (r) => r.recipient && btn('Allow', { do: 'drop', v: r.recipient }) }], (await get('/admin/stops')).data, { none: none('No blocked addresses') }),
 });
 
 /* functions */
@@ -981,7 +981,7 @@ screens.functions = book('functions', {
 const JOBST = { ready: 'off', running: 'blue', done: 'blue', failed: 'bad' };
 screens.jobs = log('jobs', {
     title: 'Queue', path: '/admin/jobs', states: [['ready', 'Waiting'], ['running', 'Running'], ['done', 'Done'], ['failed', 'Failed']],
-    cols: [{ h: 'Job', m: 't', v: (r) => r.kind }, { h: 'Payload', m: 's', v: (r) => (r.payload === null ? hidden : mono(r.payload.slice(0, 80))) }, { h: 'Tries', r: true, v: (r) => `${r.tries}/${r.max_tries}` }, { h: 'State', m: 'e', v: (r) => st(r.status, JOBST[r.status]) }, { h: 'Run at', r: true, v: (r) => when(r.run_at) }],
+    cols: [{ h: 'Job', m: 't', v: (r) => r.kind }, { h: 'Payload', m: 's', v: (r) => (r.payload === null ? veil() : mono(r.payload.slice(0, 80))) }, { h: 'Tries', r: true, v: (r) => `${r.tries}/${r.max_tries}` }, { h: 'State', m: 'e', v: (r) => st(r.status, JOBST[r.status]) }, { h: 'Run at', r: true, v: (r) => when(r.run_at) }],
     head: (r) => `${r.kind} ${r.id}`,
     on: (it) => ({ retry: async () => (await post(`/admin/jobs/${it.id}/retry`), toast('Queued'), draw()) }),
     view: (r) => html`${kv([['State', st(r.status, JOBST[r.status])], ['Tries', `${r.tries}/${r.max_tries}`], ['Created', when(r.created_at)], ['Done', when(r.done_at)], ...(r.error ? [['Error', html`<span class="bad">${r.error}</span>`]] : [])])}${r.payload !== null && code(JSON.stringify(JSON.parse(r.payload), null, 2), 'json')}${r.status === 'failed' && can('developer') && html`<div class="end">${btn('Retry', { k: 'p', do: 'retry' })}</div>`}`,
@@ -1024,7 +1024,7 @@ screens.ask = async () => ({
 const auditCols = [{ h: 'What', m: 't', v: (r) => r.action }, { h: 'Target', m: 's', v: (r) => r.about || mono(r.target.slice(0, 40)) }, { h: 'When', r: true, m: 'e', v: (r) => when(r.at) }, { h: 'Who', v: (r) => r.who || mono(r.actor.slice(0, 13)) }];
 screens.logs = log('logs', {
     title: 'Requests', path: '/admin/logs', who: 'user_id', states: [['errors', 'Refused'], ['broken', 'Failed'], ['functions', 'Functions']],
-    cols: [{ h: 'Status', m: 'e', v: (r) => (r.status ? st(r.status, r.status >= 500 ? 'bad' : r.status >= 400 ? 'attn' : 'blue') : '') }, { h: 'Method', m: 's', v: (r) => mono(r.method) }, { h: 'Path', m: 't', v: (r) => mono(r.path) }, { h: 'Who', v: (r) => r.who || (r.user_id && mono(r.user_id.slice(0, 13))) }, { h: 'Time', r: true, m: 's', v: (r) => (r.method === 'LOG' ? (me.personal ? r.detail : hidden) : `${Math.round(r.ms * 10) / 10} ms`) }, { h: 'When', r: true, v: (r) => when(r.at) }],
+    cols: [{ h: 'Status', m: 'e', v: (r) => (r.status ? st(r.status, r.status >= 500 ? 'bad' : r.status >= 400 ? 'attn' : 'blue') : '') }, { h: 'Method', m: 's', v: (r) => mono(r.method) }, { h: 'Path', m: 't', v: (r) => mono(r.path) }, { h: 'Who', v: (r) => r.who || (r.user_id && mono(r.user_id.slice(0, 13))) }, { h: 'Time', r: true, m: 's', v: (r) => (r.method === 'LOG' ? (me.personal ? r.detail : veil()) : `${Math.round(r.ms * 10) / 10} ms`) }, { h: 'When', r: true, v: (r) => when(r.at) }],
     head: (r) => mono(r.path),
     view: (r) => html`${kv([['Status', r.status], ['Method', r.method], ['Time', `${Math.round(r.ms * 10) / 10} ms`], ['When', new Date(r.at).toLocaleString()], ['Who', r.user_id && html`<a class="link" href="#people/${enc(r.user_id)}">${r.who || mono(r.user_id)}</a>`]])}${r.detail && html`<div class="pre">${r.detail}</div>`}`,
 });
