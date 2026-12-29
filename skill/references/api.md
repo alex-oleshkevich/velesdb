@@ -3,6 +3,7 @@
 | Request | Does |
 |---|---|
 | `GET /api/{table}` | list: `filter`, `search`, `sort=-created_at,title`, `select=id,customer.name,photos.url`, `limit`, `after`, `before`, `page`, `offset`, `count=none\|about\|exact` |
+| `GET /api/{table}?search=` | rows that hold every word, or a word that begins so, in the fields of `options.search`; without that option a substring of any open text field, which reads the whole table |
 | `GET /api/{table}/{id}` | one row |
 | `POST /api/{table}` | a row, or a list of rows in one transaction |
 | `PATCH /api/{table}/{id}` | change. `If-Match: "<updated_at>"` here, in `PUT` and in `DELETE` answers 412 when the row is changed or gone |

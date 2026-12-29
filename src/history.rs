@@ -184,7 +184,7 @@ pub async fn expire(app: &App) -> Result<()> {
         let Some(f) = &t.options.expire else { continue };
         let mut q = ListQuery {
             filter: Some(f.clone()),
-            select: Some("id".into()),
+            select: Some("id,updated_at".into()),
             sort: Some("id".into()),
             limit: Some(1000),
             ..ListQuery::default()
@@ -192,10 +192,11 @@ pub async fn expire(app: &App) -> Result<()> {
         let (mut gone, mut held) = (0, 0);
         loop {
             let page = scope.list(tn, &q).await?;
-            for id in page["data"].as_array().into_iter().flatten().filter_map(|r| r["id"].as_str()) {
+            for r in page["data"].as_array().into_iter().flatten() {
+                let Some(id) = r["id"].as_str() else { continue };
                 let mut tx = app.db.write(Who::Admin).await?;
                 tx.by("expiry").await?;
-                match scope.delete_in(&mut tx, tn, id, None).await {
+                match scope.delete_in(&mut tx, tn, id, r["updated_at"].as_str()).await {
                     Ok(()) => {
                         tx.commit().await?;
                         gone += 1;

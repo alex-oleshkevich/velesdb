@@ -2,7 +2,7 @@
 
 `velesdb migration diff <name>` compares `schema.toml` with the files in `migrations/` and writes the next one. The parts always run in this order:
 
-`role`, `drop_role`, `channel`, `drop_channel`, `rename_table`, `rename_field`, `add_table`, `add_field`, `raw`, `change_field`, `drop_field`, `drop_table`, `indexes`, `rules`, `describe`.
+`role`, `drop_role`, `channel`, `drop_channel`, `rename_table`, `rename_field`, `add_table`, `add_field`, `raw`, `change_field`, `drop_field`, `drop_table`, `indexes`, `options`, `rules`, `describe`.
 
 A new required field without a default needs `raw` to fill old rows:
 
@@ -17,6 +17,18 @@ why = "Old visits get the region of the office"
 sqlite = "update visits set region = 'berlin'"
 postgres = "update visits set region = 'berlin'"
 ```
+
+Options of a table, all off by default:
+
+```toml
+[tables.visits.options]
+search = ["title", "note"]
+trash = 30
+history = 90
+expire = "status == 'done' && updated_at < ago('90d')"
+```
+
+`search` finds words by their beginnings in these text fields; a field that is `hidden` or has a `read` rule is refused. `trash` and `history` are days. `expire` is a filter and deletes the rows it is true for, once an hour, into the trash when there is one; it cannot use `auth`.
 
 - One migration is one transaction. If a value does not fit a new type, nothing changes.
 - Dropping a field or a table and `raw` make a backup first.
