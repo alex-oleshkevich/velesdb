@@ -37,7 +37,7 @@ Denrei, project `VEL`, app `velesdb` (the MCP server `denrei`, `https://denrei.d
 - `rustfmt` and `node --check` need no slot.
 - Test on SQLite and Postgres. The macro `both!` in `src/tests.rs` runs a case on both. A security fix gets a test that fails without it.
 - Other agents share this checkout. Keep their changes, and give your servers, ports, databases and containers your own names.
-- Commit only when the user asks. Branches are `t3/<topic>`, pull requests go to `master` with the issue key first in the title (`VEL-12 ...`). After every deploy, push the branch to `origin`.
+- Commit and push to your own `t3/<topic>` branch without asking. Pull requests go to `master` with the issue key first in the title (`VEL-12 ...`). The author merges it when the reviewer approved its current commit and the checks are green.
 - A release is a tag: merge the new `version` of `Cargo.toml`, then push `vX.Y.Z` on `master`. GitHub builds, attests and publishes it. Before a tag without a `-rc` suffix, the release `X.Y.Z` exists in Denrei with its issues: the workflow marks it released.
 - Write a comment only for a fact the code cannot show, in one line: a vendor quirk, an order that matters, a security reason. Help texts of the command line stay.
 - Code, commits, this file and skills are in English. `README.md` and `docs/` are in Russian.
