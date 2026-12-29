@@ -1912,6 +1912,8 @@ struct Import {
     /// Tries every row and saves none.
     #[serde(default)]
     check: bool,
+    /// A row with the same value of this unique field is changed instead of adding one. Without it `id` decides.
+    key: Option<String>,
 }
 
 /// The studio asks before it saves a file with personal fields.
@@ -1937,11 +1939,29 @@ async fn import(State(app): St, c: Caller, Path(t): Path<String>, Body2(i): Body
     let mut tx = app.db.write(Who::Admin).await?;
     tx.by(&who.user).await?;
     let made = |n: &str| schema.tables.get(&t).and_then(|t| t.fields.get(n)).is_some_and(|f| f.made_here());
-    for (k, r) in i.rows.iter().enumerate() {
+    if let Some(k) = i.key.as_ref().filter(|k| *k != "id") {
+        let f = schema.tables.get(&t).ok_or_else(Error::not_found)?.fields.get(k);
+        if f.is_none_or(|f| !f.unique || made(k)) {
+            return Err(Error::field("key", "is not a unique field of this table"));
+        }
+    }
+    for (n, r) in i.rows.iter().enumerate() {
         let mut r = r.clone();
         r.retain(|n, _| !made(n));
+        let id = match i.key.as_ref().filter(|k| *k != "id") {
+            Some(k) if r.get(k).is_some_and(|v| !v.is_null()) => match scope.same(&mut tx, &t, k, &r[k]).await {
+                Ok(id) => id,
+                Err(e) => {
+                    if errors.len() < 100 {
+                        errors.push(json!({ "row": n + 1, "message": e.message, "fields": e.fields }));
+                    }
+                    continue;
+                }
+            },
+            Some(_) => None,
+            None => r.get("id").and_then(Value::as_str).map(str::to_string),
+        };
         tx.batch("savepoint row_").await?;
-        let id = r.get("id").and_then(Value::as_str).map(str::to_string);
         let done = match id {
             Some(id) if scope.get_in(&mut tx, &t, &id, Some("id")).await?.is_some() => {
                 r.retain(|k, _| !crate::schema::SYSTEM_FIELDS.contains(&k.as_str()));
@@ -1957,7 +1977,7 @@ async fn import(State(app): St, c: Caller, Path(t): Path<String>, Body2(i): Body
             Err(e) => {
                 tx.batch("rollback to savepoint row_").await?;
                 if errors.len() < 100 {
-                    errors.push(json!({ "row": k + 1, "message": e.message, "fields": e.fields }));
+                    errors.push(json!({ "row": n + 1, "message": e.message, "fields": e.fields }));
                 }
             }
         }

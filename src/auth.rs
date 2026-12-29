@@ -215,8 +215,14 @@ pub async fn sign_up(app: &Arc<App>, mut fields: Row, c: &Client) -> Result<Entr
         // The answer must not tell a stranger that the address is known; its owner gets a way in instead.
         Err(e) if quiet && e.status == axum::http::StatusCode::CONFLICT && e.fields.contains_key("email") => {
             // Whatever else is wrong is said as it would be to a new address.
-            like.insert("email".into(), format!("{}{email}", &crypto::sha(&email)[..8]).into());
-            new_user(app, like, None, false, false).await?;
+            // The address is a new one at random: one that can be guessed could be taken before.
+            let host = email.split_once('@').map_or("", |(_, h)| h);
+            like.insert("email".into(), format!("{}@{host}", uuid::Uuid::new_v4().simple()).into());
+            if let Err(e) = new_user(app, like, None, false, false).await
+                && !e.fields.contains_key("email")
+            {
+                return Err(e);
+            }
             let known = user_by_email(app, &email).await?;
             if known.is_some() && app.limit(format!("letter {email}"), 15.0, 3_600_000.0).is_ok() {
                 later(app, "reset", known, email, 30 * MINUTE);
