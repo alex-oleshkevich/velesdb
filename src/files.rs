@@ -197,16 +197,21 @@ pub async fn find(app: &App, id: &str) -> Result<File> {
     rows.first().map(|r| file(r)).ok_or_else(Error::not_found)
 }
 
-/// Whether a file stands in a personal field.
-pub fn personal(schema: &crate::schema::Schema, table: Option<&str>, field: Option<&str>) -> bool {
-    let (Some(t), Some(f)) = (table, field) else { return false };
-    schema.tables.get(t).and_then(|t| t.fields.get(f)).is_some_and(|f| f.personal)
+/// Whether a file is closed to a member of the studio who sees no personal data. A file that left its field may have
+/// been personal, so only a field that is here and has no mark opens it to others than its owner.
+pub fn closed(schema: &crate::schema::Schema, table: Option<&str>, field: Option<&str>, own: bool) -> bool {
+    match (table, field) {
+        (Some(t), Some(f)) => schema.tables.get(t).and_then(|t| t.fields.get(f)).is_none_or(|f| f.personal),
+        _ => !own,
+    }
 }
 
 /// A file is open to whoever can read the field that names it, and before that to its owner.
-pub async fn readable(app: &App, id: &str, person: Option<&Auth>, veil: bool) -> Result<File> {
+pub async fn readable(app: &App, id: &str, person: Option<&Auth>, veiled: Option<&str>) -> Result<File> {
     let f = find(app, id).await?;
-    if veil && personal(&app.schema(), f.table.as_deref(), f.field.as_deref()) {
+    if let Some(me) = veiled
+        && closed(&app.schema(), f.table.as_deref(), f.field.as_deref(), f.owner.as_deref() == Some(me))
+    {
         return Err(Error::forbidden(format!("this file {}", crate::records::CLOSED)));
     }
     let Some(me) = person else { return Ok(f) };

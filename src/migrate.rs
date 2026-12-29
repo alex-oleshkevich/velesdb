@@ -634,6 +634,17 @@ pub async fn run(db: &Db, old: &Schema, name: &str, m: &Migration, trial: bool) 
         let sql = "update _files set field = $1 where table_name = $2 and field = $3";
         tx.query(sql, &[r.to.clone().into(), r.table.clone().into(), r.from.clone().into()]).await?;
     }
+    for (t, d) in &m.renamed(old)?.tables {
+        let now = new.tables.get(t);
+        for (f, _) in d.fields.iter().filter(|(_, f)| f.kind == Kind::Files) {
+            if now.and_then(|n| n.fields.get(f)).is_some_and(|f| f.kind == Kind::Files) {
+                continue;
+            }
+            // Another field with the same name later must not open them. The sweep removes the content.
+            let sql = "update _files set table_name = null, record_id = null, field = null, created_at = 0 where table_name = $1 and field = $2";
+            tx.query(sql, &[t.clone().into(), f.clone().into()]).await?;
+        }
+    }
     if db.dialect() == Dialect::Postgres {
         check_text(&mut tx, old, m).await?;
     }

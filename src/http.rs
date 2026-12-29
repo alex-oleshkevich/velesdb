@@ -69,7 +69,14 @@ impl Caller {
     }
     /// Someone of the studio who may not see personal data. Looking as another person does not lift it.
     pub fn veiled(&self) -> bool {
-        matches!(self, Caller::Admin { session, .. } | Caller::As { session, .. } if !session.personal)
+        self.behind_veil().is_some()
+    }
+    /// The id of that member.
+    pub fn behind_veil(&self) -> Option<&str> {
+        match self {
+            Caller::Admin { session, .. } | Caller::As { session, .. } if !session.personal => Some(&session.user),
+            _ => None,
+        }
     }
     pub fn can(&self) -> Option<&Can> {
         match self {
@@ -1039,11 +1046,12 @@ async fn download(
         }
         // A link in the studio cannot send the header of an administrator.
         let studio = match &c {
-            Caller::Person { session, .. } if session.admin.is_some() => Some(!session.personal),
+            Caller::Person { session, .. } if session.admin.is_some() => Some(session),
             _ => None,
         };
         let person = if studio.is_some() { None } else { c.person() };
-        crate::files::readable(&app, &id, person, studio.unwrap_or_else(|| c.veiled())).await?
+        let veiled = studio.filter(|s| !s.personal).map(|s| s.user.as_str()).or_else(|| c.behind_veil());
+        crate::files::readable(&app, &id, person, veiled).await?
     };
     let tag = format!("\"{}\"", &f.sha256[..32]);
     let same = h.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(tag.as_str());
@@ -1095,7 +1103,7 @@ async fn file_link(State(app): St, c: Caller, Path(id): Path<String>, Body2(l): 
     if let Caller::Key { can, .. } = &c {
         can.need("files", "read")?;
     }
-    crate::files::readable(&app, &id, c.person(), c.veiled()).await?;
+    crate::files::readable(&app, &id, c.person(), c.behind_veil()).await?;
     if !(1..=10_080).contains(&l.minutes) {
         return Err(Error::field("minutes", "is from 1 to 10080"));
     }

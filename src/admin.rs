@@ -351,6 +351,10 @@ fn may_migrate(app: &App, c: &Caller, m: &Migration) -> Result<()> {
     }
     if c.veiled() {
         let old = app.schema();
+        // A function or a webhook made for the new name would get this table.
+        if let Some(r) = m.rename_table.iter().find(|r| old.is_personal(&r.from)) {
+            return Err(Error::forbidden(format!("{} holds personal data, and your account may not see it", r.from)));
+        }
         let (was, new) = (m.renamed(&old).map_err(wrong)?, m.apply_to(&old).map_err(wrong)?);
         if let Some(at) = access::unveils(&was, &new) {
             return Err(Error::forbidden(format!("{at} holds personal data, and your account may not see it")));
@@ -757,6 +761,11 @@ async fn person_add(State(app): St, c: Caller, Body2(mut r): Body2<Row>) -> Out 
     let who = admin(&c, "developer")?;
     let password = r.shift_remove("password").and_then(|p| p.as_str().map(str::to_string)).filter(|p| !p.is_empty());
     let invite = r.shift_remove("invite") == Some(true.into());
+    let schema = app.schema();
+    let scope = c.scope(&app, &schema);
+    if let Some(n) = r.iter().find(|(n, v)| !scope.may_grant(n, v)).map(|x| x.0) {
+        return Err(Error::field(n, crate::records::GRANTS));
+    }
     let id = auth::add_user(&app, r.clone(), password, true).await?;
     app.audit(&who.user, "people.add", &id, json!({})).await?;
     if invite && let Some(email) = r.get("email").and_then(Value::as_str) {
@@ -1412,18 +1421,24 @@ async fn files(State(app): St, c: Caller, Query(q): Query<FileQuery>) -> Out {
         }
     }
     let schema = app.schema();
-    if c.veiled() && !q.search.is_empty() {
-        // Names of fields are checked by the schema.
-        for (t, f) in schema.tables.iter().flat_map(|(t, d)| d.fields.iter().map(move |f| (t, f))) {
-            if f.1.personal {
-                sql += &format!(" and (table_name is null or table_name <> '{t}' or field <> '{}')", f.0);
+    if let Some(me) = c.behind_veil().filter(|_| !q.search.is_empty()) {
+        p.push(me.into());
+        sql += &format!(" and (table_name is null and owner = ${}", p.len());
+        for (t, d) in &schema.tables {
+            for (f, _) in d.fields.iter().filter(|(_, f)| f.kind == crate::schema::Kind::Files && !f.personal) {
+                p.extend([t.clone().into(), f.clone().into()]);
+                sql += &format!(" or table_name = ${} and field = ${}", p.len() - 1, p.len());
             }
         }
+        sql += ")";
     }
     let mut r = app.db.admin_read(&format!("{sql} order by id desc limit 100"), &p).await?;
-    for f in r.iter_mut().filter(|_| c.veiled()) {
-        if crate::files::personal(&schema, f[5].opt().as_deref(), f[7].opt().as_deref()) {
-            f[1] = Val::Null;
+    if let Some(me) = c.behind_veil() {
+        for f in &mut r {
+            let own = f[4].opt().as_deref() == Some(me);
+            if crate::files::closed(&schema, f[5].opt().as_deref(), f[7].opt().as_deref(), own) {
+                f[1] = Val::Null;
+            }
         }
     }
     let next = (r.len() == 100).then(|| r[99][0].text());

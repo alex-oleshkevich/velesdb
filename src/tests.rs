@@ -1893,6 +1893,7 @@ both!(personal_fields_need_the_right, s, {
     let mut n = (*s.app.schema()).clone();
     let files = Field { personal: true, ..Field::of(Kind::Files) };
     n.tables.get_mut("customers").unwrap().fields.insert("passport".into(), files);
+    n.tables.get_mut("users").unwrap().rules.read = Some("record.id == auth.id".into());
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n.clone() }))).await;
     let (zoe, _) = s.person("zoe", "dispatcher", "red").await;
     s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "assignee": zoe }))).await;
@@ -1958,14 +1959,25 @@ both!(personal_fields_need_the_right, s, {
     assert_eq!(look("/api/users?filter=auth.email%20%3D%3D%20%27zoe@x.de%27").await.0, 400);
 
     assert_eq!(call("PATCH", &one, json!({ "name": "x" })).await.0, 422);
-    let (st, v) = call("PATCH", &one, json!({ "company": "blue" })).await;
+    assert_eq!(call("PATCH", &one, json!({ "company": "blue" })).await.0, 422, "rules trust it");
+    assert_eq!(call("PATCH", &format!("/admin/people/{dev}"), json!({ "role": "dispatcher" })).await.0, 422);
+    let new = |role: &str| json!({ "email": format!("{role}2@x.de"), "password": "long enough", "role": role });
+    assert_eq!(call("POST", "/admin/people", new("dispatcher")).await.0, 422);
+    assert_eq!(call("POST", "/admin/people", new("user")).await.0, 200);
+    let (st, v) = call("PATCH", &one, json!({ "company": null })).await;
     assert!(st == 200 && !v.contains("zoe"), "{v}");
     let mut plain = n.clone();
     plain.tables.get_mut("customers").unwrap().fields["passport"].personal = false;
     let mut open = n.clone();
     open.tables.get_mut("users").unwrap().rules.read = Some("auth.id != null".into());
     let with = |can: &str, on: &str| json!({ "wasm": "x", "config": { "can": [can], "on": [on] } });
+    let mut to = n.clone();
+    let moved = to.tables.remove("customers").unwrap();
+    to.tables.insert("clients".into(), moved);
+    to.tables.get_mut("visits").unwrap().fields["customer"].to = Some("clients".into());
+    let renamed = json!({ "schema": to, "rename_table": [{ "from": "customers", "to": "clients" }] });
     for (m, path, b) in [
+        ("POST", "/admin/schema/apply", renamed),
         ("POST", "/admin/sql", json!({ "sql": "select email from users" })),
         ("PUT", "/admin/queries/q", json!({ "sql": "select email from users", "who": "user" })),
         ("GET", "/q/mails", json!({})),
@@ -2018,6 +2030,21 @@ both!(personal_fields_need_the_right, s, {
     assert_eq!(call("POST", "/admin/export/users", json!({ "reason": "audit" })).await.0, 204);
     s.ok("PUT", &format!("/admin/team/{dev}"), As::Admin, Some(json!({ "role": "viewer" }))).await;
     assert!(call("GET", &one, json!({})).await.1.contains("zoe"), "a new role keeps the right");
+
+    let taken = json!({ "role": "viewer", "personal": false });
+    s.ok("PUT", &format!("/admin/team/{dev}"), As::Admin, Some(taken)).await;
+    let plain = Field::of(Kind::Files);
+    for f in [None, Some(plain)] {
+        let mut n = (*s.app.schema()).clone();
+        let fields = &mut n.tables.get_mut("customers").unwrap().fields;
+        match f {
+            None => drop(fields.shift_remove("passport")),
+            Some(f) => drop(fields.insert("passport".into(), f)),
+        }
+        s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+        assert_eq!(call("GET", &file, json!({})).await.0, 403, "a file stays closed when its field is gone");
+        assert!(!call("GET", "/admin/files", json!({})).await.1.contains("zoe"));
+    }
 });
 
 both!(an_old_project_gets_the_new_column, s, {

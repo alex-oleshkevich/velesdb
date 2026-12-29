@@ -13,6 +13,7 @@ use std::collections::HashMap;
 type Columns = Vec<(String, Field)>;
 
 pub const CLOSED: &str = "is personal data, and your account in the studio may not see it";
+pub const GRANTS: &str = "opens data in the app, and your account in the studio may not see personal data";
 pub const MAX_LIMIT: usize = 1000;
 const MAX_CHILDREN: usize = 100;
 
@@ -575,6 +576,16 @@ impl<'a> Scope<'a> {
         Ok(tx.query(&sql, &params).await?[0][0].truthy())
     }
 
+    /// Whoever sees no personal data gives nobody a role or a field that rules trust: signed in to the app
+    /// as that person, they would read it. The values every new person has are free.
+    pub fn may_grant(&self, n: &str, v: &Json) -> bool {
+        if !self.veil || n == "email" || !self.schema.trusted_user_fields().iter().any(|t| t == n) {
+            return true;
+        }
+        let usual = self.schema.tables[USERS].fields.get(n).and_then(|f| f.default.as_ref());
+        usual.map_or(v.is_null(), |d| d == v)
+    }
+
     /// Checks what came from outside: known fields, types, own write rules.
     async fn checked(&self, tx: &mut Tx, table: &str, body: &Row, old: Option<&Row>) -> Result<Row> {
         let t = self.table(table)?;
@@ -596,6 +607,10 @@ impl<'a> Scope<'a> {
             };
             if self.veil && f.personal && old.is_some() {
                 errors.insert(n.clone(), CLOSED.into());
+                continue;
+            }
+            if table == USERS && !self.may_grant(n, v) {
+                errors.insert(n.clone(), GRANTS.into());
                 continue;
             }
             if trusted.contains(n) {
