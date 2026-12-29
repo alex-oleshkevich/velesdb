@@ -585,7 +585,16 @@ impl Tx {
             Tx::Read { conn, .. } => block_in_place(|| count(conn.as_ref().expect("open")))?,
             Tx::Write { conn, .. } => block_in_place(|| count(conn))?,
             Tx::Pg { conn } => {
-                conn.as_ref().expect("open").prepare_typed(sql, &vec![Type::TEXT; params]).await?.params().len()
+                let conn = conn.as_ref().expect("open");
+                let mut needs = conn.prepare_typed(sql, &vec![Type::TEXT; params]).await?.params().len();
+                // Postgres counts a declared parameter that the text never uses. A refused try ends the transaction.
+                while needs > 0
+                    && let Ok(s) = conn.prepare_typed(sql, &vec![Type::TEXT; needs - 1]).await
+                    && s.params().len() < needs
+                {
+                    needs = s.params().len();
+                }
+                needs
             }
         };
         if needs == params {
