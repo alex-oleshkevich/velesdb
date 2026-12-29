@@ -956,7 +956,7 @@ fn unmarked(s: &str) -> String {
 fn typed(kind: Option<crate::schema::Kind>, s: &str, comma: bool) -> Value {
     use crate::schema::Kind;
     // The export of the studio marks texts that a spreadsheet would run.
-    let s = &unmarked(s);
+    let s: &str = &unmarked(s);
     let numeric = matches!(kind, Some(Kind::Int | Kind::Float | Kind::Decimal));
     let number = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || "-., ".contains(c));
     let plain = s.replace(['.', ' '], "").replace(',', ".");
