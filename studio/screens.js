@@ -562,24 +562,29 @@ screens.fields = async ([t, n]) => {
     };
     const lim = ['text', 'markdown', 'int', 'float', 'decimal', 'choices', 'files'].includes(kind);
     const fills = [['', 'Sent by the caller'], ...(['text', 'int', 'float', 'decimal', 'bool'].includes(kind) ? [['computed', 'Computed']] : []), ...(['datetime', 'uuid'].includes(kind) ? [['create', 'Set on create']] : []), ...(kind === 'datetime' ? [['update', 'Set on every change']] : [])];
+    const fill = fills.some(([k]) => k === was('fill')) ? was('fill') : f && (f.computed ? 'computed' : f.auto) || '';
+    const own = !fill;
+    // The choice changes which inputs there are.
+    const again = (name, label, options, value) => html`<label class="field"><span>${label}</span><span class="in"><select name="${name}" data-change="kind">${options.map(([k, l]) => html`<option value="${k}" ${k === value ? html`selected` : ''}>${l}</option>`)}</select></span><span class="bad" data-bad="${name}"></span></label>`;
     const side = n && f && html`${sec(n === 'new' ? 'New field' : n, ib('x', 'Close', { href: `#${base}` }))}${editor(
         [
             { name: 'name', label: 'Name', value: was('name', n === 'new' ? '' : n) },
-            html`<label class="field"><span>Type</span><span class="in"><select name="type" data-change="kind">${KINDS.map((k) => html`<option ${k === kind ? html`selected` : ''}>${k}</option>`)}</select></span><span class="bad" data-bad="type"></span></label>`,
+            again('type', 'Type', KINDS.map((k) => [k, k]), kind),
             ...(kind === 'link' ? [{ name: 'to', label: 'Table', type: 'select', options: Object.keys(schema().tables), value: was('to', f.to) }, { name: 'on_delete', label: 'When it is deleted', type: 'select', options: [['block', 'Refuse'], ['clear', 'Clear the link'], ['cascade', 'Delete this record too']], value: was('on_delete', f.on_delete) }] : []),
             ...(['choice', 'choices'].includes(kind) ? [{ name: 'choices', label: 'Values', value: was('choices', f.choices?.join(', ')), ph: 'open, done' }] : []),
             ...(kind === 'decimal' ? [{ name: 'scale', label: 'Digits after the point', type: 'number', value: was('scale', f.scale ?? 2) }] : []),
-            ...(fills.length > 1 ? [{ name: 'fill', label: 'Value', type: 'select', options: fills, value: was('fill', f.computed ? 'computed' : f.auto) }, { name: 'computed', label: 'Expression', value: was('computed', f.computed), ph: 'record.price * record.count', when: 'fill=computed' }] : []),
-            ...(lim ? [{ name: 'min', label: 'Min', type: 'number', step: 'any', value: was('min', f.min) }, { name: 'max', label: 'Max', type: 'number', step: 'any', value: was('max', f.max) }] : []),
-            ...(['point', 'files', 'link'].includes(kind) ? [] : [{ name: 'default', label: 'Default', value: was('default', f.default === undefined ? '' : Array.isArray(f.default) ? f.default.join(', ') : typeof f.default === 'object' ? JSON.stringify(f.default) : String(f.default)) }]),
-            ...(['text', 'markdown', 'email', 'url'].includes(kind) ? [{ name: 'pattern', label: 'Pattern', value: was('pattern', f.pattern), ph: '[A-Z]{2}\\d+' }] : []),
-            { name: 'check', label: 'Check', value: was('check', f.check), ph: 'record.ends_at > record.starts_at' },
-            { name: 'required', label: 'Required', type: 'bool', value: was('required', f.required) },
+            ...(fills.length > 1 ? [again('fill', 'Value', fills, fill)] : []),
+            ...(fill === 'computed' ? [{ name: 'computed', label: 'Expression', value: was('computed', f.computed), ph: 'record.price * record.count' }] : []),
+            ...(lim && own ? [{ name: 'min', label: 'Min', type: 'number', step: 'any', value: was('min', f.min) }, { name: 'max', label: 'Max', type: 'number', step: 'any', value: was('max', f.max) }] : []),
+            ...(!own || ['point', 'files', 'link'].includes(kind) ? [] : [{ name: 'default', label: 'Default', value: was('default', f.default === undefined ? '' : Array.isArray(f.default) ? f.default.join(', ') : typeof f.default === 'object' ? JSON.stringify(f.default) : String(f.default)) }]),
+            ...(own && ['text', 'markdown', 'email', 'url'].includes(kind) ? [{ name: 'pattern', label: 'Pattern', value: was('pattern', f.pattern), ph: '[A-Z]{2}\\d+' }] : []),
+            ...(own ? [{ name: 'check', label: 'Check', value: was('check', f.check), ph: 'record.ends_at > record.starts_at' }] : []),
+            ...(fill === 'computed' ? [] : [{ name: 'required', label: 'Required', type: 'bool', value: was('required', f.required) }]),
             ...(['json', 'choices', 'point', 'files'].includes(kind) ? [] : [{ name: 'unique', label: 'Unique', type: 'bool', value: was('unique', f.unique) }]),
             { name: 'hidden', label: 'Hidden', type: 'bool', value: was('hidden', f.hidden) },
             { name: 'personal', label: 'Personal data', type: 'bool', value: was('personal', f.personal) },
             { name: 'read', label: 'Read rule', value: was('read', f.read), ph: 'auth.role == "admin"' },
-            { name: 'write', label: 'Write rule', value: was('write', f.write), ph: 'auth.role == "admin"' },
+            ...(own ? [{ name: 'write', label: 'Write rule', value: was('write', f.write), ph: 'auth.role == "admin"' }] : []),
             { name: 'note', label: 'Description', value: was('note', f.note) },
         ],
         'Save',

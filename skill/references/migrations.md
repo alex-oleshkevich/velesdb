@@ -18,6 +18,23 @@ sqlite = "update visits set region = 'berlin'"
 postgres = "update visits set region = 'berlin'"
 ```
 
+Fields:
+
+```toml
+[tables.bookings.fields]
+opens = { type = "time" }
+ends = { type = "time", check = "record.ends > record.opens" }
+sku = { type = "text", pattern = "[A-Z]{2}\\d+" }
+total = { type = "float", computed = "record.price * record.hours" }
+ref = { type = "uuid", auto = "create" }
+touched = { type = "datetime", auto = "update" }
+```
+
+- Types: `text`, `email`, `url`, `markdown`, `int`, `float`, `decimal`, `bool`, `datetime`, `date`, `time`, `uuid`, `choice`, `choices`, `link`, `point`, `files`, `json`.
+- `pattern` fits the whole text. `check` reads fields of its own row, no links and no `auth`; a check that comes out as null passes. Rows that exist already are not looked at.
+- `computed` is `text`, `int`, `float`, `decimal` or `bool`, made of fields of the row with `+ - * /`, comparisons, `lower`, `length`, `contains`, `starts_with`; `+` joins texts. It is null when a part is null.
+- Nobody sends a `computed` or `auto` field. A field with values cannot become computed: add a new one.
+
 Options of a table, all off by default:
 
 ```toml
