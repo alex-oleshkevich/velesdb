@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Backend server: database, API, auth, files, mail, events and studio in one binary"
+default-run = "velesdb"
 
 [dependencies]
 anyhow = "1.0.105"

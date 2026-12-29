@@ -2009,12 +2009,14 @@ textarea.in { height: auto; min-height: 60px; padding: 6px 8px; resize: vertical
 .in select { width: 100%; outline: 0; appearance: none; background: var(--bg); }
 .in:has(select)::after { content: ''; width: 6px; height: 6px; border: solid var(--faint); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg) translate(-2px, -2px); flex: none; }
 .field { display: grid; gap: 4px; padding: 6px 14px; }
+.field[hidden] { display: none; }
 .field > span:first-child { color: var(--mfg); }
 .field .bad, .form > .bad { font-size: 12px; white-space: pre-line; }
 .form > .bad { padding: 4px 14px; }
 .form { display: flex; flex-direction: column; min-height: 0; }
 .side .form { flex: 1; }
 .side .form > .end { margin-top: auto; position: sticky; bottom: 0; }
+dialog .form > .end { position: sticky; bottom: 0; background: var(--bg); }
 .void { padding: 28px 14px; color: var(--mfg); display: flex; gap: 10px; align-items: center; }
 .toast { position: fixed; left: 50%; bottom: 22px; translate: -50%; z-index: 9; background: var(--primary); color: var(--onprimary); padding: 8px 14px; border-radius: 9px; font-weight: 500; max-width: 90vw; }
 .toast.bad { background: var(--bad); color: var(--bg); }
@@ -2045,6 +2047,7 @@ td.cut { max-width: 280px; overflow: hidden; text-overflow: ellipsis; }
 }
 @media (max-width: 760px) {
     .field { padding: 8px 14px; }
+    dialog .form > .end { bottom: -18px; padding-bottom: 18px; margin-bottom: -18px; }
     .in select, .in input, textarea.in, .expr input, .sqlbox textarea { font-size: 16px; }
     .toast { bottom: 90px; width: max-content; }
     .entry { width: auto; padding: 0 18px; }

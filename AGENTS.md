@@ -1,6 +1,6 @@
 # velesdb
 
-A backend server in one Rust binary, an alternative to PocketBase and Supabase: SQLite or Postgres, an API with access rules, sign-in, files, mail, events, WASM functions, analytics, backups, an admin studio, and a panel that runs instances for a team.
+A backend server in one Rust binary, an alternative to PocketBase and Supabase: SQLite or Postgres, an API with access rules, sign-in, files, mail, events, WASM functions, analytics, backups, and an admin studio. A second binary, `velesdb-panel`, makes instances for a team through Docker Compose and Uncloud.
 
 | Read | When |
 |---|---|
