@@ -861,7 +861,7 @@ pub async fn test_rules(schema: &Schema, dir: &Path) -> Result<Vec<Value>> {
         let base = crate::migrate::prepare(&db).await?;
         let m = Migration::diff(&base, schema, vec![], vec![])?;
         crate::migrate::run(&db, &base, "test", &m, false).await?;
-        let scope = crate::records::Scope { schema, db: &db, person: None, staff: false, can: None };
+        let scope = crate::records::Scope { schema, db: &db, person: None, staff: false, me: None, can: None };
         let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
             .with_context(|| format!("no folder {}", dir.display()))?
             .filter_map(|e| Some(e.ok()?.path()))

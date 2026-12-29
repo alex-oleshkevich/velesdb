@@ -156,7 +156,7 @@ pub async fn add_user(app: &App, mut fields: Row, password: Option<String>, trus
         None => None,
     };
     let mut tx = app.db.write(Who::Admin).await?;
-    let scope = Scope { schema: &schema, db: &app.db, person: None, staff: false, can: None };
+    let scope = Scope { schema: &schema, db: &app.db, person: None, staff: false, me: None, can: None };
     let row = scope.create_in(&mut tx, USERS, &fields).await?;
     let id = row["id"].as_str().unwrap_or_default().to_string();
     tx.query("update _accounts set password = $1 where user_id = $2", &[hash.into(), id.clone().into()]).await?;

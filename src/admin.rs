@@ -766,7 +766,7 @@ async fn person_change(State(app): St, c: Caller, Path(id): Path<String>, Body2(
         tx.query("update _accounts set banned_until = $1 where user_id = $2", &[ms, id.clone().into()]).await?;
         tx.query("delete from _sessions where user_id = $1", &[id.clone().into()]).await?;
     }
-    let row = crate::records::Scope { staff: true, ..app.scope(&schema, None) }
+    let row = crate::records::Scope { staff: true, me: Some(&who.user), ..app.scope(&schema, None) }
         .update_in(&mut tx, USERS, &id, &r, None)
         .await?;
     let fields: Vec<&String> = r.keys().collect();
