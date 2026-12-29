@@ -151,6 +151,17 @@ pub enum Kind {
     Link,
     Point,
     Files,
+    Time,
+    Uuid,
+    Markdown,
+}
+
+/// When the server fills a field itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Auto {
+    Create,
+    Update,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -190,6 +201,17 @@ pub struct Field {
     pub scale: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<String>,
+    /// A regular expression that fits the whole text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    /// A condition on the row, checked by the server on every write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
+    /// An expression on the row that the database keeps up to date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto: Option<Auto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
     #[serde(default, skip_serializing_if = "is_block")]
@@ -210,6 +232,17 @@ impl Field {
     }
     pub fn scale(&self) -> u32 {
         self.scale.unwrap_or(2)
+    }
+    /// The server or the database gives the value, never the caller.
+    pub fn made_here(&self) -> bool {
+        self.computed.is_some() || self.auto.is_some()
+    }
+    /// The type alone, for values that were checked before or are not checked at all.
+    pub fn loose(&self) -> Field {
+        Field { required: false, min: None, max: None, choices: vec![], pattern: None, ..self.clone() }
+    }
+    pub fn is_text(&self) -> bool {
+        matches!(self.kind, Kind::Text | Kind::Email | Kind::Url | Kind::Markdown)
     }
 }
 
@@ -311,6 +344,11 @@ impl Schema {
             t.fields.values().flat_map(|f| [&f.read, &f.write]).flatten().for_each(|r| scan(r));
         }
         self.channels.values().flat_map(|c| [&c.listen, &c.say]).flatten().for_each(|r| scan(r));
+        // Whoever writes the source of a computed field writes the field.
+        let users = self.tables.get(USERS);
+        let from = |n: &String| users?.fields.get(n)?.computed.as_ref().and_then(|c| expr::parse(c).ok());
+        let sources: Vec<String> = out.iter().filter_map(from).flat_map(|e| e.reads()).collect();
+        out.extend(sources);
         out
     }
 
@@ -369,6 +407,26 @@ impl Schema {
                 if f.scale() > 9 {
                     bad(at.clone(), "scale is at most 9");
                 }
+                if f.pattern.is_some() && !f.is_text() {
+                    bad(at.clone(), "only text has a `pattern`");
+                }
+                if let Some(Err(e)) = f.pattern.as_deref().map(crate::value::pattern) {
+                    bad(format!("{at}.pattern"), &e);
+                }
+                match (f.auto, f.kind) {
+                    (None, _) | (Some(_), Kind::Datetime) | (Some(Auto::Create), Kind::Uuid) => {}
+                    _ => bad(at.clone(), "`auto` is for a datetime, and `create` also for a uuid"),
+                }
+                if f.made_here()
+                    && (f.default.is_some() || f.write.is_some() || f.computed.is_some() == f.auto.is_some())
+                    || f.computed.is_some() && (f.required || f.check.is_some() || f.pattern.is_some())
+                {
+                    bad(at.clone(), "nobody writes this field, so it takes no default, check or write rule");
+                }
+                let plain = matches!(f.kind, Kind::Text | Kind::Int | Kind::Float | Kind::Decimal | Kind::Bool);
+                if f.computed.is_some() && !plain {
+                    bad(at.clone(), "a computed field is text, int, float, decimal or bool");
+                }
                 if f.unique && matches!(f.kind, Kind::Json | Kind::Choices | Kind::Point | Kind::Files) {
                     bad(at.clone(), "this type cannot be unique");
                 }
@@ -394,9 +452,7 @@ impl Schema {
             }
             for n in &t.options.search {
                 let fine = |f: &Field| {
-                    matches!(f.kind, Kind::Text | Kind::Email | Kind::Url | Kind::Choice)
-                        && !f.hidden
-                        && f.read.is_none()
+                    (f.is_text() || f.kind == Kind::Choice) && f.computed.is_none() && !f.hidden && f.read.is_none()
                 };
                 // SQLite keeps this name for itself.
                 if n == "rank" || !t.fields.get(n).is_some_and(fine) {

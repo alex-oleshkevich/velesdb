@@ -69,7 +69,11 @@ pub fn foreign_keys(s: &Schema) -> Vec<(String, String, String)> {
     out
 }
 
-fn column_defs(schema: &Schema, name: &str, f: &Field, d: Dialect) -> Vec<String> {
+fn column_defs(schema: &Schema, table: &str, name: &str, f: &Field, d: Dialect) -> Vec<String> {
+    if f.computed.is_some() {
+        let sql = crate::sql::kept(schema, table, name, f, d).expect("the schema was checked");
+        return vec![format!("{} {} generated always as ({sql}) stored", ident(name), column_type(f, d))];
+    }
     let mut out = Vec::new();
     for c in columns(name, f) {
         let mut s = format!("{} {}", ident(&c), column_type(f, d));
@@ -93,13 +97,16 @@ fn column_defs(schema: &Schema, name: &str, f: &Field, d: Dialect) -> Vec<String
 }
 
 pub fn create_table(s: &Schema, name: &str, t: &Table, d: Dialect) -> String {
-    let cols: Vec<String> = t.all_fields().flat_map(|(n, f)| column_defs(s, &n, &f, d)).collect();
+    let cols: Vec<String> = t.all_fields().flat_map(|(n, f)| column_defs(s, name, &n, &f, d)).collect();
     let strict = if d == Dialect::Sqlite { " strict" } else { "" };
     format!("create table {} (\n  {}\n){strict};\n", ident(name), cols.join(",\n  "))
 }
 
 pub fn add_field(s: &Schema, table: &str, name: &str, f: &Field, d: Dialect) -> Vec<String> {
-    column_defs(s, name, f, d).into_iter().map(|c| format!("alter table {} add column {c};\n", ident(table))).collect()
+    column_defs(s, table, name, f, d)
+        .into_iter()
+        .map(|c| format!("alter table {} add column {c};\n", ident(table)))
+        .collect()
 }
 
 fn index_name(table: &str, cols: &[String], unique: bool) -> String {

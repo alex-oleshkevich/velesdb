@@ -5,7 +5,7 @@ use crate::events::plain;
 use crate::http::Caller;
 use crate::migrate::Migration;
 use crate::records::ListQuery;
-use crate::schema::{Kind, SYSTEM_FIELDS, Schema};
+use crate::schema::{Field, Kind, SYSTEM_FIELDS, Schema};
 use crate::sql::{Dialect, columns, ident};
 use crate::value::{Row, Val, iso, now_ms};
 use serde::Deserialize;
@@ -97,7 +97,8 @@ pub async fn restore(app: &App, c: &Caller, who: &str, id: i64) -> Result<Json> 
             if action == "delete" {
                 return Err(Error::conflict("exists", "this record is back already"));
             }
-            was.retain(|k, v| !SYSTEM_FIELDS.contains(&k.as_str()) && now.get(k) != Some(v));
+            let made = |k: &str| SYSTEM_FIELDS.contains(&k) || t.fields.get(k).is_some_and(Field::made_here);
+            was.retain(|k, v| !made(k) && now.get(k) != Some(v));
             if was.is_empty() {
                 return Err(Error::bad("the record is the same now"));
             }

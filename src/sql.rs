@@ -62,6 +62,7 @@ pub enum Ty {
     Dec(u32),
     Time,
     Date,
+    Clock,
     Json,
     List,
     Point,
@@ -91,7 +92,8 @@ pub fn ident(s: &str) -> String {
 
 pub fn ty(f: &Field) -> Ty {
     match f.kind {
-        Kind::Text | Kind::Email | Kind::Url | Kind::Choice | Kind::Link => Ty::Text,
+        Kind::Text | Kind::Email | Kind::Url | Kind::Choice | Kind::Link | Kind::Uuid | Kind::Markdown => Ty::Text,
+        Kind::Time => Ty::Clock,
         Kind::Int => Ty::Int,
         Kind::Float => Ty::Float,
         Kind::Decimal => Ty::Dec(f.scale()),
@@ -118,7 +120,7 @@ fn cast(t: Ty) -> &'static str {
         Ty::Time => "::text::timestamptz",
         Ty::Date => "::text::date",
         Ty::Json | Ty::List => "::text::jsonb",
-        Ty::Text | Ty::Null => "::text",
+        Ty::Text | Ty::Clock | Ty::Null => "::text",
     }
 }
 
@@ -186,6 +188,7 @@ impl<'a> Compiler<'a, '_> {
             Expr::Text(s) => match hint {
                 Some(Ty::Time) => Ok((self.bind(value::norm_time(s)?.into(), Ty::Time), Ty::Time)),
                 Some(Ty::Date) => Ok((self.bind(value::norm_date(s)?.into(), Ty::Date), Ty::Date)),
+                Some(Ty::Clock) => Ok((self.bind(value::norm_clock(s)?.into(), Ty::Clock), Ty::Clock)),
                 Some(Ty::Dec(k)) => {
                     let n = unscaled(scaled(s, k)?, k);
                     Ok((self.bind(n.into(), Ty::Dec(k)), Ty::Dec(k)))
@@ -257,6 +260,9 @@ impl<'a> Compiler<'a, '_> {
                 Op::Ne => Ok((format!("({sql} is not null)"), Ty::Bool)),
                 _ => Err(format!("null cannot be used with {op}")),
             };
+        }
+        if op == Op::Add && ta == Ty::Text && tb == Ty::Text {
+            return Ok((format!("({sa} || {sb})"), Ty::Text));
         }
         if matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div) {
             let whole = ta == Ty::Int && tb == Ty::Int && op != Op::Div;
@@ -384,7 +390,7 @@ impl<'a> Compiler<'a, '_> {
                 return Err(format!("{table}.{name} {}", crate::records::CLOSED));
             }
             rest = &rest[1..];
-            let mut cols = self.base_columns(&base, name, &f, env.filter)?;
+            let mut cols = self.base_columns(&base, &table, name, &f, env.filter)?;
             if env.filter
                 && !self.bypass
                 && let Some(rule) = &f.read
@@ -411,14 +417,32 @@ impl<'a> Compiler<'a, '_> {
         unreachable!()
     }
 
-    fn base_columns(&mut self, base: &Base<'a>, name: &str, f: &Field, filter: bool) -> Res<Vec<String>> {
+    /// What a computed field holds.
+    pub fn computed(&mut self, src: &str, env: &Env<'a>, want: Ty) -> Res<String> {
+        let e = expr::parse(src).map_err(|e| e.to_string())?;
+        match self.expr(&e, env, Some(want))? {
+            (sql, t) if t == want => Ok(sql),
+            (sql, t @ (Ty::Int | Ty::Dec(_))) if want == Ty::Float => self.as_float(&sql, t),
+            (_, t) => Err(format!("this gives {t:?}, the field is {want:?}").to_lowercase()),
+        }
+    }
+
+    fn base_columns(&mut self, base: &Base<'a>, table: &str, name: &str, f: &Field, filter: bool) -> Res<Vec<String>> {
+        // A row that is not stored yet does not have it, and neither has `next` in a trigger before the change.
+        if let (Some(src), Base::Alias(_) | Base::Row(_)) = (&f.computed, base)
+            && !filter
+        {
+            let env = Env { table: table.into(), record: Some(base.clone()), next: None, filter: false };
+            return Ok(vec![self.computed(src, &env, ty(f))?]);
+        }
         let cols = columns(name, f);
         Ok(match base {
+            // SQLite allows no dots in the text of a computed column.
+            Base::Alias(a) if a.is_empty() => cols.iter().map(|c| ident(c)).collect(),
             Base::Alias(a) => cols.iter().map(|c| format!("{a}.{}", ident(c))).collect(),
             Base::Row(row) => {
                 let v = row.get(name).cloned().unwrap_or(Json::Null);
-                let loose = Field { required: false, min: None, max: None, choices: vec![], ..f.clone() };
-                let vals = value::encode(&loose, &v)?;
+                let vals = value::encode(&f.loose(), &v)?;
                 vals.into_iter().map(|v| self.bind(v, ty(f))).collect()
             }
             Base::Linked { table, id } if self.pg() && !filter && !matches!(self.auth, AuthSrc::Login) => {
@@ -469,8 +493,7 @@ impl<'a> Compiler<'a, '_> {
                     "role" if a.id.is_some() => a.role.clone().into(),
                     n => a.user.get(n).cloned().unwrap_or(Json::Null),
                 };
-                let loose = Field { required: false, ..Field { choices: vec![], ..f.clone() } };
-                let v = value::encode(&loose, &v)?.swap_remove(0);
+                let v = value::encode(&f.loose(), &v)?.swap_remove(0);
                 self.bind(v, t)
             }
         };
@@ -741,6 +764,13 @@ pub fn rule_problems(s: &Schema) -> Vec<Problem> {
         }
     }
     for (tn, t) in &s.tables {
+        for (n, f) in &t.fields {
+            for (what, src) in [("check", &f.check), ("computed", &f.computed)] {
+                if let Some(Err(problem)) = src.as_deref().map(|src| of_its_row(s, tn, n, f, src)) {
+                    out.push(Problem { at: format!("{tn}.{n}.{what}"), problem });
+                }
+            }
+        }
         let Some(f) = &t.options.expire else { continue };
         let mut c = Compiler {
             schema: s,
@@ -771,6 +801,95 @@ pub fn rule_problems(s: &Schema) -> Vec<Problem> {
         }
     }
     out
+}
+
+/// Checks and computed fields look at their own row only: a link would show what the caller may not read.
+fn of_its_row(s: &Schema, table: &str, name: &str, field: &Field, src: &str) -> Res<()> {
+    let e = expr::parse(src).map_err(|e| e.to_string())?;
+    let computed = field.computed.is_some();
+    let mut bad: Option<String> = None;
+    e.walk(&mut |e| {
+        let say = match e {
+            Expr::Path(p) if p[0] != "record" || p.len() < 2 => Some("only fields of `record` can stand here".into()),
+            Expr::Path(p) => s.tables[table].field(&p[1]).and_then(|f| {
+                let from = &p[1];
+                if f.kind == Kind::Link && p.len() > 2 {
+                    Some(format!("{from} leads to another record"))
+                } else if !computed {
+                    None
+                } else if f.computed.is_some() {
+                    Some(format!("{from} is computed too"))
+                } else if f.personal && !field.personal {
+                    Some(format!("{from} is personal, so this field must be too"))
+                } else if f.hidden && !field.hidden || f.read.is_some() && field.read.is_none() && !field.hidden {
+                    Some(format!("{from} is closed, so this field needs to be hidden or to have a read rule"))
+                } else {
+                    None
+                }
+            }),
+            Expr::Call(n, _) if n.starts_with("auth.") => Some("a row does not know who asks".into()),
+            Expr::Call(n, _) if computed && !["lower", "length", "contains", "starts_with"].contains(&n.as_str()) => {
+                Some(format!("{n} cannot be kept in a field"))
+            }
+            _ => None,
+        };
+        bad = bad.take().or(say);
+    });
+    if let Some(bad) = bad {
+        return Err(bad);
+    }
+    for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+        if computed {
+            let sql = kept(s, table, name, field, dialect)?;
+            // Postgres computes these by the settings of a session and keeps no such field.
+            if ["::timestamptz", "::date", "to_jsonb("].iter().any(|w| sql.contains(w)) {
+                return Err("times, dates and `in` with a list cannot be kept in a field".into());
+            }
+        } else {
+            row_compiler(s, dialect, &mut Vec::new()).parse_condition(src, &row_env(table, Base::Alias("t".into())))?;
+        }
+    }
+    Ok(())
+}
+
+fn row_env<'a>(table: &str, base: Base<'a>) -> Env<'a> {
+    Env { table: table.into(), record: Some(base), next: None, filter: false }
+}
+
+fn row_compiler<'a, 'p>(schema: &'a Schema, dialect: Dialect, params: &'p mut Vec<Val>) -> Compiler<'a, 'p> {
+    Compiler {
+        schema,
+        dialect,
+        auth: AuthSrc::Session,
+        params: Params::Bound(params),
+        bypass: true,
+        veil: false,
+        can: None,
+    }
+}
+
+/// The text of a computed column.
+pub fn kept(s: &Schema, table: &str, name: &str, f: &Field, dialect: Dialect) -> Res<String> {
+    let src = f.computed.as_deref().ok_or_else(|| format!("{name} is not computed"))?;
+    let mut none = Vec::new();
+    let mut c = row_compiler(s, dialect, &mut none);
+    c.params = Params::Inline;
+    c.computed(src, &row_env(table, Base::Alias(String::new())), ty(f))
+}
+
+/// The checks of these fields as one query on a row that is not stored: true or null for a field that passes.
+pub fn checks<'a>(
+    s: &'a Schema,
+    table: &str,
+    row: &'a Row,
+    fields: &[(&String, &str)],
+    dialect: Dialect,
+    params: &mut Vec<Val>,
+) -> Res<String> {
+    let mut c = row_compiler(s, dialect, params);
+    let env = row_env(table, Base::Row(row));
+    let each = fields.iter().map(|(_, src)| Ok(format!("({}) is not false", c.parse_condition(src, &env)?)));
+    Ok(format!("select {}", each.collect::<Res<Vec<_>>>()?.join(", ")))
 }
 
 /// A rule without a record.

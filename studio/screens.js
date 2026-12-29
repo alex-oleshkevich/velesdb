@@ -123,8 +123,8 @@ screens.overview = async () => {
 screens.advisor = async () => ({ title: 'Advisor', main: findings((await get('/admin/advisor')).data) });
 
 /* tables */
-const KINDS = ['text', 'email', 'url', 'int', 'float', 'decimal', 'bool', 'datetime', 'date', 'choice', 'choices', 'link', 'point', 'files', 'json'];
-const KICON = { text: 'text', email: 'at-sign', url: 'link', int: 'hash', float: 'hash', decimal: 'hash', bool: 'toggle-left', datetime: 'calendar', date: 'calendar', choice: 'list', choices: 'list', link: 'waypoints', point: 'map-pin', files: 'image', json: 'braces' };
+const KINDS = ['text', 'email', 'url', 'int', 'float', 'decimal', 'bool', 'datetime', 'date', 'time', 'choice', 'choices', 'link', 'point', 'files', 'json', 'markdown', 'uuid'];
+const KICON = { text: 'text', email: 'at-sign', url: 'link', int: 'hash', float: 'hash', decimal: 'hash', bool: 'toggle-left', datetime: 'calendar', date: 'calendar', choice: 'list', choices: 'list', link: 'waypoints', point: 'map-pin', files: 'image', json: 'braces', time: 'clock', markdown: 'scroll-text', uuid: 'fingerprint-pattern' };
 const newTable = () =>
     ask('New table', [{ name: 'name', label: 'Name', ph: 'visits' }], 'Create', async ({ name }) => {
         if (schema().tables[name]) throw { message: '', fields: { name: 'already exists' } };
@@ -166,6 +166,10 @@ const cell = (f, v, name, known) => {
             return v ? yes() : '';
         case 'datetime':
             return when(v);
+        case 'time':
+            return v.replace(/:00$/, '');
+        case 'uuid':
+            return mono(`${v.slice(0, 8)}…${v.slice(-4)}`);
         case 'point':
             return mono(`${v.coordinates[1].toFixed(4)}, ${v.coordinates[0].toFixed(4)}`);
         case 'choice':
@@ -185,6 +189,7 @@ const cell = (f, v, name, known) => {
     }
 };
 const HIDDEN = Symbol();
+const made = (f) => f.computed || f.auto;
 const seen = (f, v) => (closed(f) ? HIDDEN : v);
 const RIGHT = ['int', 'float', 'decimal'];
 const allFields = (t) => ({ id: { type: 'text' }, ...t.fields, created_at: { type: 'datetime' }, updated_at: { type: 'datetime' } });
@@ -203,6 +208,7 @@ const here = (t) => {
 const field = (n, f, v, known, files) => {
     const base = { name: n, label: n };
     if (v === HIDDEN) return { ...base, off: true };
+    if (made(f)) return { ...base, off: v === null || v === undefined ? 'null' : f.type === 'datetime' ? here(v).replace('T', ' ') : String(v) };
     if (f.type === 'bool') return f.required ? { ...base, type: 'bool', value: v } : { ...base, type: 'select', options: [['', ''], ['true', 'true'], ['false', 'false']], value: v ?? '' };
     if (f.type === 'choice') return { ...base, type: 'select', options: [...new Set([...(f.required ? [] : ['']), ...f.choices, v ?? f.choices[0]])], value: v };
     if (f.type === 'json') return { ...base, type: 'area', value: v === null || v === undefined ? '' : JSON.stringify(v, null, 2) };
@@ -211,6 +217,8 @@ const field = (n, f, v, known, files) => {
     if (f.type === 'link') return { ...base, value: v, to: f.to, about: known?.[f.to]?.(v), ph: f.to };
     if (f.type === 'datetime') return { ...base, type: 'datetime-local', step: 1, value: Number.isNaN(Date.parse(v)) ? '' : here(v) };
     if (f.type === 'point') return { ...base, value: v ? v.coordinates.toReversed().join(', ') : '', ph: 'latitude, longitude' };
+    if (f.type === 'markdown') return { ...base, type: 'area', rows: 10, value: v };
+    if (f.type === 'time') return { ...base, type: 'time', step: 1, value: v };
     if (f.type === 'text' && /\n|.{61}/.test(v || '')) return { ...base, type: 'area', value: v };
     return { ...base, type: f.type === 'date' ? 'date' : f.type === 'email' ? 'email' : 'text', value: v, };
 };
@@ -397,7 +405,7 @@ screens.data = async ([t, id], q) => {
             }).then((ok) => ok && draw()),
     };
     if (id === 'new') {
-        side = html`${sec('New record', ib('x', 'Close', { href: `#${base}${keep}` }))}${form(Object.entries(def.fields).map(([n, f]) => field(n, f, f.default)), 'Create')}`;
+        side = html`${sec('New record', ib('x', 'Close', { href: `#${base}${keep}` }))}${form(Object.entries(def.fields).filter(([, f]) => !made(f)).map(([n, f]) => field(n, f, f.default)), 'Create')}`;
         on.save = async (v) => {
             const r = await post(`/api/${enc(t)}`, values(def, v));
             toast('Created');
@@ -483,7 +491,8 @@ const toField = (v, old = {}) => {
     const f = { ...old, type: v.type };
     const set = (k, x) => (x === '' || x === null || x === undefined || x === false || (Array.isArray(x) && !x.length) ? delete f[k] : (f[k] = x));
     for (const k of ['required', 'unique', 'hidden', 'personal']) set(k, v[k]);
-    for (const k of ['note', 'read', 'write']) set(k, v[k]?.trim());
+    for (const k of ['note', 'read', 'write', 'pattern', 'check', 'computed']) set(k, v[k]?.trim());
+    set('auto', ['create', 'update'].includes(v.fill) ? v.fill : '');
     for (const k of ['min', 'max']) set(k, v[k] === '' || v[k] === undefined ? '' : Number(v[k]));
     set('scale', v.type === 'decimal' && v.scale !== '' ? Number(v.scale ?? 2) : '');
     set('choices', ['choice', 'choices'].includes(v.type) ? (v.choices || '').split(',').map((x) => x.trim()).filter(Boolean) : []);
@@ -518,7 +527,7 @@ screens.fields = async ([t, n]) => {
                     if (n !== 'new' && name !== n) for (const i of s.tables[t].indexes || []) i.fields = i.fields.map((x) => (x === n ? name : x));
                 },
                 n !== 'new' && name !== n ? { table: t, from: n, to: name } : null,
-                { [`${t}.${name}.default`]: 'default', [`${t}.${name}`]: /^[a-z][a-z0-9_]{0,27}$/.test(name) ? 'type' : 'name', [`${t}.${name}.read`]: 'read', [`${t}.${name}.write`]: 'write' },
+                { [`${t}.${name}.default`]: 'default', [`${t}.${name}`]: /^[a-z][a-z0-9_]{0,27}$/.test(name) ? 'type' : 'name', [`${t}.${name}.read`]: 'read', [`${t}.${name}.write`]: 'write', [`${t}.${name}.pattern`]: 'pattern', [`${t}.${name}.check`]: 'check', [`${t}.${name}.computed`]: 'computed' },
             );
             go(base);
         },
@@ -551,22 +560,31 @@ screens.fields = async ([t, n]) => {
             }).then((ok) => ok && draw()),
         dropIndex: async (el) => (await edit((s) => s.tables[t].indexes.splice(el.dataset.v, 1)), draw()),
     };
-    const lim = ['text', 'int', 'float', 'decimal', 'choices', 'files'].includes(kind);
+    const lim = ['text', 'markdown', 'int', 'float', 'decimal', 'choices', 'files'].includes(kind);
+    const fills = [['', 'Sent by the caller'], ...(['text', 'int', 'float', 'decimal', 'bool'].includes(kind) ? [['computed', 'Computed']] : []), ...(['datetime', 'uuid'].includes(kind) ? [['create', 'Set on create']] : []), ...(kind === 'datetime' ? [['update', 'Set on every change']] : [])];
+    const fill = fills.some(([k]) => k === was('fill')) ? was('fill') : f && (f.computed ? 'computed' : f.auto) || '';
+    const own = !fill;
+    // The choice changes which inputs there are.
+    const again = (name, label, options, value) => html`<label class="field"><span>${label}</span><span class="in"><select name="${name}" data-change="kind">${options.map(([k, l]) => html`<option value="${k}" ${k === value ? html`selected` : ''}>${l}</option>`)}</select></span><span class="bad" data-bad="${name}"></span></label>`;
     const side = n && f && html`${sec(n === 'new' ? 'New field' : n, ib('x', 'Close', { href: `#${base}` }))}${editor(
         [
             { name: 'name', label: 'Name', value: was('name', n === 'new' ? '' : n) },
-            html`<label class="field"><span>Type</span><span class="in"><select name="type" data-change="kind">${KINDS.map((k) => html`<option ${k === kind ? html`selected` : ''}>${k}</option>`)}</select></span><span class="bad" data-bad="type"></span></label>`,
+            again('type', 'Type', KINDS.map((k) => [k, k]), kind),
             ...(kind === 'link' ? [{ name: 'to', label: 'Table', type: 'select', options: Object.keys(schema().tables), value: was('to', f.to) }, { name: 'on_delete', label: 'When it is deleted', type: 'select', options: [['block', 'Refuse'], ['clear', 'Clear the link'], ['cascade', 'Delete this record too']], value: was('on_delete', f.on_delete) }] : []),
             ...(['choice', 'choices'].includes(kind) ? [{ name: 'choices', label: 'Values', value: was('choices', f.choices?.join(', ')), ph: 'open, done' }] : []),
             ...(kind === 'decimal' ? [{ name: 'scale', label: 'Digits after the point', type: 'number', value: was('scale', f.scale ?? 2) }] : []),
-            ...(lim ? [{ name: 'min', label: 'Min', type: 'number', step: 'any', value: was('min', f.min) }, { name: 'max', label: 'Max', type: 'number', step: 'any', value: was('max', f.max) }] : []),
-            ...(['point', 'files', 'link'].includes(kind) ? [] : [{ name: 'default', label: 'Default', value: was('default', f.default === undefined ? '' : Array.isArray(f.default) ? f.default.join(', ') : typeof f.default === 'object' ? JSON.stringify(f.default) : String(f.default)) }]),
-            { name: 'required', label: 'Required', type: 'bool', value: was('required', f.required) },
+            ...(fills.length > 1 ? [again('fill', 'Value', fills, fill)] : []),
+            ...(fill === 'computed' ? [{ name: 'computed', label: 'Expression', value: was('computed', f.computed), ph: 'record.price * record.count' }] : []),
+            ...(lim && own ? [{ name: 'min', label: 'Min', type: 'number', step: 'any', value: was('min', f.min) }, { name: 'max', label: 'Max', type: 'number', step: 'any', value: was('max', f.max) }] : []),
+            ...(!own || ['point', 'files', 'link'].includes(kind) ? [] : [{ name: 'default', label: 'Default', value: was('default', f.default === undefined ? '' : Array.isArray(f.default) ? f.default.join(', ') : typeof f.default === 'object' ? JSON.stringify(f.default) : String(f.default)) }]),
+            ...(own && ['text', 'markdown', 'email', 'url'].includes(kind) ? [{ name: 'pattern', label: 'Pattern', value: was('pattern', f.pattern), ph: '[A-Z]{2}\\d+' }] : []),
+            ...(own ? [{ name: 'check', label: 'Check', value: was('check', f.check), ph: 'record.ends_at > record.starts_at' }] : []),
+            ...(fill === 'computed' ? [] : [{ name: 'required', label: 'Required', type: 'bool', value: was('required', f.required) }]),
             ...(['json', 'choices', 'point', 'files'].includes(kind) ? [] : [{ name: 'unique', label: 'Unique', type: 'bool', value: was('unique', f.unique) }]),
             { name: 'hidden', label: 'Hidden', type: 'bool', value: was('hidden', f.hidden) },
             { name: 'personal', label: 'Personal data', type: 'bool', value: was('personal', f.personal) },
             { name: 'read', label: 'Read rule', value: was('read', f.read), ph: 'auth.role == "admin"' },
-            { name: 'write', label: 'Write rule', value: was('write', f.write), ph: 'auth.role == "admin"' },
+            ...(own ? [{ name: 'write', label: 'Write rule', value: was('write', f.write), ph: 'auth.role == "admin"' }] : []),
             { name: 'note', label: 'Description', value: was('note', f.note) },
         ],
         'Save',
@@ -579,7 +597,7 @@ screens.fields = async ([t, n]) => {
             [
                 { h: 'Name', m: 't', v: ([k, x]) => html`${icon(KICON[x.type])} ${k} ${state(t, k)}` },
                 { h: 'Type', m: 's', v: ([, x]) => (x.to ? html`${x.type} <span class="faint">${x.to}</span>` : x.type) },
-                { h: 'Default', v: ([, x]) => x.default !== undefined && mono(JSON.stringify(x.default)) },
+                { h: 'Default', v: ([, x]) => (x.computed ? mono(`= ${x.computed}`) : x.auto ? `on ${x.auto}` : x.default !== undefined && mono(JSON.stringify(x.default))) },
                 { h: 'Options', m: 'e', v: ([, x]) => ['required', 'unique', 'hidden', 'personal'].filter((k) => x[k]).map((k) => tag(k)) },
                 { h: 'Read', v: ([, x]) => x.read && mono(x.read) },
                 { h: 'Write', v: ([, x]) => x.write && mono(x.write) },

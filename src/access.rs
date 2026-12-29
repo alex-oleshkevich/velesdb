@@ -160,7 +160,9 @@ pub async fn probe(scope: &Scope<'_>) -> Result<Vec<Json>> {
     let mut out = Vec::new();
     for (tn, t) in &scope.schema.tables {
         let open = |n: &str| {
-            t.fields.get(n).is_some_and(|f| !f.hidden && f.write.is_none() && f.kind != crate::schema::Kind::Files)
+            t.fields.get(n).is_some_and(|f| {
+                !f.hidden && !f.made_here() && f.write.is_none() && f.kind != crate::schema::Kind::Files
+            })
         };
         let filled = |r: &Row| -> Row {
             r.iter().filter(|(n, v)| open(n) && !v.is_null()).map(|(n, v)| (n.clone(), v.clone())).collect()
@@ -206,6 +208,24 @@ pub fn unveils(old: &Schema, new: &Schema) -> Option<String> {
             let indexed = now.indexes.iter().any(|i| i.fields.contains(n) && !t.indexes.contains(i));
             if indexed || now.fields.get(n).is_some_and(|x| plain(x) != plain(f)) {
                 return Some(format!("{tn}.{n}"));
+            }
+        }
+    }
+    // Whoever writes a row learns from a check of one field about another.
+    let asks = |s: &Schema, tn: &str, n: &str| {
+        let fields = &s.tables.get(tn)?.fields;
+        let src = fields.get(n)?.check.clone()?;
+        let personal =
+            |s: &Schema, x: &String| s.tables.get(tn).and_then(|t| t.fields.get(x)).is_some_and(|f| f.personal);
+        let mut reads = expr::parse(&src).ok()?.reads();
+        reads.retain(|x| personal(old, x) || personal(new, x));
+        (!reads.is_empty()).then_some((src, reads))
+    };
+    for (tn, t) in &new.tables {
+        for n in t.fields.keys() {
+            let now = asks(new, tn, n);
+            if now.is_some() && now != asks(old, tn, n) {
+                return Some(format!("{tn}.{n}.check"));
             }
         }
     }

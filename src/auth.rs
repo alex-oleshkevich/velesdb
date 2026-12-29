@@ -153,7 +153,11 @@ pub fn may_join(app: &App, email: &str) -> Result<()> {
 }
 
 /// Adds a person. `fields` may hold own fields of `users`, but none that rules trust.
-pub async fn add_user(app: &App, mut fields: Row, password: Option<String>, trusted: bool) -> Result<String> {
+pub async fn add_user(app: &App, fields: Row, password: Option<String>, trusted: bool) -> Result<String> {
+    new_user(app, fields, password, trusted, true).await
+}
+
+async fn new_user(app: &App, mut fields: Row, password: Option<String>, trusted: bool, keep: bool) -> Result<String> {
     let schema = app.schema();
     if !trusted {
         for f in schema.trusted_user_fields().iter().filter(|f| *f != "email") {
@@ -188,8 +192,10 @@ pub async fn add_user(app: &App, mut fields: Row, password: Option<String>, trus
     let row = scope.create_in(&mut tx, USERS, &fields).await?;
     let id = row["id"].as_str().unwrap_or_default().to_string();
     tx.query("update _accounts set password = $1 where user_id = $2", &[hash.into(), id.clone().into()]).await?;
-    tx.commit().await?;
-    app.written.notify_waiters();
+    if keep {
+        tx.commit().await?;
+        app.written.notify_waiters();
+    }
     Ok(id)
 }
 
@@ -204,9 +210,13 @@ pub async fn sign_up(app: &Arc<App>, mut fields: Row, c: &Client) -> Result<Entr
     fields.insert("email".into(), email.clone().into());
     let sent = || Error::new(axum::http::StatusCode::ACCEPTED, "verify", "a letter to confirm the address is sent");
     let quiet = app.settings().verify_email;
+    let mut like = fields.clone();
     let id = match add_user(app, fields, Some(password), false).await {
         // The answer must not tell a stranger that the address is known; its owner gets a way in instead.
         Err(e) if quiet && e.status == axum::http::StatusCode::CONFLICT && e.fields.contains_key("email") => {
+            // Whatever else is wrong is said as it would be to a new address.
+            like.insert("email".into(), format!("{}{email}", &crypto::sha(&email)[..8]).into());
+            new_user(app, like, None, false, false).await?;
             let known = user_by_email(app, &email).await?;
             if known.is_some() && app.limit(format!("letter {email}"), 15.0, 3_600_000.0).is_ok() {
                 later(app, "reset", known, email, 30 * MINUTE);

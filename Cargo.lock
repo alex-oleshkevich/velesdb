@@ -2970,6 +2970,7 @@ dependencies = [
  "jiff",
  "minijinja",
  "p256",
+ "regex-automata",
  "reqwest",
  "rusqlite",
  "rustls",
