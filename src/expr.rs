@@ -285,6 +285,20 @@ impl Expr {
         }
     }
 
+    /// Names of the fields of `record` it reads.
+    pub fn reads(&self) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        self.walk(&mut |e| {
+            if let Expr::Path(p) = e
+                && let [root, name, ..] = p.as_slice()
+                && root == "record"
+            {
+                out.insert(name.clone());
+            }
+        });
+        out
+    }
+
     /// The strongest condition without `root` that is true whenever `self` can be true.
     pub fn without(&self, root: &str) -> Expr {
         self.loosen(root, true)

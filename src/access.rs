@@ -212,18 +212,19 @@ pub fn unveils(old: &Schema, new: &Schema) -> Option<String> {
         }
     }
     // Whoever writes a row learns from a check of one field about another.
+    let asks = |s: &Schema, tn: &str, n: &str| {
+        let fields = &s.tables.get(tn)?.fields;
+        let src = fields.get(n)?.check.clone()?;
+        let personal =
+            |s: &Schema, x: &String| s.tables.get(tn).and_then(|t| t.fields.get(x)).is_some_and(|f| f.personal);
+        let mut reads = expr::parse(&src).ok()?.reads();
+        reads.retain(|x| personal(old, x) || personal(new, x));
+        (!reads.is_empty()).then_some((src, reads))
+    };
     for (tn, t) in &new.tables {
-        let Some(old) = old.tables.get(tn) else { continue };
-        for (n, f) in &t.fields {
-            let (Some(src), was) = (&f.check, old.fields.get(n).and_then(|f| f.check.as_ref())) else { continue };
-            let mut asks = false;
-            if let Ok(e) = expr::parse(src) {
-                e.walk(&mut |e| {
-                    let of = |p: &Vec<String>| p.get(1).and_then(|n| old.fields.get(n)).is_some_and(|f| f.personal);
-                    asks |= matches!(e, Expr::Path(p) if of(p));
-                });
-            }
-            if asks && was != Some(src) {
+        for n in t.fields.keys() {
+            let now = asks(new, tn, n);
+            if now.is_some() && now != asks(old, tn, n) {
                 return Some(format!("{tn}.{n}.check"));
             }
         }

@@ -1941,10 +1941,11 @@ async fn import(State(app): St, c: Caller, Path(t): Path<String>, Body2(i): Body
         let mut r = r.clone();
         r.retain(|n, _| !made(n));
         tx.batch("savepoint row_").await?;
-        let done = match r.get("id").and_then(Value::as_str) {
-            Some(id) if scope.get_in(&mut tx, &t, id, Some("id")).await?.is_some() => {
+        let id = r.get("id").and_then(Value::as_str).map(str::to_string);
+        let done = match id {
+            Some(id) if scope.get_in(&mut tx, &t, &id, Some("id")).await?.is_some() => {
                 r.retain(|k, _| !crate::schema::SYSTEM_FIELDS.contains(&k.as_str()));
-                scope.update_in(&mut tx, &t, id, &r, None).await
+                scope.update_in(&mut tx, &t, &id, &r, None).await
             }
             _ => scope.create_in(&mut tx, &t, &r).await,
         };

@@ -344,6 +344,11 @@ impl Schema {
             t.fields.values().flat_map(|f| [&f.read, &f.write]).flatten().for_each(|r| scan(r));
         }
         self.channels.values().flat_map(|c| [&c.listen, &c.say]).flatten().for_each(|r| scan(r));
+        // Whoever writes the source of a computed field writes the field.
+        let users = self.tables.get(USERS);
+        let from = |n: &String| users?.fields.get(n)?.computed.as_ref().and_then(|c| expr::parse(c).ok());
+        let sources: Vec<String> = out.iter().filter_map(from).flat_map(|e| e.reads()).collect();
+        out.extend(sources);
         out
     }
 

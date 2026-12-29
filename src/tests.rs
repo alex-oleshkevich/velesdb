@@ -2707,7 +2707,11 @@ both!(fields_check_and_fill_themselves, s, {
     assert!(v["touched"].is_string());
     let late = s.send("PATCH", &path, As::Token(&token), Some(json!({ "opens": "18:00" }))).await;
     assert_eq!((late.0, &late.1["error"]["fields"]["ends"]), (422, &json!("is not valid here")), "{}", late.1);
-    assert_eq!(s.send("PATCH", &path, As::Token(&token), Some(json!({ "hours": 400 }))).await.0, 403, "next.total");
+    assert_eq!(
+        s.send("PATCH", &path, As::Token(&token), Some(json!({ "hours": 400, "ends": "00:00" }))).await.0,
+        403,
+        "the rule answers before the check"
+    );
     for f in [
         "total > 41 && total < 43",
         "opens == '09:30'",
@@ -2743,7 +2747,16 @@ both!(fields_check_and_fill_themselves, s, {
     n.tables.get_mut("visits").unwrap().fields["label"].computed = Some("record.title".into());
     assert!(s.send("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await.0 >= 400);
 
-    let mut n = (*s.app.schema()).clone();
-    n.tables["users"].fields["company"].check = Some("record.email == 'a@x.de'".into());
-    assert_eq!(crate::access::unveils(&s.app.schema(), &n).as_deref(), Some("users.company.check"));
+    let was = (*s.app.schema()).clone();
+    let mut n = was.clone();
+    let f = &mut n.tables.get_mut("users").unwrap().fields;
+    let level = json!({ "type": "text", "computed": "lower(record.company)" });
+    f.insert("level".into(), serde_json::from_value(level).unwrap());
+    f["company"].check = Some("record.email != 'a@x.de'".into());
+    assert_eq!(crate::access::unveils(&was, &n).as_deref(), Some("users.company.check"));
+    let r = &mut n.tables.get_mut("customers").unwrap().rules;
+    (r.read, r.create) = (Some("auth.level == 'top'".into()), None);
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n, "reason": "test" }))).await;
+    let (st, v) = s.send("PATCH", "/auth/me", As::Token(&token), Some(json!({ "company": "TOP" }))).await;
+    assert!(st >= 400 && v["error"]["fields"]["company"].is_string(), "the source of a trusted field: {st} {v}");
 });

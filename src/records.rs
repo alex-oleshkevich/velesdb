@@ -734,32 +734,13 @@ impl<'a> Scope<'a> {
         Ok(out)
     }
 
-    /// Fields the server fills, and the checks of the row it gives.
-    async fn finish(&self, tx: &mut Tx, table: &str, row: &mut Row, old: Option<&Row>, now: &str) -> Result<()> {
+    /// Called after the change is written: a caller the rules refuse learns nothing from a check.
+    async fn hold_checks(&self, tx: &mut Tx, table: &str, row: &Row, old: Option<&Row>) -> Result<()> {
         let t = self.table(table)?;
-        for (n, f) in &t.fields {
-            let v = match f.auto {
-                Some(crate::schema::Auto::Create) if old.is_some() => continue,
-                Some(_) if f.kind == Kind::Uuid => uuid::Uuid::now_v7().to_string(),
-                Some(_) => now.to_string(),
-                None => continue,
-            };
-            row.insert(n.clone(), v.into());
-        }
         let whole: Row = old.cloned().into_iter().flatten().chain(row.clone()).collect();
+        let touched = |n: &String| row.contains_key(n) || t.fields.get(n).is_some_and(|f| f.computed.is_some());
         // What the caller did not touch may be older than the check.
-        let asks = |src: &str| {
-            let mut asks = old.is_none();
-            if let Ok(e) = expr::parse(src) {
-                e.walk(&mut |e| {
-                    let Expr::Path(p) = e else { return };
-                    asks |= p
-                        .get(1)
-                        .is_none_or(|n| row.contains_key(n) || t.fields.get(n).is_some_and(|f| f.computed.is_some()));
-                });
-            }
-            asks
-        };
+        let asks = |src: &str| old.is_none() || expr::parse(src).is_ok_and(|e| e.reads().iter().any(touched));
         let list: Vec<(&String, &str)> =
             t.fields.iter().filter_map(|(n, f)| Some((n, f.check.as_deref()?))).filter(|c| asks(c.1)).collect();
         if list.is_empty() {
@@ -774,6 +755,18 @@ impl<'a> Scope<'a> {
             |src: &str| if self.person.is_some() { "is not valid here".into() } else { format!("must hold: {src}") };
         let errors: IndexMap<String, String> = failed.map(|((n, src), _)| ((*n).clone(), why(src))).collect();
         if errors.is_empty() { Ok(()) } else { Err(Error::invalid(errors)) }
+    }
+
+    fn fill(t: &Table, row: &mut Row, fresh: bool, now: &str) {
+        for (n, f) in &t.fields {
+            let v = match f.auto {
+                Some(crate::schema::Auto::Create) if !fresh => continue,
+                Some(_) if f.kind == Kind::Uuid => uuid::Uuid::now_v7().to_string(),
+                Some(_) => now.to_string(),
+                None => continue,
+            };
+            row.insert(n.clone(), v.into());
+        }
     }
 
     pub async fn create_in(&self, tx: &mut Tx, table: &str, body: &Row) -> Result<Row> {
@@ -793,7 +786,7 @@ impl<'a> Scope<'a> {
         row.insert("id".into(), id.clone().into());
         row.insert("created_at".into(), now.clone().into());
         row.insert("updated_at".into(), now.clone().into());
-        self.finish(tx, table, &mut row, None, &now).await?;
+        Self::fill(t, &mut row, true, &now);
         if self.person.is_some() && self.db.dialect() == Dialect::Sqlite {
             let rule = t.rules.create.as_deref().unwrap_or("false");
             if !self.holds(tx, table, rule, None, &row).await? {
@@ -804,6 +797,7 @@ impl<'a> Scope<'a> {
         let (cols, vals): (Vec<_>, Vec<_>) = self.stored(table, &row, &mut params)?.into_iter().unzip();
         let sql = format!("insert into {} ({}) values ({})", ident(table), cols.join(", "), vals.join(", "));
         tx.query(&sql, &params).await?;
+        self.hold_checks(tx, table, &row, None).await?;
         if table == USERS {
             tx.query(
                 "insert into _accounts (user_id, created_at) values ($1, $2)",
@@ -882,7 +876,7 @@ impl<'a> Scope<'a> {
         }
         let now = iso(now_ms());
         row.insert("updated_at".into(), now.clone().into());
-        self.finish(tx, table, &mut row, Some(&old), &now).await?;
+        Self::fill(t, &mut row, false, &now);
         if self.person.is_some() && self.db.dialect() == Dialect::Sqlite {
             let new: Row = old.clone().into_iter().chain(row.clone()).collect();
             let rule = t.rules.update.as_deref().unwrap_or("false");
@@ -904,6 +898,7 @@ impl<'a> Scope<'a> {
         if tx.query(&sql, &params).await?.is_empty() {
             return Err(Error::forbidden("the update rule does not allow this"));
         }
+        self.hold_checks(tx, table, &row, Some(&old)).await?;
         self.own_files(tx, table, id, &row).await?;
         crate::files::claim(tx, t, table, id, &row, self.person).await?;
         if moved {
