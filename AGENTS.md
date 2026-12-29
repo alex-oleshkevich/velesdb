@@ -29,7 +29,7 @@ Load `karpathy-guidelines` before you change code, and also:
 
 ## Tracker
 
-Denrei, project `VEL`, app `velesdb` (the MCP server `denrei`, `https://denrei.dev/mcp/VEL`). Every epic, task, plan and decision lives there, not in markdown lists. A new finding becomes an issue with acceptance criteria.
+Denrei, project `VEL`, app `velesdb` (the MCP server `denrei`, `https://denrei.dev/mcp/VEL`). Every epic, task, plan and decision lives there, not in markdown lists. A finding or leftover is fixed in the issue and pull request at hand, with an added acceptance criterion at most; a new issue only when the user asks for it or approved a plan that lists it.
 
 ## Work
 
