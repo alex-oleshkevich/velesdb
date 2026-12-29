@@ -28,7 +28,7 @@ The rights of the studio team need the header `x-velesdb-admin: 1`. Without it a
 | `POST /auth/link`, `/auth/link/confirm` | a letter; then `{"token"}` or `{"email","code"}` |
 | `POST /auth/reset`, `/auth/reset/confirm` | a letter; then the same with `password` |
 | `POST /auth/verify` | `{"token"}` confirms the address; without a token sends the letter again |
-| `GET`, `PATCH`, `DELETE /auth/me` | the own account; deleting it needs a fresh proof from `POST /auth/sudo` |
+| `GET`, `PATCH`, `DELETE /auth/me` | the own account; the rules of `users` say what a person may change, deleting needs a fresh proof from `POST /auth/sudo` |
 
 A new address set by an administrator ends every way into the account: password, passkeys, authenticator, linked providers and sessions. The person comes in by a letter to that address. It stays as it was with `"verified": true` in the same request, and for an owner who changes their own address.
 

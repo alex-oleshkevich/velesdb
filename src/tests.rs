@@ -298,7 +298,13 @@ both!(linked_rules, s, {
     let (_, b) = s.person("bob", "user", "red").await;
     let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "assignee": anna }))).await;
     let photo = json!({ "visit": v["id"], "caption": "roof" });
-    assert_eq!(s.send("POST", "/api/photos", As::Token(&b), Some(photo.clone())).await.0, 403);
+    assert_eq!(
+        s.send("POST", "/api/photos", As::Token(&b), Some(photo.clone())).await.0,
+        409,
+        "bob sees no such visit"
+    );
+    let (_, d) = s.person("dora", "dispatcher", "red").await;
+    assert_eq!(s.send("POST", "/api/photos", As::Token(&d), Some(photo.clone())).await.0, 403);
     s.ok("POST", "/api/photos", As::Token(&a), Some(photo)).await;
     assert_eq!(s.get("photos", &[], As::Token(&a)).await.1["data"].as_array().unwrap().len(), 1);
     assert_eq!(s.get("photos", &[], As::Token(&b)).await.1["data"].as_array().unwrap().len(), 0);
@@ -1739,7 +1745,7 @@ both!(a_deleted_person_leaves_nothing_behind, s, {
     s.http.post(format!("{}/files", s.url)).bearer_auth(&t).multipart(f).send().await.unwrap();
     s.ok("POST", "/auth/link", As::Visitor, Some(json!({ "email": "zoe@x.de" }))).await;
     s.letter("zoe@x.de", "link").await;
-    s.ok("PATCH", "/auth/me", As::Token(&t), Some(json!({ "name": "Zoe Zebra" }))).await;
+    s.ok("PATCH", &format!("/api/users/{id}"), As::Admin, Some(json!({ "name": "Zoe Zebra" }))).await;
     s.ok("DELETE", "/auth/me", As::Token(&t), None).await;
     let clean = "update _jobs set run_at = 0 where kind = 'forget'";
     s.app.db.admin(clean, &[]).await.unwrap();
