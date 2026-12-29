@@ -1662,6 +1662,12 @@ both!(a_new_address_ends_every_way_in, s, {
     let v = s.ok("POST", "/auth/link/confirm", As::Visitor, Some(b)).await;
     assert!(v["token"].is_string(), "the factor of Eve asks nothing of Ann: {v}");
 
+    let (bob, b) = s.person("bob", "user", "red").await;
+    s.ok("PUT", &format!("/admin/team/{bob}"), As::Admin, Some(json!({ "role": "owner" }))).await;
+    turn_totp_on(&s, &b).await;
+    s.ok("PATCH", &format!("/api/users/{bob}"), As::Admin, Some(json!({ "email": "carl@x.de" }))).await;
+    assert_eq!(s.count(&left.replace(&id, &bob)).await, 0, "the same for people of the studio");
+
     let owner = s.ok("GET", "/auth/me", As::Admin, None).await["user"]["id"].as_str().unwrap().to_string();
     s.ok("PATCH", &format!("/admin/people/{owner}"), As::Admin, Some(json!({ "email": "new@x.de" }))).await;
     assert_eq!(
