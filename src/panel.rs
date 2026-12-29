@@ -78,7 +78,6 @@ impl Host {
             .args(before)
             .args(args)
             .current_dir(dir)
-            .env("NO_COLOR", "1")
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
             .output();
@@ -133,7 +132,15 @@ impl Host {
     }
 }
 
+/// `uc` colours its output even without a terminal, and `NO_COLOR` does not stop it.
+fn bare(text: &str) -> String {
+    let mut parts = text.split('\u{1b}');
+    let first = parts.next().unwrap_or_default().to_string();
+    parts.fold(first, |t, p| t + p.trim_start_matches(|c: char| !c.is_ascii_alphabetic()).get(1..).unwrap_or(""))
+}
+
 fn tail(text: &str) -> String {
+    let text = bare(text);
     let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect();
     lines[lines.len().saturating_sub(12)..].join("\n")
 }
@@ -975,6 +982,11 @@ mod tests {
         let n = New { database_url: "postgres://a:p$x\"\n  evil: 1@db/x".into(), ..New::default() };
         let t = compose(&instance(Some(1), "Existing Postgres"), "", "velesdb:1", "{}", &n);
         assert!(t.contains(r#"VELESDB_DATABASE: "postgres://a:p$$x\"\n  evil: 1@db/x""#), "{t}");
+    }
+
+    #[test]
+    fn an_error_has_no_colours() {
+        assert_eq!(tail("\u{1b}[2mContainer \u{1b}[ma-1\u{1b}[1;38;5;152m on b\u{1b}[m\n\n"), "Container a-1 on b");
     }
 
     #[test]
