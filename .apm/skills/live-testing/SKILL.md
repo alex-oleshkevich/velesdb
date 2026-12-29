@@ -25,7 +25,7 @@ cp target/debug/velesdb $SCRATCH/ && cd $SCRATCH && ./velesdb init
 
 ## In the browser
 
-`agent-browser --session <task>`. Follow the skill `dogfood` for a full pass, and add findings to `dogfood-output/report.md`.
+`agent-browser --session <task>`. Follow the skill `dogfood` for a full pass, write the evidence to `dogfood-output/report.md`, and file each open finding in Denrei, project `VEL`.
 
 ## Try more than the happy path
 

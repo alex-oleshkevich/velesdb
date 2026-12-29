@@ -519,7 +519,7 @@ deployments:
   owners:
   - .
   active_owner: .
-  content_hash: sha256:860fd0d5e139f5c3cce5dd59cdbbafc042740a2ba92af332d9af3a8a9eb0fb16
+  content_hash: sha256:0e61512f395a05c71ba95967927c45acafe6c5476ca61bf9ef98f58df5c87b31
 - kind: project-relative
   target: agent-skills
   value: .agents/skills/rust-best-practices
@@ -1122,7 +1122,7 @@ deployments:
   owners:
   - .
   active_owner: .
-  content_hash: sha256:860fd0d5e139f5c3cce5dd59cdbbafc042740a2ba92af332d9af3a8a9eb0fb16
+  content_hash: sha256:0e61512f395a05c71ba95967927c45acafe6c5476ca61bf9ef98f58df5c87b31
 - kind: project-relative
   target: claude
   value: .claude/skills/rust-best-practices
@@ -1596,12 +1596,12 @@ local_deployed_files:
 - .claude/skills/work-in-team/SKILL.md
 local_deployed_file_hashes:
   .agents/skills/data-isolation/SKILL.md: sha256:7bd19ab1e70009e58ad87bbf535ff6fbd13f0c586362ca52c1f115a824a92be2
-  .agents/skills/live-testing/SKILL.md: sha256:860fd0d5e139f5c3cce5dd59cdbbafc042740a2ba92af332d9af3a8a9eb0fb16
+  .agents/skills/live-testing/SKILL.md: sha256:0e61512f395a05c71ba95967927c45acafe6c5476ca61bf9ef98f58df5c87b31
   .agents/skills/studio-ui/SKILL.md: sha256:3e27378e9a361721398a6524bae209a81e2211821c4596b0265ad5a752acc75c
   .agents/skills/testing/SKILL.md: sha256:d651f241752e04b89ef9cd089595458d876ae44fcde9f3a6569d644af9357dfa
   .agents/skills/work-in-team/SKILL.md: sha256:220822e756c3e273a0b89b994bbc4feb62e89f2bb8ce5ae680a6347c14ce2b84
   .claude/skills/data-isolation/SKILL.md: sha256:7bd19ab1e70009e58ad87bbf535ff6fbd13f0c586362ca52c1f115a824a92be2
-  .claude/skills/live-testing/SKILL.md: sha256:860fd0d5e139f5c3cce5dd59cdbbafc042740a2ba92af332d9af3a8a9eb0fb16
+  .claude/skills/live-testing/SKILL.md: sha256:0e61512f395a05c71ba95967927c45acafe6c5476ca61bf9ef98f58df5c87b31
   .claude/skills/studio-ui/SKILL.md: sha256:3e27378e9a361721398a6524bae209a81e2211821c4596b0265ad5a752acc75c
   .claude/skills/testing/SKILL.md: sha256:d651f241752e04b89ef9cd089595458d876ae44fcde9f3a6569d644af9357dfa
   .claude/skills/work-in-team/SKILL.md: sha256:220822e756c3e273a0b89b994bbc4feb62e89f2bb8ce5ae680a6347c14ce2b84
