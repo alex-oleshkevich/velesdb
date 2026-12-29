@@ -27,7 +27,7 @@ velesdb-panel serve --hosts docker,prod \
   --instances 'https://{name}.apps.example.com'           ещё и кластер Uncloud из `uc ctx ls`
 ```
 
-В самом кластере Uncloud панель запускает [deploy/panel.yaml](deploy/panel.yaml), её образ собирает `docker build --target panel`. Нужны `docker` или `uc` в `PATH` и образ сервера: `ghcr.io/alex-oleshkevich/velesdb`, свой собирает `just image`. Файлы лежат в `panel/instances/<имя>/compose.yaml`. Их можно править: Restart применит изменения.
+В самом кластере Uncloud панель запускает [deploy/panel.yaml](deploy/panel.yaml), её образ: `ghcr.io/alex-oleshkevich/velesdb-panel`. Нужны `docker` или `uc` в `PATH` и образ сервера: `ghcr.io/alex-oleshkevich/velesdb`, свой собирает `just image`. Файлы лежат в `panel/instances/<имя>/compose.yaml`. Их можно править: Restart применит изменения.
 
 - [Что построено и чего нет](docs/status.md)
 - [План](docs/plan.md), [все функции](docs/features.md), [сравнение с Supabase](docs/compare-supabase.md)
@@ -39,6 +39,7 @@ velesdb-panel serve --hosts docker,prod \
 
 ```
 gh attestation verify velesdb-*.tar.gz --repo alex-oleshkevich/velesdb
+gh attestation verify oci://ghcr.io/alex-oleshkevich/velesdb:0.1.0 --repo alex-oleshkevich/velesdb
 ```
 
 ## Разработка

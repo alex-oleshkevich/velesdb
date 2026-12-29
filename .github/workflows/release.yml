@@ -58,6 +58,11 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
+    env:
+      SERVER: ghcr.io/${{ github.repository }}
+      PANEL: ghcr.io/${{ github.repository }}-panel
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,17 +72,34 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Build and push
+        id: push
         env:
           GH_TOKEN: ${{ github.token }}
-          IMAGE: ghcr.io/${{ github.repository }}:${{ github.ref_name }}
         run: |
           for a in amd64:x86_64 arm64:aarch64; do
             mkdir -p "image/${a%%:*}"
-            tar -xzf "dist/velesdb-$GITHUB_REF_NAME-${a##*:}-unknown-linux-gnu.tar.gz" -C "image/${a%%:*}" --strip-components=1 --wildcards '*/velesdb'
+            tar -xzf "dist/velesdb-$GITHUB_REF_NAME-${a##*:}-unknown-linux-gnu.tar.gz" -C "image/${a%%:*}" --strip-components=1 --wildcards '*/velesdb' '*/velesdb-panel'
           done
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker buildx create --use
-          docker buildx build --platform linux/amd64,linux/arm64 -t "${IMAGE/:v/:}" -f Dockerfile --push image
+          tag=${GITHUB_REF_NAME#v}
+          build() { docker buildx build --platform linux/amd64,linux/arm64 -f Dockerfile --push --metadata-file "$1.json" "${@:2}" image; }
+          build server -t "$SERVER:$tag"
+          build panel -t "$PANEL:$tag" --target panel
+          for i in server panel; do echo "$i=$(jq -er '."containerimage.digest"' "$i.json")" >> "$GITHUB_OUTPUT"; done
+      # Storage records exist only for organizations.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.SERVER }}
+          subject-digest: ${{ steps.push.outputs.server }}
+          push-to-registry: true
+          create-storage-record: false
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.PANEL }}
+          subject-digest: ${{ steps.push.outputs.panel }}
+          push-to-registry: true
+          create-storage-record: false
 
   publish:
     needs: [ci, build, image]
