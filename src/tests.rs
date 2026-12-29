@@ -2170,3 +2170,129 @@ both!(an_old_project_gets_the_new_column, s, {
     assert_eq!(s.count("select personal from _files where id = 'b'").await, 1, "its field is gone, so it stays shut");
     assert_eq!(s.ok("GET", "/auth/me", As::Admin, None).await["personal"], true, "an owner needs no mark");
 });
+
+both!(a_login_in_postgres_sees_what_the_rules_open, s, {
+    let (anna, _) = s.person("anna", "user", "red").await;
+    let (bob, _) = s.person("bob", "user", "blue").await;
+    let new = |who: Value| {
+        let mut b = json!({ "name": "bi" });
+        b.as_object_mut().unwrap().extend(who.as_object().unwrap().clone());
+        Some(b)
+    };
+    let (st, v) = s.send("POST", "/admin/logins", As::Admin, new(json!({ "user": anna }))).await;
+    if s.app.db.dialect() == crate::sql::Dialect::Sqlite {
+        assert_eq!((st, code(&v)), (409, "postgres"));
+        return;
+    }
+    assert_eq!(st, 200, "{v}");
+    for who in
+        [json!({}), json!({ "role": "nosuch" }), json!({ "user": "nobody" }), json!({ "user": anna, "role": "user" })]
+    {
+        assert!(s.send("POST", "/admin/logins", As::Admin, new(who)).await.0 >= 400);
+    }
+    let company = json!({ "name": "C", "company": "red", "phone": "+49" });
+    let c = s.ok("POST", "/api/customers", As::Admin, Some(company)).await;
+    for (title, who) in [("of anna", &anna), ("of bob", &bob)] {
+        let b = json!({ "title": title, "assignee": who, "note": "hush", "customer": c["id"] });
+        let v = s.ok("POST", "/api/visits", As::Admin, Some(b)).await;
+        s.ok("POST", "/api/photos", As::Admin, Some(json!({ "visit": v["id"], "caption": title }))).await;
+    }
+    async fn open(url: &str) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
+        let (c, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
+        tokio::spawn(conn);
+        Ok(c)
+    }
+    async fn ask(c: &tokio_postgres::Client, sql: &str) -> Result<Vec<String>, String> {
+        let r = c.simple_query(sql).await.map_err(|e| e.to_string())?;
+        let first = |m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => Some(r.get(0).unwrap_or("null").to_string()),
+            _ => None,
+        };
+        Ok(r.into_iter().filter_map(first).collect())
+    }
+    let a = open(v["url"].as_str().unwrap()).await.unwrap();
+    let titles = "select title from visits order by title";
+    assert_eq!(ask(&a, titles).await.unwrap(), ["of anna"]);
+    assert_eq!(ask(&a, "select note from visits").await.unwrap(), ["null"], "a field with a rule");
+    assert_eq!(ask(&a, "select caption from photos").await.unwrap(), ["of anna"], "a rule over a link");
+    assert_eq!(ask(&a, "select name from customers").await.unwrap(), ["C"], "a rule over a field of the person");
+    assert_eq!(ask(&a, "select email from users").await.unwrap().len(), 0, "users has no read rule here");
+    let linked = "select velesdb.\"visits.assignee\"(id) from visits";
+    let forge = format!("select set_config('velesdb.auth', '{{\"id\":\"{bob}\",\"role\":\"dispatcher\"}}', false)");
+    ask(&a, &forge).await.unwrap();
+    ask(&a, "set default_transaction_read_only = off").await.unwrap();
+    assert_eq!(ask(&a, titles).await.unwrap(), ["of anna"], "nobody can call themselves somebody else");
+    let app =
+        s.app.db.admin_read("select rolname::text from pg_roles where rolname = current_database() || '_app'", &[]);
+    let app = app.await.unwrap()[0][0].text();
+    for sql in [
+        "select phone from customers",
+        "select title from public.visits",
+        "select user_id from public._accounts",
+        "select login from public._logins",
+        "insert into visits (id, title) values ('x', 'x')",
+        "update visits set title = 'x'",
+        "insert into public.visits (id, title) values ('x', 'x')",
+        "create table public.x (n int)",
+        linked,
+        &format!("set role \"{app}\""),
+        &format!("set session authorization \"{app}\""),
+    ] {
+        assert!(ask(&a, sql).await.is_err(), "{sql}");
+    }
+
+    let d = s.ok("POST", "/admin/logins", As::Admin, new(json!({ "role": "dispatcher" }))).await;
+    let d = open(d["url"].as_str().unwrap()).await.unwrap();
+    assert_eq!(ask(&d, titles).await.unwrap(), ["of anna", "of bob"]);
+    assert_eq!(ask(&d, "select note from visits limit 1").await.unwrap(), ["hush"]);
+
+    let far = json!({ "banned_until": "2999-01-01T00:00:00Z" });
+    s.ok("PATCH", &format!("/admin/people/{anna}"), As::Admin, Some(far)).await;
+    assert!(ask(&a, titles).await.unwrap().is_empty(), "blocked");
+    s.ok("PATCH", &format!("/admin/people/{anna}"), As::Admin, Some(json!({ "banned_until": null }))).await;
+    assert_eq!(ask(&a, titles).await.unwrap(), ["of anna"]);
+
+    let mut n = (*s.app.schema()).clone();
+    n.tables
+        .get_mut("visits")
+        .unwrap()
+        .fields
+        .insert("extra".into(), crate::schema::Field::of(crate::schema::Kind::Int));
+    n.roles.get_mut("dispatcher").unwrap().mfa = true;
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    assert_eq!(ask(&a, "select extra from visits").await.unwrap(), ["null"], "a new field without a new connection");
+    assert!(ask(&d, titles).await.unwrap().is_empty(), "the role needs a second factor now");
+    assert_eq!(s.send("POST", "/admin/logins", As::Admin, new(json!({ "role": "dispatcher" }))).await.0, 422);
+
+    let own = "create policy \"mine\" on visits as restrictive for select to public using (title <> 'of anna')";
+    let raw = json!({ "raw": [{ "why": "t", "sqlite": "select 1", "postgres": own }] });
+    let raw = json!({ "migration": toml::to_string(&raw).unwrap() });
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(raw)).await;
+    let mut n = (*s.app.schema()).clone();
+    n.tables.get_mut("visits").unwrap().fields.shift_remove("extra");
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    let sql = s.ok("GET", "/admin/rules/sql", As::Admin, None).await;
+    assert!(
+        sql["sql"].as_str().unwrap().contains("create policy mine on visits as RESTRICTIVE"),
+        "a policy of the project stays"
+    );
+    let t = s.enter("anna@x.de").await;
+    assert!(s.titles("id != null", As::Token(&t)).await.is_empty(), "and works");
+    assert!(ask(&a, titles).await.is_err(), "a view would go past it, so there is none");
+
+    let l = s.ok("GET", "/admin/logins", As::Admin, None).await;
+    assert_eq!(l["data"].as_array().unwrap().len(), 2);
+    assert!(!l.to_string().contains("postgres://"));
+    let of = |k: &str| l["data"].as_array().unwrap().iter().find(|r| !r[k].is_null()).unwrap()["login"].clone();
+    s.ok("DELETE", &format!("/admin/logins/{}", of("role").as_str().unwrap()), As::Admin, None).await;
+    assert!(ask(&d, "select 1").await.is_err(), "the connection ends with the login");
+    s.ok("DELETE", &format!("/admin/people/{anna}"), As::Admin, None).await;
+    let known = format!("select count(*) from pg_roles where rolname = '{}'", of("user_id").as_str().unwrap());
+    for _ in 0..200 {
+        if s.count(&known).await == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the login outlived the person");
+});

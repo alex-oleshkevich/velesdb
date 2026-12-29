@@ -179,6 +179,7 @@ async fn sweep(app: &App) -> anyhow::Result<()> {
         app.db.admin(sql, &[before.into()]).await?;
     }
     crate::files::sweep(app).await?;
+    crate::logins::tidy(app).await?;
     Ok(())
 }
 

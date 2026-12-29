@@ -46,6 +46,8 @@ pub fn router() -> Router<Arc<App>> {
         .route("/admin/team/{id}", put(team_set).delete(team_drop))
         .route("/admin/keys", get(keys).post(key_add))
         .route("/admin/keys/{id}", delete(key_drop))
+        .route("/admin/logins", get(logins).post(login_add))
+        .route("/admin/logins/{login}", delete(login_drop))
         .route("/admin/settings", get(settings).patch(settings_set))
         .route("/admin/secrets", get(secrets))
         .route("/admin/secrets/{name}", put(secret_set).delete(secret_drop))
@@ -704,7 +706,13 @@ async fn rules_explain(State(app): St, c: Caller, Body2(x): Body2<Explain>) -> O
 async fn rules_sql(State(app): St, c: Caller) -> Out {
     admin(&c, "viewer")?;
     let role = if let crate::db::Db::Postgres(p) = &app.db { p.app_role.clone() } else { "app".into() };
-    Ok(Json(json!({ "sql": crate::ddl::policies(&app.schema(), &role)? })))
+    let mut sql = crate::ddl::policies(&app.schema(), &role)?;
+    if let crate::db::Db::Postgres(_) = &app.db {
+        for r in app.db.admin_read(crate::ddl::OWN_POLICIES, &[]).await? {
+            sql += &format!("-- of the project\n{};\n", r[0].text());
+        }
+    }
+    Ok(Json(json!({ "sql": sql })))
 }
 
 async fn people(State(app): St, c: Caller, Query(mut q): Query<crate::records::ListQuery>) -> Out {
@@ -915,6 +923,24 @@ async fn team_drop(State(app): St, c: Caller, Path(id): Path<String>) -> Result<
     audit_in(&mut tx, &who.user, "team.drop", &id, json!({})).await?;
     tx.commit().await?;
     app.rights.send_replace(());
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn logins(State(app): St, c: Caller) -> Out {
+    admin(&c, "viewer")?;
+    let sql = "select login, name, user_id, role, created_at from _logins order by created_at desc";
+    let list = rows(app.db.admin_read(sql, &[]).await?, &["login", "name", "user_id", "role", "created_at"]);
+    Ok(Json(json!({ "data": list })))
+}
+
+async fn login_add(State(app): St, c: Caller, Body2(n): Body2<crate::logins::New>) -> Out {
+    let who = careful(&c, "owner")?;
+    crate::logins::create(&app, &who.user, n).await.map(Json)
+}
+
+async fn login_drop(State(app): St, c: Caller, Path(l): Path<String>) -> Result<StatusCode> {
+    let who = careful(&c, "owner")?;
+    crate::logins::drop_one(&app, &who.user, &l).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

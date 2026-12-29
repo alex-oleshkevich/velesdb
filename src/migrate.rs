@@ -568,6 +568,9 @@ async fn save_schema(tx: &mut Tx, s: &Schema) -> Res<()> {
 }
 
 async fn after_tables(tx: &mut Tx, db: &Db, s: &Schema) -> Res<()> {
+    if let Db::Postgres(_) = db {
+        crate::logins::hang_up(tx).await?;
+    }
     let sql = match db {
         Db::Sqlite(_) => ddl::sqlite_events(s),
         Db::Postgres(p) => ddl::policies(s, &p.app_role)?,
@@ -616,6 +619,7 @@ pub async fn run(db: &Db, old: &Schema, name: &str, m: &Migration, trial: bool) 
     if db.dialect() == Dialect::Postgres {
         // A migration waits for its locks a little and gives up, instead of stopping everybody behind it.
         tx.batch("set local lock_timeout = '10s'; set local statement_timeout = 0").await?;
+        crate::logins::hang_up(&mut tx).await?;
         // Policies hold on to columns, so they go first and come back in `after_tables`.
         tx.batch(&ddl::policies(&Schema::default(), app_role(db))?).await?;
     } else {

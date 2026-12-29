@@ -1233,6 +1233,13 @@ screens.keys = book('keys', {
     view: (r) => kv([['Permissions', mono(r.can.join(', '))], ['Created', when(r.created_at)], ['Last used', when(r.used_at)], ['Expires', when(r.expires_at)], ['Revoked', when(r.revoked_at)]]),
     save: async (v) => ({ once: (await post('/admin/keys', { name: v.name, can: list(v.can), days: v.days ? Number(v.days) : null })).key }),
 });
+screens.logins = book('logins', {
+    title: 'Database logins', new: 'New login', path: '/admin/logins', id: 'login', name: 'name', role: 'owner', change: false,
+    cols: [{ h: 'Name', m: 't', v: (r) => r.name }, { h: 'Login', m: 's', v: (r) => mono(r.login) }, { h: 'Sees as', m: 'e', v: (r) => (r.role ? tag(r.role) : html`<a class="link mono" href="#people/${enc(r.user_id)}">${r.user_id.slice(0, 13)}</a>`) }, { h: 'Created', r: true, v: (r) => when(r.created_at) }],
+    fields: () => [{ name: 'name', label: 'Name', ph: 'Metabase' }, { name: 'role', label: 'Sees as a role', type: 'select', options: [['', 'A person'], ...Object.keys(project.schema.roles)] }, { name: 'user', label: 'Or as a person', to: 'users', ph: 'users' }],
+    view: (r) => kv([['Login', mono(r.login)], ['Sees as', r.role || html`<a class="link mono" href="#people/${enc(r.user_id)}">${r.user_id}</a>`], ['Schema', mono('velesdb_data')], ['Rights', 'read'], ['Created', when(r.created_at)]]),
+    save: async (v) => ({ once: (await post('/admin/logins', { name: v.name, role: v.role || null, user: v.role ? null : v.user || null })).url }),
+});
 screens.backups = async () => {
     const b = await get('/admin/backups');
     return {

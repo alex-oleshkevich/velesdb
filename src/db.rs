@@ -131,6 +131,11 @@ pub fn reader_of(app_role: &str) -> String {
     format!("{}_read", app_role.strip_suffix("_app").unwrap_or(app_role))
 }
 
+/// Holds the rights of every login made for a person or a role.
+pub fn direct_of(app_role: &str) -> String {
+    format!("{}_direct", app_role.strip_suffix("_app").unwrap_or(app_role))
+}
+
 pub fn owner_mark(secret: &[u8]) -> String {
     crate::crypto::derive_hex(secret, "owner")
 }
@@ -311,8 +316,26 @@ impl Pg {
             .await?;
             *to.lock().expect("not poisoned") = Some(pool(&self.url, Some((name, &password)))?);
         }
+        let direct = direct_of(&self.app_role);
+        if c.query_opt("select 1 from pg_roles where rolname = $1", &[&direct]).await?.is_none() {
+            c.batch_execute(&format!("create role {} nologin", crate::sql::ident(&direct))).await?;
+        }
         c.batch_execute("revoke create on schema public from public").await?;
         Ok(())
+    }
+
+    /// The address of this database for another login.
+    pub fn url_of(&self, login: &str, password: &str) -> anyhow::Result<String> {
+        let cfg: tokio_postgres::Config = self.url.parse()?;
+        let host = match cfg.get_hosts().first() {
+            Some(Host::Tcp(h)) if h.contains(':') => format!("[{h}]"),
+            Some(Host::Tcp(h)) => h.clone(),
+            _ => "localhost".into(),
+        };
+        let port = cfg.get_ports().first().copied().unwrap_or(5432);
+        let db = cfg.get_dbname().or(cfg.get_user()).unwrap_or("postgres");
+        let ssl = if ssl_mode(&cfg) == SslMode::Require { "?sslmode=require" } else { "" };
+        Ok(format!("postgres://{login}:{password}@{host}:{port}/{}{ssl}", crate::services::urlencode(db)))
     }
 
     async fn begin(&self, who: Who<'_>, start: &str) -> Result<Tx> {

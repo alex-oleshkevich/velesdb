@@ -116,6 +116,11 @@ async fn pass(app: &Arc<App>, mark: &mut (i64, i64)) -> Result<bool> {
         if e.action == "delete" {
             let sql = "update _files set table_name = null, record_id = null, field = null, created_at = 0 where table_name = $1 and record_id = $2";
             app.db.admin(sql, &[e.table.clone().into(), e.id.clone().into()]).await?;
+            if e.table == crate::schema::USERS
+                && let Err(e) = crate::logins::tidy(app).await
+            {
+                tracing::warn!("a login stays until the night: {e}");
+            }
         }
         crate::hooks::on_event(app, e).await?;
         crate::functions::on_event(app, e).await?;

@@ -18,6 +18,7 @@ mod hooks;
 mod http;
 mod jobs;
 mod live;
+mod logins;
 mod mail;
 mod mcp;
 mod migrate;
