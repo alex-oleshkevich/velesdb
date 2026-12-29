@@ -861,6 +861,7 @@ async fn open(State(app): St, c: Caller, Path(id): Path<String>) -> Out {
 
 async fn act(State(app): St, c: Caller, Path((id, act)): Path<(String, String)>) -> Result<StatusCode> {
     let who = crate::admin::careful(&c, "developer")?;
+    panel(&app)?;
     let i = find(&app, &id).await?;
     if i.host.is_none() {
         return Err(Error::bad("this instance runs on its own"));
@@ -874,13 +875,13 @@ async fn act(State(app): St, c: Caller, Path((id, act)): Path<(String, String)>)
 /// Data is never deleted here: the volumes stay, the folder moves aside, and a person clears them by hand.
 async fn remove(State(app): St, c: Caller, Path(id): Path<String>) -> Out {
     let who = crate::admin::careful(&c, "owner")?;
+    panel(&app)?;
     let i = find(&app, &id).await?;
     let mut left = json!({ "folder": null, "volumes": [] });
     if i.host.is_some() {
         begin(&app, &i, "remove")?;
         left = json!({ "folder": panel(&app)?.folder.join(kept(&i)), "volumes": i.volumes() });
     } else {
-        panel(&app)?;
         app.db.admin("delete from _instances where id = $1", &[id.into()]).await?;
     }
     app.audit(&who.user, "instance.remove", &i.name, left.clone()).await?;
