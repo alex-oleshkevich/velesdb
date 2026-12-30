@@ -159,13 +159,13 @@ pub async fn add_user(app: &App, fields: Row, password: Option<String>, trusted:
 
 async fn new_user(app: &App, mut fields: Row, password: Option<String>, trusted: bool, keep: bool) -> Result<String> {
     let schema = app.schema();
+    let hidden = |n: &String| schema.tables[USERS].field(n).is_none_or(|f| f.hidden);
     if !trusted {
         for f in schema.trusted_user_fields().iter().filter(|f| *f != "email") {
             if fields.contains_key(f) {
                 return Err(Error::field(f, "only an administrator can set this"));
             }
         }
-        let hidden = |n: &String| schema.tables[USERS].field(n).is_none_or(|f| f.hidden);
         if let Some(n) = fields.keys().find(|n| hidden(n)) {
             return Err(Error::field(n, "does not exist"));
         }
@@ -189,7 +189,10 @@ async fn new_user(app: &App, mut fields: Row, password: Option<String>, trusted:
     };
     let mut tx = app.db.write(Who::Admin).await?;
     let scope = Scope { schema: &schema, db: &app.db, person: None, staff: false, me: None, veil: false, can: None };
-    let row = scope.create_in(&mut tx, USERS, &fields).await?;
+    let row = scope.create_in(&mut tx, USERS, &fields).await.map_err(|mut e| {
+        e.fields.retain(|n, _| trusted || !hidden(n));
+        e
+    })?;
     let id = row["id"].as_str().unwrap_or_default().to_string();
     tx.query("update _accounts set password = $1 where user_id = $2", &[hash.into(), id.clone().into()]).await?;
     if keep {
@@ -213,18 +216,23 @@ pub async fn sign_up(app: &Arc<App>, mut fields: Row, c: &Client) -> Result<Entr
     let mut like = fields.clone();
     let id = match add_user(app, fields, Some(password), false).await {
         // The answer must not tell a stranger that the address is known; its owner gets a way in instead.
-        Err(e) if quiet && e.status == axum::http::StatusCode::CONFLICT && e.fields.contains_key("email") => {
-            // Whatever else is wrong is said as it would be to a new address.
+        // The database names one taken field of several, and a computed one may stand for the address.
+        Err(e) if quiet && e.code == "taken" => {
+            let known = user_by_email(app, &email).await?;
+            if known.is_none() {
+                return Err(e);
+            }
+            // Whatever else is taken is said as it would be to a new address. The checks have passed already, with
+            // the real address, and may look at it.
             // The address is a new one at random: one that can be guessed could be taken before.
             let host = email.split_once('@').map_or("", |(_, h)| h);
             like.insert("email".into(), format!("{}@{host}", uuid::Uuid::new_v4().simple()).into());
             if let Err(e) = new_user(app, like, None, false, false).await
-                && !e.fields.contains_key("email")
+                && !(e.code == "invalid" && e.fields.iter().all(|(n, p)| n == "email" || p == crate::records::FAILED))
             {
                 return Err(e);
             }
-            let known = user_by_email(app, &email).await?;
-            if known.is_some() && app.limit(format!("letter {email}"), 15.0, 3_600_000.0).is_ok() {
+            if app.limit(format!("letter {email}"), 15.0, 3_600_000.0).is_ok() {
                 later(app, "reset", known, email, 30 * MINUTE);
             }
             return Err(sent());
@@ -561,9 +569,17 @@ pub async fn prove_email(app: &App, id: &str) -> Result<()> {
     if factors(app, id, &acc).await?.is_empty() {
         return drop_ways_in(app, id).await;
     }
-    let sql = "update \"users\" set \"verified\" = $1 where \"id\" = $2";
-    app.db.admin(sql, &[true.into(), id.into()]).await?;
+    let mut tx = app.db.write(Who::Admin).await?;
+    verified(app, &mut tx, id).await?;
+    tx.commit().await?;
+    app.written.notify_waiters();
     Ok(())
+}
+
+async fn verified(app: &App, tx: &mut crate::db::Tx, id: &str) -> Result<()> {
+    let schema = app.schema();
+    let scope = Scope { staff: true, ..app.scope(&schema, None) };
+    scope.update_in(tx, USERS, id, &Row::from_iter([("verified".to_string(), true.into())]), None).await.map(drop)
 }
 
 /// Adding a second factor waits for a proven address: the letter that proves it would remove the factor.
@@ -586,7 +602,7 @@ pub async fn ask_verify(app: &App, id: &str, c: &Client) -> Result<()> {
 /// Leaves an account its owner enters only by proving the address again.
 pub async fn drop_ways_in(app: &App, id: &str) -> Result<()> {
     let mut tx = app.db.write(Who::Admin).await?;
-    tx.query("update \"users\" set \"verified\" = $1 where \"id\" = $2", &[true.into(), id.into()]).await?;
+    verified(app, &mut tx, id).await?;
     drop_ways_in_tx(&mut tx, id).await?;
     tx.commit().await?;
     app.rights.send_replace(());
@@ -627,12 +643,13 @@ pub async fn use_verify(app: &App, p: Proof<'_>, me: Option<&str>, password: Str
     }
     let code = take(app, "verify", p, c).await?;
     let (Some(id), Some(email)) = (code.user, code.email) else { return Err(wrong()) };
-    app.db
-        .admin(
-            "update \"users\" set \"verified\" = $1 where \"id\" = $2 and \"email\" = $3",
-            &[true.into(), id.into(), email.into()],
-        )
-        .await?;
+    let mut tx = app.db.write(Who::Admin).await?;
+    let same = "select 1 from \"users\" where \"id\" = $1 and \"email\" = $2";
+    if !tx.query(same, &[id.clone().into(), email.into()]).await?.is_empty() {
+        verified(app, &mut tx, &id).await?;
+        tx.commit().await?;
+        app.written.notify_waiters();
+    }
     Ok(())
 }
 

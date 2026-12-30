@@ -211,10 +211,11 @@ pub fn unveils(old: &Schema, new: &Schema) -> Option<String> {
             }
         }
     }
-    // Whoever writes a row learns from a check of one field about another.
-    let asks = |s: &Schema, tn: &str, n: &str| {
-        let fields = &s.tables.get(tn)?.fields;
-        let src = fields.get(n)?.check.clone()?;
+    // Whoever writes a row learns from a check of one field about another. A computed one answers in a trial:
+    // the database stops at the first pair of equal values and quotes it.
+    let asks = |s: &Schema, tn: &str, n: &str, what: &str| {
+        let f = s.tables.get(tn)?.fields.get(n)?;
+        let src = if what == "check" { f.check.clone()? } else { f.computed.clone()? };
         let personal =
             |s: &Schema, x: &String| s.tables.get(tn).and_then(|t| t.fields.get(x)).is_some_and(|f| f.personal);
         let mut reads = expr::parse(&src).ok()?.reads();
@@ -222,17 +223,18 @@ pub fn unveils(old: &Schema, new: &Schema) -> Option<String> {
         (!reads.is_empty()).then_some((src, reads))
     };
     for (tn, t) in &new.tables {
-        for n in t.fields.keys() {
-            let now = asks(new, tn, n);
-            if now.is_some() && now != asks(old, tn, n) {
-                return Some(format!("{tn}.{n}.check"));
+        for (n, what) in t.fields.keys().flat_map(|n| [(n, "check"), (n, "computed")]) {
+            let now = asks(new, tn, n, what);
+            if now.is_some() && now != asks(old, tn, n, what) {
+                return Some(format!("{tn}.{n}.{what}"));
             }
         }
     }
     // What goes and what stays would tell about the values.
     if let Some((tn, _)) = new.tables.iter().find(|(tn, t)| {
         let was = old.tables.get(*tn).and_then(|o| o.options.expire.as_ref());
-        t.options.expire.is_some() && t.options.expire.as_ref() != was && old.is_personal(tn)
+        let now = t.options.expire.as_ref().filter(|f| Some(*f) != was);
+        now.is_some_and(|f| old.is_personal(tn) || crate::sql::expiry(new, tn, f, true).is_err())
     }) {
         return Some(format!("{tn}.options.expire"));
     }

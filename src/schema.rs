@@ -241,6 +241,11 @@ impl Field {
     pub fn loose(&self) -> Field {
         Field { required: false, min: None, max: None, choices: vec![], pattern: None, ..self.clone() }
     }
+    /// The same for what a database holds already: it may be older than the type of its field.
+    pub fn stored(&self) -> Field {
+        let text = matches!(self.kind, Kind::Email | Kind::Url | Kind::Time | Kind::Uuid);
+        Field { kind: if text { Kind::Text } else { self.kind }, ..self.loose() }
+    }
     pub fn is_text(&self) -> bool {
         matches!(self.kind, Kind::Text | Kind::Email | Kind::Url | Kind::Markdown)
     }
@@ -449,6 +454,9 @@ impl Schema {
                 if ix.fields.is_empty() {
                     bad(tn.clone(), "an index without fields");
                 }
+            }
+            if !t.options.search.is_empty() && t.fields.contains_key("rowid") {
+                bad(format!("{tn}.options.search"), "does not work next to a field named rowid");
             }
             for n in &t.options.search {
                 let fine = |f: &Field| {

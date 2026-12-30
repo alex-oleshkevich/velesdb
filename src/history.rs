@@ -1,13 +1,13 @@
 use crate::app::{App, audit_in};
 use crate::db::{Tx, Who};
 use crate::error::{Error, Result};
-use crate::events::plain;
+use crate::events::{columns_in, field_in, parse, plain};
 use crate::http::Caller;
-use crate::migrate::Migration;
+use crate::migrate::{Migration, turn};
 use crate::records::ListQuery;
 use crate::schema::{Field, Kind, SYSTEM_FIELDS, Schema};
 use crate::sql::{Dialect, columns, ident};
-use crate::value::{Row, Val, iso, now_ms};
+use crate::value::{Row, Val, decode, iso, now_ms};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
@@ -23,7 +23,12 @@ pub struct Ask {
 }
 
 fn parsed(body: &Val) -> Row {
-    body.opt().and_then(|b| serde_json::from_str(&b).ok()).unwrap_or_default()
+    body.opt().and_then(|b| parse(&b)).unwrap_or_default()
+}
+
+/// The time before which `days` are over. Without days everything is old.
+fn ago(days: Option<i64>) -> Val {
+    days.map_or(i64::MAX, |d| now_ms() - d * 86_400_000).into()
 }
 
 pub async fn list(app: &App, c: &Caller, a: &Ask) -> Result<Json> {
@@ -38,6 +43,8 @@ pub async fn list(app: &App, c: &Caller, a: &Ask) -> Result<Json> {
         sql += " and h.record_id = $3";
     }
     if a.trash {
+        params.push(ago(t.options.trash.or(t.options.history)));
+        sql += &format!(" and h.at >= ${}", params.len());
         // The last time it was deleted: it may have been brought back and deleted again.
         sql += &format!(
             " and h.action = 'delete' and not exists (select 1 from {} t where t.\"id\" = h.record_id)
@@ -69,8 +76,10 @@ pub async fn list(app: &App, c: &Caller, a: &Ask) -> Result<Json> {
 pub async fn restore(app: &App, c: &Caller, who: &str, id: i64) -> Result<Json> {
     let schema = app.schema();
     let mut tx = app.db.write(Who::Admin).await?;
-    let sql = "select table_name, record_id, action, body from _history where id = $1";
-    let r = tx.query(sql, &[id.into()]).await?.pop().ok_or_else(Error::not_found)?;
+    // The sweep waits for this version, and then it sees the row and leaves its files.
+    let lock = if tx.dialect() == Dialect::Postgres { " for update" } else { "" };
+    let sql = format!("select table_name, record_id, action, body from _history where id = $1{lock}");
+    let r = tx.query(&sql, &[id.into()]).await?.pop().ok_or_else(Error::not_found)?;
     let (table, record, action) = (r[0].text(), r[1].text(), r[2].text());
     let t = schema.tables.get(&table).ok_or_else(Error::not_found)?;
     if c.veiled() && schema.is_personal(&table) {
@@ -81,8 +90,9 @@ pub async fn restore(app: &App, c: &Caller, who: &str, id: i64) -> Result<Json> 
     }
     let mut was = plain(&schema, &table, &parsed(&r[3]), app.db.dialect());
     for (n, _) in t.fields.iter().filter(|(_, f)| f.kind == Kind::Files) {
+        let Some(Json::Array(list)) = was.get(n) else { continue };
         let mut left = Vec::new();
-        for f in was.get(n).and_then(Json::as_array).into_iter().flatten() {
+        for f in list {
             let id = f.as_str().unwrap_or_default().into();
             if !tx.query("select 1 from _files where id = $1", &[id]).await?.is_empty() {
                 left.push(f.clone());
@@ -152,18 +162,59 @@ pub async fn follow(tx: &mut Tx, m: &Migration, mid: &Schema) -> std::result::Re
         };
         tx.query(&sql, &[table.into()]).await?;
     }
+    for c in &m.change_field {
+        let Some(was) = mid.tables.get(&c.table).and_then(|t| t.field(&c.name)) else { continue };
+        if was.kind != c.field.kind || was.scale() != c.field.scale() {
+            convert(tx, &c.table, &c.name, &was, &c.field).await?;
+        }
+    }
     Ok(())
+}
+
+async fn convert(
+    tx: &mut Tx,
+    table: &str,
+    name: &str,
+    was: &Field,
+    now: &Field,
+) -> std::result::Result<(), crate::db::DbError> {
+    let d = tx.dialect();
+    let mut after = 0;
+    loop {
+        let page = "select id, body from _history where table_name = $1 and id > $2 and body is not null order by id limit 1000";
+        let rows = tx.query(page, &[table.into(), after.into()]).await?;
+        let Some(last) = rows.last() else { return Ok(()) };
+        after = last[0].int();
+        for r in rows {
+            let mut body = parsed(&r[1]);
+            let Some(old) = field_in(name, was, &body, d) else { continue };
+            // An old value that does not fit must not stop the migration, so it becomes empty.
+            let new = turn(now, &old).map_or(Json::Null, |v| decode(now, &v));
+            for c in columns(name, was) {
+                body.shift_remove(&c);
+            }
+            body.extend(columns_in(name, now, &new, d));
+            let p = [Json::Object(body).to_string().into(), r[0].clone()];
+            tx.query("update _history set body = $1 where id = $2", &p).await?;
+        }
+    }
 }
 
 /// Forgets versions and deleted rows whose time is over, with their files.
 pub async fn sweep(app: &App) -> Result<()> {
     let schema = app.schema();
-    let ago = |days: Option<i64>| Val::from(days.map_or(i64::MAX, |d| now_ms() - d * 86_400_000));
     for (tn, t) in &schema.tables {
         let o = &t.options;
-        let p = [tn.clone().into(), ago(o.trash.max(o.history)), ago(o.history)];
+        let p = [tn.clone().into(), ago(o.trash.or(o.history)), ago(o.history)];
         let old = "delete from _history where table_name = $1 and (action = 'delete' and at < $2 or action <> 'delete' and at < $3)";
         app.db.admin(old, &p).await?;
+        // The versions of a deleted row go together with it.
+        let rest = format!(
+            "delete from _history where table_name = $1 and not exists (select 1 from {} t where t.\"id\" = _history.record_id)
+             and not exists (select 1 from _history d where d.table_name = $1 and d.record_id = _history.record_id and d.action = 'delete')",
+            ident(tn)
+        );
+        app.db.admin(&rest, &[tn.clone().into()]).await?;
         if t.fields.values().any(|f| f.kind == Kind::Files) {
             let sql = format!(
                 "update _files set table_name = null, record_id = null, field = null, created_at = 0 where table_name = $1
@@ -197,6 +248,10 @@ pub async fn expire(app: &App) -> Result<()> {
                 let Some(id) = r["id"].as_str() else { continue };
                 let mut tx = app.db.write(Who::Admin).await?;
                 tx.by("expiry").await?;
+                // Another row the filter reads may have changed since the page was read.
+                if scope.ids(&mut tx, tn, &format!("({f}) && id == {}", Json::from(id))).await?.is_empty() {
+                    continue;
+                }
                 match scope.delete_in(&mut tx, tn, id, r["updated_at"].as_str()).await {
                     Ok(()) => {
                         tx.commit().await?;

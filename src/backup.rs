@@ -3,7 +3,7 @@ use crate::crypto;
 use crate::db::{Db, Who};
 use crate::ddl;
 use crate::migrate::{self, Migration};
-use crate::schema::{Field, Kind, Schema};
+use crate::schema::Schema;
 use crate::services::BlobStore;
 use crate::sql::{Compiler, Dialect, Params, columns, ident, ty};
 use crate::value::{Val, encode, iso, now_ms};
@@ -112,6 +112,7 @@ impl Writer<'_> {
 pub async fn create(app: &App, store: &dyn BlobStore) -> Result<String> {
     let _one = app.backing.lock().await;
     let schema = app.schema();
+    let d = app.db.dialect();
     let key = key(app);
     let name = format!("{}-{}", iso(now_ms())[..19].replace(':', "-"), crypto::hex(&crypto::random::<3>()));
     let mut w = Writer { store, key: &key, name: &name, buf: vec![], parts: vec![] };
@@ -158,6 +159,12 @@ pub async fn create(app: &App, store: &dyn BlobStore) -> Result<String> {
         for r in a.rows {
             let mut r = crate::db::row_of(&a.columns, r);
             r.remove("id");
+            // As the API shows it: each database writes the columns of its triggers in its own way.
+            if let Some(Json::String(body)) = r.remove("body") {
+                let table = r["table_name"].as_str().unwrap_or_default();
+                let was = crate::events::plain(&schema, table, &crate::events::parse(&body).unwrap_or_default(), d);
+                r.insert("was".into(), Json::Object(was));
+            }
             w.line(&Json::Object(r)).await?;
         }
     }
@@ -250,7 +257,7 @@ async fn load(
         ensure!(crypto::sha(&raw) == *want, "part {n} is damaged");
         let raw = zstd::decode_all(&crypto::open(key, &raw).with_context(|| format!("part {n} is damaged"))?[..])?;
         for line in raw.split(|c| *c == b'\n').filter(|l| !l.is_empty()) {
-            let v: serde_json::Map<String, Json> = serde_json::from_slice(line)?;
+            let mut v: serde_json::Map<String, Json> = serde_json::from_slice(line)?;
             if v.len() == 1
                 && let Some(t) = v.get("table").or(v.get("system")).and_then(Json::as_str)
             {
@@ -269,6 +276,12 @@ async fn load(
                     "unknown table {}",
                     table.0
                 );
+                if let Some(Json::Object(was)) = v.remove("was") {
+                    let t = v.get("table_name").and_then(|t| schema.tables.get(t.as_str()?));
+                    let of = |(n, x): (&String, &Json)| Some(crate::events::columns_in(n, &t?.field(n)?, x, d));
+                    let body: crate::value::Row = was.iter().filter_map(of).flatten().collect();
+                    v.insert("body".into(), Json::Object(body).to_string().into());
+                }
                 for (k, v) in &v {
                     cols.push(ident(k));
                     params.push(match v {
@@ -299,13 +312,11 @@ async fn load(
                 };
                 for (k, v) in &v {
                     let f = t.field(k).with_context(|| format!("unknown field {}.{k}", table.0))?;
-                    // Old rows may break limits that were set after them.
-                    let kind = if matches!(f.kind, Kind::Email | Kind::Url) { Kind::Text } else { f.kind };
                     if f.computed.is_some() {
                         continue;
                     }
-                    let loose = Field { kind, ..f.loose() };
-                    let enc = encode(&loose, v).map_err(|e| anyhow::anyhow!("{}.{k} {e}", table.0))?;
+                    // Old rows may break limits that were set after them.
+                    let enc = encode(&f.stored(), v).map_err(|e| anyhow::anyhow!("{}.{k} {e}", table.0))?;
                     for (col, val) in columns(k, &f).into_iter().zip(enc) {
                         cols.push(ident(&col));
                         vals.push(c.bind(val, ty(&f)));

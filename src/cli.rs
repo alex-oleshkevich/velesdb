@@ -995,7 +995,7 @@ async fn backups(c: BackupCmd, out: &Output, no_input: bool) -> Result<()> {
 }
 
 /// Rows of a CSV with quotes, `""` inside them and line breaks in cells.
-fn csv(src: &str, separator: char) -> Vec<Vec<String>> {
+fn csv(src: &str, separator: char) -> Result<Vec<Vec<String>>> {
     let (mut rows, mut row, mut cell, mut quoted) = (Vec::new(), Vec::new(), String::new(), false);
     let mut it = src.trim_start_matches('\u{feff}').chars().peekable();
     while let Some(c) = it.next() {
@@ -1014,12 +1014,13 @@ fn csv(src: &str, separator: char) -> Vec<Vec<String>> {
             c => cell.push(c),
         }
     }
+    ensure!(!quoted, "the file has a quote that never closes");
     if !cell.is_empty() || !row.is_empty() {
         row.push(cell);
         rows.push(row);
     }
     rows.retain(|r| r.len() > 1 || !r[0].is_empty());
-    rows
+    Ok(rows)
 }
 
 /// Excel in most of Europe writes `;` between cells and a comma in numbers.
@@ -1103,7 +1104,7 @@ async fn database(c: DbCmd, out: &Output) -> Result<()> {
                 let schema = Schema::from_toml(v["toml"].as_str().unwrap_or(""))?;
                 let table = schema.tables.get(&t).with_context(|| format!("no table {t}"))?;
                 let separator = separator(&src);
-                let mut rows = csv(&src, separator).into_iter();
+                let mut rows = csv(&src, separator)?.into_iter();
                 let names = rows.next().context("the file is empty")?;
                 rows.map(|r| {
                     Value::Object(
@@ -1208,8 +1209,10 @@ mod unit {
 
     #[test]
     fn csv_with_quotes_and_breaks() {
-        let r = csv("\u{feff}a,b\r\n\"x, \"\"y\"\"\",\"1\n2\"\r\n,z", ',');
+        let r = csv("\u{feff}a,b\r\n\"x, \"\"y\"\"\",\"1\n2\"\r\n,z", ',').unwrap();
         assert_eq!(r, [vec!["a", "b"], vec!["x, \"y\"", "1\n2"], vec!["", "z"]]);
+        let e = csv("title\n\"first\nsecond", ',').unwrap_err();
+        assert_eq!(e.to_string(), "the file has a quote that never closes");
     }
 
     #[test]

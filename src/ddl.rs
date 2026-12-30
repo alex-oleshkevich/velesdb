@@ -482,9 +482,13 @@ pub fn sqlite_events(s: &Schema) -> String {
                     .flat_map(|(n, f)| columns(&n, &f))
                     .map(|c| format!("{}, {alias}.{}", quote(&c), ident(&c)))
                     .collect();
-                // A function takes at most 127 arguments.
-                let parts: Vec<String> = pairs.chunks(50).map(|c| format!("json_object({})", c.join(", "))).collect();
-                parts.into_iter().reduce(|a, b| format!("json_patch({a}, {b})")).expect("id is always there")
+                // A function takes at most 1000 arguments, and `json_patch` would lose the nulls.
+                let parts: Vec<String> = pairs.chunks(450).map(|c| format!("json_object({})", c.join(", "))).collect();
+                if let [one] = parts.as_slice() {
+                    return one.clone();
+                }
+                let inner: Vec<String> = parts.iter().map(|p| format!("substr({p}, 2, length({p}) - 2)")).collect();
+                format!("'{{' || {} || '}}'", inner.join(" || ',' || "))
             };
             let body = whole(alias);
             let before = if act == "update" { whole("old") } else { "null".into() };
@@ -650,6 +654,18 @@ declare list text[] := array(select jsonb_array_elements_text(ids::jsonb)); n in
   return true;
 end $f$;
 revoke all on function velesdb.claim_files(text, text, text, text, boolean, boolean) from public;
+create or replace function velesdb.whole(v numeric) returns int8 language sql immutable strict parallel safe
+  as $f$ select greatest(least(v, 9223372036854775807), -9223372036854775808)::int8 $f$;
+create or replace function velesdb.money(v numeric, most numeric) returns numeric language sql immutable strict parallel safe
+  as $f$ select greatest(least(v, most), -most) $f$;
+create or replace function velesdb.plus(a float8, b float8) returns float8 language sql immutable strict parallel safe
+  as $f$ select case when abs(a / 2 + b / 2) >= 8.985e307 then sign(a) * 1.797e308 else a + b end $f$;
+create or replace function velesdb.times(a float8, b float8) returns float8 language sql immutable strict parallel safe
+  as $f$ select case when a = 0 or b = 0 then 0 when ln(abs(a)) + ln(abs(b)) < -744 then 0
+    when ln(abs(a)) + ln(abs(b)) > 709.78 then sign(a) * sign(b) * 1.797e308 else a * b end $f$;
+create or replace function velesdb.over(a float8, b float8) returns float8 language sql immutable strict parallel safe
+  as $f$ select case when a = 0 then 0 when ln(abs(a)) - ln(abs(b)) < -744 then 0
+    when ln(abs(a)) - ln(abs(b)) > 709.78 then sign(a) * sign(b) * 1.797e308 else a / b end $f$;
 create or replace function velesdb.auth(name text) returns text language plpgsql stable set search_path = pg_catalog, pg_temp as $f$
 declare claims text := current_setting('velesdb.auth', true); begin
   if claims is null or claims = '' then return null; end if;

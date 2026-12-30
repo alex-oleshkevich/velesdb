@@ -699,6 +699,13 @@ both!(files_follow_their_row, s, {
     let url = l["url"].as_str().unwrap();
     assert_eq!(s.http.get(url).send().await.unwrap().status(), 200);
     assert_eq!(s.http.get(url.replace("until=", "until=9")).send().await.unwrap().status(), 410);
+
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(with_options(&s, "photos", json!({ "trash": 7 })))).await;
+    s.ok("DELETE", &format!("/api/photos/{}", p["id"].as_str().unwrap()), As::Admin, None).await;
+    assert_eq!(s.http.get(url).send().await.unwrap().status(), 410, "the row is in the trash");
+    let l = s.ok("GET", "/admin/history?table=photos&trash=true", As::Admin, None).await;
+    s.ok("POST", &format!("/admin/history/{}/restore", l["data"][0]["id"]), As::Admin, None).await;
+    assert_eq!(s.http.get(url).send().await.unwrap().status(), 200, "it came back with its file");
 });
 
 both!(live_changes, s, {
@@ -1496,6 +1503,21 @@ both!(a_text_becomes_an_address_only_when_it_is_one, s, {
     s.ok("PATCH", &format!("/api/visits/{}", c["id"].as_str().unwrap()), As::Admin, Some(json!({ "code": "a@x.de" })))
         .await;
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(b)).await;
+
+    let at = format!("/api/visits/{}", c["id"].as_str().unwrap());
+    let id = "01A2C354-569F-74DE-9113-9EFD5893C59A";
+    for (kind, bad, good) in [("uuid", "nonsense", id), ("time", "25:00", "09:30")] {
+        for (from, st) in [(bad, 422), (good, 200)] {
+            n.tables.get_mut("visits").unwrap().fields["code"] = toml::from_str("type = 'text'").unwrap();
+            s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+            s.ok("PATCH", &at, As::Admin, Some(json!({ "code": from }))).await;
+            n.tables.get_mut("visits").unwrap().fields["code"] = toml::from_str(&format!("type = '{kind}'")).unwrap();
+            let r = s.send("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+            assert_eq!(r.0, st, "{from}: {}", r.1);
+        }
+        let v = s.ok("GET", &at, As::Admin, None).await;
+        assert_eq!(v["code"], if kind == "uuid" { json!(id.to_lowercase()) } else { json!("09:30:00") });
+    }
 });
 
 both!(written_sql_reads_everything_and_runs_nothing, s, {
@@ -1741,6 +1763,7 @@ both!(a_borrowed_session_ends_with_its_owner, s, {
 });
 
 both!(a_deleted_person_leaves_nothing_behind, s, {
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(with_options(&s, "users", json!({ "history": 30 })))).await;
     let (id, t) = s.person("zoe", "user", "red").await;
     let f = reqwest::multipart::Form::new().part("file", reqwest::multipart::Part::bytes(b"x").file_name("zoe.txt"));
     s.http.post(format!("{}/files", s.url)).bearer_auth(&t).multipart(f).send().await.unwrap();
@@ -1775,6 +1798,7 @@ both!(a_deleted_person_leaves_nothing_behind, s, {
         ("_audit", "detail"),
         ("_idempotency", "key || body"),
         ("_jobs", "payload"),
+        ("_history", "coalesce(body, '') || record_id || who"),
     ] {
         let sql = format!(
             "select count(*) from {table} where lower({cols}) like '%zebra%' or {cols} like '%zoe@x.de%' or {cols} like '%{id}%'"
@@ -1979,14 +2003,44 @@ both!(sign_up_does_not_tell_who_is_here, s, {
     }
     s.letter("ann@x.de", "reset").await;
     s.letter("new@x.de", "verify").await;
+
+    let mut n = (*s.app.schema()).clone();
+    let f = &mut n.tables.get_mut("users").unwrap().fields;
+    for (k, v) in [
+        ("handle", json!({ "type": "text", "check": "starts_with(record.email, record.handle)" })),
+        ("login", json!({ "type": "text", "computed": "lower(record.email)", "unique": true, "personal": true })),
+        ("seen", json!({ "type": "datetime", "auto": "update" })),
+    ] {
+        f.insert(k.into(), serde_json::from_value(v).unwrap());
+    }
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    for handle in ["ann", "zzz"] {
+        let up = |e: &str| Some(json!({ "email": e, "password": "long enough", "handle": handle }));
+        let known = s.send("POST", "/auth/sign-up", As::Visitor, up("ann@x.de")).await;
+        assert_eq!(known.0, if handle == "ann" { 202 } else { 422 }, "{}", known.1);
+        assert_eq!(known, s.send("POST", "/auth/sign-up", As::Visitor, up("anna@x.de")).await, "{handle}");
+    }
+
+    let one = format!("/admin/people/{ann}");
+    s.ok("PATCH", &one, As::Admin, Some(json!({ "verified": false }))).await;
+    let set = "update \"users\" set \"seen\" = null";
+    s.app.db.admin(set, &[]).await.unwrap();
+    crate::auth::prove_email(&s.app, &ann).await.unwrap();
+    let v = s.ok("GET", &format!("/api/users/{ann}"), As::Admin, None).await;
+    assert!(v["verified"] == true && v["seen"].is_string(), "{v}");
 });
 
 both!(personal_fields_need_the_right, s, {
     use crate::schema::{Field, Kind};
     let mut n = (*s.app.schema()).clone();
     let files = Field { personal: true, ..Field::of(Kind::Files) };
-    n.tables.get_mut("customers").unwrap().fields.insert("passport".into(), files);
+    let f = &mut n.tables.get_mut("customers").unwrap().fields;
+    f.insert("passport".into(), files);
+    (f["phone"].personal, f["phone"].unique) = (true, true);
+    f.insert("credit".into(), Field { personal: true, ..Field::of(Kind::Int) });
+    f.insert("owes".into(), Field { check: Some("record.owes <= record.credit".into()), ..Field::of(Kind::Int) });
     n.tables.get_mut("users").unwrap().rules.read = Some("record.id == auth.id".into());
+    n.tables.get_mut("users").unwrap().options.search = vec!["name".into()];
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n.clone() }))).await;
     let (zoe, _) = s.person("zoe", "dispatcher", "red").await;
     let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "assignee": zoe }))).await;
@@ -2048,6 +2102,20 @@ both!(personal_fields_need_the_right, s, {
         let r = r.send().await.unwrap();
         (r.status().as_u16(), r.text().await.unwrap())
     };
+    let id = &customer;
+    s.ok("PATCH", &format!("/api/customers/{id}"), As::Admin, Some(json!({ "credit": 50, "phone": "123" }))).await;
+    for owes in [10, 90] {
+        let (st, v) = call("PATCH", &format!("/api/customers/{id}"), json!({ "owes": owes })).await;
+        assert!(st == 422 && v.contains("against personal data"), "{owes}: {st} {v}");
+    }
+    for phone in ["123", "456"] {
+        let b = json!({ "rows": [{ "name": "guess", "phone": phone }], "check": true });
+        let (st, v) = call("POST", "/admin/import/customers", b).await;
+        assert!(st == 422 && v.contains("phone") && !v.contains("taken"), "{phone}: {st} {v}");
+    }
+    let b = json!({ "rows": [{ "name": "fine", "phone": null }], "check": true });
+    assert_eq!(call("POST", "/admin/import/customers", b).await.0, 200);
+
     let (st, v) = look("/api/users").await;
     assert!(st == 200 && v.contains(&zoe) && !v.contains("zoe@x.de"), "{v}");
     assert_eq!(look("/api/users?filter=auth.email%20%3D%3D%20%27zoe@x.de%27").await.0, 400);
@@ -2473,6 +2541,7 @@ both!(search_by_words_keeps_to_the_rules, s, {
     make("Oil change, Straße 7", "ab-12", json!(anna)).await;
     let hers = make("Замена масла", "x", json!(anna)).await;
     make("Oil of somebody", "y", Value::Null).await;
+    make("İstanbul, cafe\u{301}s", "z", Value::Null).await;
     for bad in [json!({ "search": ["phone"] }), json!({ "search": ["note"] }), json!({ "search": ["price"] })] {
         let r = s.send("POST", "/admin/schema/apply", As::Admin, Some(with_options(&s, "visits", bad))).await;
         assert!(r.0 >= 400, "{}", r.1);
@@ -2502,9 +2571,17 @@ both!(search_by_words_keeps_to_the_rules, s, {
         ("oil nothing", 0, 0),
         ("\"*'):&|!(", 0, 0),
         ("oil' | 'x", 0, 0),
+        ("İstanbul", 1, 0),
+        ("cafe\u{301}s", 1, 0),
+        ("CAFE\u{301}S i\u{301}", 0, 0),
     ] {
         assert_eq!((found(q, As::Admin).await, found(q, As::Token(&token)).await), (all, own), "{q}");
     }
+    let many = format!("{}nothing", "oil ".repeat(16));
+    assert_eq!(s.get("visits", &[("search", &many)], As::Admin).await.0, 400, "no word is left out in silence");
+    let mut n = (*s.app.schema()).clone();
+    n.tables.get_mut("visits").unwrap().fields.insert("rowid".into(), toml::from_str("type = 'text'").unwrap());
+    assert_eq!(s.send("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await.0, 422);
     s.ok("PATCH", &format!("/api/visits/{hers}"), As::Admin, Some(json!({ "title": "Filter" }))).await;
     assert_eq!((found("масла", As::Admin).await, found("filt", As::Admin).await), (0, 1), "the index follows");
     s.ok("DELETE", &format!("/api/visits/{hers}"), As::Admin, None).await;
@@ -2580,7 +2657,8 @@ both!(old_versions_and_deleted_rows_come_back, s, {
     assert!(list("trash=true").await.as_array().unwrap().is_empty());
     assert_eq!(s.send("GET", "/admin/history?table=visits", As::Token(&token), None).await.0, 403);
 
-    let c = s.ok("POST", "/api/customers", As::Admin, Some(json!({ "name": "Zoe Quick" }))).await;
+    let c = json!({ "name": "Zoe Quick", "company": "Quick Ltd" });
+    let c = s.ok("POST", "/api/customers", As::Admin, Some(c)).await;
     s.ok("DELETE", &format!("/api/customers/{}", c["id"].as_str().unwrap()), As::Admin, None).await;
     let (dev, _) = s.person("dev", "user", "red").await;
     s.ok("PUT", &format!("/admin/team/{dev}"), As::Admin, Some(json!({ "role": "developer" }))).await;
@@ -2595,7 +2673,12 @@ both!(old_versions_and_deleted_rows_come_back, s, {
         (r.status().as_u16(), r.text().await.unwrap())
     };
     let (st, l) = call("GET", "/admin/history?table=customers&trash=true").await;
-    assert!(st == 200 && !l.contains("Zoe"), "{l}");
+    assert!(st == 200 && !l.contains("Zoe") && l.contains("Quick Ltd"), "{l}");
+    let mut n = (*s.app.schema()).clone();
+    n.tables.get_mut("customers").unwrap().fields["company"].personal = true;
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    let l = call("GET", "/admin/history?table=customers&trash=true").await.1;
+    assert!(!l.contains("Quick"), "a field that became personal is closed in old versions too: {l}");
     let l: Value = serde_json::from_str(&l).unwrap();
     assert_eq!(call("POST", &restore(&l["data"][0])).await.0, 403);
 
@@ -2637,7 +2720,12 @@ both!(a_person_leaves_no_versions_and_old_rows_expire, s, {
     t.options.trash = Some(7);
     t.options.expire = Some("status == \"done\"".into());
     t.fields["assignee"].on_delete = crate::schema::OnDelete::Cascade;
-    n.tables.get_mut("photos").unwrap().fields["visit"].on_delete = crate::schema::OnDelete::Block;
+    let t = n.tables.get_mut("photos").unwrap();
+    t.fields["visit"].on_delete = crate::schema::OnDelete::Block;
+    t.options.trash = Some(7);
+    let t = n.tables.get_mut("customers").unwrap();
+    t.options.history = Some(30);
+    t.fields.insert("agent".into(), toml::from_str("type = 'link'\nto = 'users'\non_delete = 'clear'").unwrap());
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
     let bad = with_options(&s, "visits", json!({ "expire": "auth.id == null" }));
     assert!(s.send("POST", "/admin/schema/apply", As::Admin, Some(bad)).await.0 >= 400);
@@ -2656,12 +2744,21 @@ both!(a_person_leaves_no_versions_and_old_rows_expire, s, {
     assert_eq!((&l["data"][0]["was"]["title"], &l["data"][0]["who"]), (&json!("old"), &json!("expiry")));
 
     s.ok("DELETE", &format!("/api/photos/{}", photo["id"].as_str().unwrap()), As::Admin, None).await;
+    let mut n = (*s.app.schema()).clone();
+    n.tables.get_mut("photos").unwrap().fields["visit"].on_delete = crate::schema::OnDelete::Cascade;
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    let c = s.ok("POST", "/api/customers", As::Admin, Some(json!({ "name": "C", "agent": anna }))).await;
+    s.ok("PATCH", &format!("/api/customers/{}", c["id"].as_str().unwrap()), As::Admin, Some(json!({ "agent": null })))
+        .await;
     s.ok("PATCH", &format!("/admin/people/{anna}"), As::Admin, Some(json!({ "name": "Annabel" }))).await;
     assert!(s.count("select count(*) from _history where body like '%anna@x.de%'").await > 0);
     s.ok("DELETE", &format!("/admin/people/{anna}"), As::Admin, None).await;
     assert_eq!(s.count("select count(*) from _history where body like '%anna@x.de%'").await, 0);
     let l = s.ok("GET", "/admin/history?table=visits&trash=true", As::Admin, None).await;
-    assert_eq!(l["data"].as_array().unwrap().len(), 1, "what went with the person is not in the trash: {l}");
+    assert_eq!(l["data"], json!([]), "what went with the person or would have gone is not in the trash");
+    assert_eq!(s.count("select count(*) from _history where table_name = 'photos'").await, 0, "nor what hung on it");
+    assert_eq!(s.count(&format!("select count(*) from _history where body like '%{anna}%'")).await, 0);
+    assert_eq!(s.count("select count(*) from _history where table_name = 'customers'").await, 2, "the rest stays");
 });
 
 both!(fields_check_and_fill_themselves, s, {
@@ -2762,6 +2859,9 @@ both!(fields_check_and_fill_themselves, s, {
     let v = s.ok("PATCH", &path, As::Admin, Some(json!({ "price": 3 }))).await;
     assert_eq!((&v["total"], &v["label"]), (&json!(6.0), &json!("old / open")), "{v}");
     s.ok("PATCH", &path, As::Admin, Some(json!({ "label": "mine" }))).await;
+    s.undo().await;
+    assert_eq!(s.ok("GET", &path, As::Admin, None).await["label"], "old / open", "undo makes it computed again");
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
     n.tables.get_mut("visits").unwrap().fields["label"].computed = Some("record.title".into());
     assert!(s.send("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await.0 >= 400);
 
@@ -2772,6 +2872,29 @@ both!(fields_check_and_fill_themselves, s, {
     f.insert("level".into(), serde_json::from_value(level).unwrap());
     f["company"].check = Some("record.email != 'a@x.de'".into());
     assert_eq!(crate::access::unveils(&was, &n).as_deref(), Some("users.company.check"));
+    for (table, name, field, options, at) in [
+        (
+            "users",
+            "x",
+            json!({ "type": "text", "personal": true, "computed": "lower(record.name)" }),
+            json!({}),
+            Some("users.x.computed"),
+        ),
+        (
+            "visits",
+            "x",
+            json!({ "type": "text" }),
+            json!({ "expire": "assignee.name == 'Anna'" }),
+            Some("visits.options.expire"),
+        ),
+        ("visits", "x", json!({ "type": "text" }), json!({ "expire": "assignee.role == 'user'" }), None),
+    ] {
+        let mut n = was.clone();
+        let t = n.tables.get_mut(table).unwrap();
+        t.fields.insert(name.into(), serde_json::from_value(field).unwrap());
+        t.options = serde_json::from_value(options).unwrap();
+        assert_eq!(crate::access::unveils(&was, &n).as_deref(), at);
+    }
     let r = &mut n.tables.get_mut("users").unwrap().rules;
     (r.read, r.update) = (Some("record.id == auth.id".into()), Some("record.id == auth.id".into()));
     let r = &mut n.tables.get_mut("customers").unwrap().rules;
@@ -2800,3 +2923,199 @@ both!(import_changes_rows_by_a_unique_field, s, {
         assert_eq!(s.send("POST", "/admin/import/visits", As::Admin, Some(b)).await.0, 422, "{key}");
     }
 });
+
+both!(old_versions_keep_their_values, s, {
+    let apply = async |change: &dyn Fn(&mut Schema)| {
+        let mut n = (*s.app.schema()).clone();
+        change(&mut n);
+        s.send("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await
+    };
+    let r = apply(&|n| {
+        let t = n.tables.get_mut("visits").unwrap();
+        t.options = serde_json::from_value(json!({ "history": 30, "trash": 7 })).unwrap();
+        t.fields.insert("touched".into(), toml::from_str("type = 'datetime'\nauto = 'update'").unwrap());
+    });
+    assert_eq!(r.await.0, 200);
+    let b = json!({ "title": "one", "price": "1234567890123456.78", "hours": 0.1, "done": true, "place": [13.4, 52.5],
+        "tags": ["a"], "meta": { "a": [1.5, "x"] }, "starts_at": "2026-12-28T10:00:00Z", "day": "2026-12-28" });
+    let first = s.ok("POST", "/api/visits", As::Admin, Some(b)).await;
+    let id = first["id"].as_str().unwrap();
+    let at = format!("/api/visits/{id}");
+    s.ok("PATCH", &at, As::Admin, Some(json!({ "price": "1.23" }))).await;
+    s.ok("PATCH", &at, As::Admin, Some(json!({ "price": "2.00", "hours": -1 }))).await;
+    let list = async || {
+        s.ok("GET", &format!("/admin/history?table=visits&record={id}"), As::Admin, None).await["data"].clone()
+    };
+    let l = list().await;
+    assert_eq!((&l[0]["was"]["price"], &l[1]["was"]["price"]), (&json!("1.23"), &json!("1234567890123456.78")));
+    let restore = |h: &Value| format!("/admin/history/{}/restore", h["id"]);
+    let mut now = s.ok("POST", &restore(&l[1]), As::Admin, None).await;
+    let mut was = first.clone();
+    for r in [&mut now, &mut was] {
+        r.as_object_mut().unwrap().retain(|k, _| k != "updated_at" && k != "touched");
+    }
+    assert_eq!(now, was, "no digit is lost");
+    s.ok("PATCH", &at, As::Admin, Some(json!({ "price": "2.00", "hours": -1 }))).await;
+
+    let r = apply(&|n| {
+        let f = &mut n.tables.get_mut("visits").unwrap().fields;
+        f["price"].scale = Some(3);
+        f["hours"].kind = crate::schema::Kind::Text;
+    });
+    assert_eq!(r.await.0, 200);
+    let l = list().await;
+    let (cent, big) = (&l[2]["was"], &l[3]["was"]);
+    assert_eq!((&cent["price"], &cent["hours"]), (&json!("1.230"), &json!("0.1")), "{l}");
+    assert_eq!((&big["price"], &big["title"]), (&Value::Null, &json!("one")), "what does not fit is empty, not wrong");
+
+    s.ok("DELETE", &at, As::Admin, None).await;
+    let r = apply(&|n| {
+        let f = &mut n.tables.get_mut("visits").unwrap().fields;
+        f.insert("region".into(), toml::from_str("type = 'text'\nrequired = true\ndefault = 'EU'").unwrap());
+        f["price"].check = Some("record.price >= 5".into());
+    });
+    assert_eq!(r.await.0, 200);
+    let l = list().await;
+    assert!(l[0]["was"].get("region").is_none());
+    let r = s.send("POST", &restore(&l[0]), As::Admin, None).await;
+    assert_eq!((r.0, &r.1["error"]["fields"]["price"]), (422, &json!("does not pass its check")), "{}", r.1);
+    assert_eq!(apply(&|n| n.tables.get_mut("visits").unwrap().fields["price"].check = None).await.0, 200);
+    let v = s.ok("POST", &restore(&l[0]), As::Admin, None).await;
+    assert_eq!((&v["region"], &v["price"], &v["hours"]), (&json!("EU"), &json!("2.000"), &json!("-1.0")));
+    assert!(v["touched"].as_str().unwrap() > l[0]["was"]["touched"].as_str().unwrap(), "{v}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("copy");
+    let to = match std::env::var("VELESDB_TEST_PG") {
+        Ok(u) if s.app.db.dialect() == crate::sql::Dialect::Sqlite => fresh_database(&u).await,
+        _ => dir.path().join("c.db").to_str().unwrap().to_string(),
+    };
+    let name = backup::create(&s.app, s.app.backups.as_ref()).await.unwrap();
+    backup::restore(s.app.backups.as_ref(), &name, &backup::key(&s.app), &to, &data).await.unwrap();
+    let copy = App::open(Config { database: to, data, ..s.app.config.clone() }).await.unwrap();
+    let mut seen = Vec::new();
+    for app in [&s.app, &copy] {
+        let sql = "select body from _history where body is not null order by id";
+        let rows = app.db.admin_read(sql, &[]).await.unwrap();
+        let of = |b: String| {
+            crate::events::plain(&app.schema(), "visits", &crate::events::parse(&b).unwrap(), app.db.dialect())
+        };
+        seen.push(rows.iter().map(|r| Value::Object(of(r[0].text()))).collect::<Vec<_>>());
+    }
+    assert!(seen[0].len() > 5 && seen[0][0]["meta"] == first["meta"]);
+    assert_eq!(seen[0], seen[1], "the other database reads the same versions");
+});
+
+both!(numbers_that_do_not_fit_stop_nothing, s, {
+    let mut n = (*s.app.schema()).clone();
+    let f = &mut n.tables.get_mut("visits").unwrap().fields;
+    for (k, v) in [
+        ("n", json!({ "type": "int" })),
+        ("x", json!({ "type": "float" })),
+        ("more", json!({ "type": "int", "computed": "record.n + 1" })),
+        ("twice", json!({ "type": "float", "computed": "record.x * 2" })),
+        ("square", json!({ "type": "float", "computed": "record.x * record.x" })),
+        ("sum", json!({ "type": "decimal", "computed": "record.price + record.price" })),
+        ("part", json!({ "type": "int", "check": "record.part + record.n <= 100" })),
+    ] {
+        f.insert(k.into(), serde_json::from_value(v).unwrap());
+    }
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    let b = json!({ "title": "big", "n": i64::MAX, "x": 1e308, "price": "9999999999999999.99" });
+    let v = s.ok("POST", "/api/visits", As::Admin, Some(b)).await;
+    let at = format!("/api/visits/{}", v["id"].as_str().unwrap());
+    assert_eq!(
+        (&v["more"], &v["twice"], &v["square"]),
+        (&json!(i64::MAX), &json!(1.797e308), &json!(1.797e308)),
+        "{v}"
+    );
+    assert_eq!(v["sum"], "9999999999999999.99");
+    assert_eq!(s.send("PATCH", &at, As::Admin, Some(json!({ "part": 1 }))).await.0, 422, "it does not wrap around");
+    for f in ["n * 3 > 5", "0 - n - n < 0", "x * x * x > 1", "price + price > 5", "x / 0 == null"] {
+        assert_eq!(s.titles(f, As::Admin).await, ["big"], "{f}");
+    }
+    let v = s.ok("PATCH", &at, As::Admin, Some(json!({ "x": -1e-200, "n": 2, "price": null }))).await;
+    assert_eq!(
+        (&v["more"], &v["twice"], &v["square"], &v["sum"]),
+        (&json!(3), &json!(-2e-200), &json!(0.0), &Value::Null)
+    );
+});
+
+both!(a_check_tells_nothing_about_closed_fields, s, {
+    let (anna, token) = s.person("anna", "user", "red").await;
+    let of = |list: &[(&str, Value)]| {
+        let mut n = (*s.app.schema()).clone();
+        for (k, f) in list {
+            n.tables.get_mut("visits").unwrap().fields.insert((*k).into(), serde_json::from_value(f.clone()).unwrap());
+        }
+        json!({ "schema": n })
+    };
+    let boss = "auth.role == 'dispatcher'";
+    let limit = |more: Value| {
+        let mut f = json!({ "type": "int" });
+        f.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        ("top", f)
+    };
+    let part = ("part", json!({ "type": "int", "check": "record.part <= record.top" }));
+    let twice = |more: Value| {
+        let mut f = json!({ "type": "int", "computed": "record.top * 2" });
+        f.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        ("twice", f)
+    };
+    for (list, good) in [
+        ([limit(json!({ "hidden": true })), part.clone()], false),
+        ([limit(json!({ "hidden": true })), twice(json!({ "read": boss }))], false),
+        ([limit(json!({ "read": boss })), twice(json!({ "read": "true" }))], false),
+        ([limit(json!({ "read": boss })), twice(json!({ "read": boss }))], true),
+        ([limit(json!({ "read": boss })), twice(json!({ "hidden": true }))], true),
+        ([limit(json!({ "read": boss })), part.clone()], true),
+    ] {
+        let b = of(&list);
+        let r = s.ok("POST", "/admin/schema/diff", As::Admin, Some(b)).await;
+        assert_eq!(r["problems"] == json!([]), good, "{list:?}: {}", r["problems"]);
+    }
+    let own = json!({ "type": "text", "computed": "lower(record.title)", "unique": true, "hidden": true });
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(of(&[limit(json!({ "read": boss })), part, ("own", own)])))
+        .await;
+    s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "Known" }))).await;
+    let b = json!({ "title": "v", "assignee": anna, "top": 50 });
+    let v = s.ok("POST", "/api/visits", As::Admin, Some(b)).await;
+    let at = format!("/api/visits/{}", v["id"].as_str().unwrap());
+    let low = s.send("PATCH", &at, As::Token(&token), Some(json!({ "part": 10 }))).await;
+    assert!(low.0 == 403 && low.1["error"]["fields"]["part"].is_string(), "{}", low.1);
+    assert_eq!(low, s.send("PATCH", &at, As::Token(&token), Some(json!({ "part": 90 }))).await);
+    assert_eq!(s.send("PATCH", &at, As::Admin, Some(json!({ "part": 90 }))).await.0, 422);
+    let (st, v) = s.send("PATCH", &at, As::Token(&token), Some(json!({ "title": "known" }))).await;
+    assert!(st == 409 && !v.to_string().contains("own"), "a hidden field has no name: {v}");
+});
+
+both!(expiry_looks_again_before_it_deletes, s, {
+    let mut n = (*s.app.schema()).clone();
+    let t = "[tables.nodes.fields]\nname = { type = 'text' }\ndone = { type = 'bool' }\nparent = { type = 'link', to = 'nodes', on_delete = 'clear' }\n[tables.nodes.options]\nexpire = 'parent.done == true'";
+    n.tables.insert("nodes".into(), Schema::from_toml(t).unwrap().tables["nodes"].clone());
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    let mut parent = Value::Null;
+    for name in ["top", "middle", "last"] {
+        let b = json!({ "name": name, "done": true, "parent": parent });
+        parent = s.ok("POST", "/api/nodes", As::Admin, Some(b)).await["id"].clone();
+    }
+    crate::history::expire(&s.app).await.unwrap();
+    let l = s.ok("GET", "/api/nodes?sort=name", As::Admin, None).await;
+    let names: Vec<_> = l["data"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["last", "top"], "the first deletion freed the last row");
+});
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wide_row_keeps_its_nulls() {
+    let s = Server::start(None).await;
+    let mut n = (*s.app.schema()).clone();
+    let fields: String = (0..500).map(|k| format!("f{k} = {{ type = 'text' }}\n")).collect();
+    let wide = Schema::from_toml(&format!("[tables.wide.fields]\n{fields}[tables.wide.options]\nhistory = 3")).unwrap();
+    n.tables.insert("wide".into(), wide.tables["wide"].clone());
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    let v = s.ok("POST", "/api/wide", As::Admin, Some(json!({ "f0": "a" }))).await;
+    s.ok("PATCH", &format!("/api/wide/{}", v["id"].as_str().unwrap()), As::Admin, Some(json!({ "f499": "b" }))).await;
+    let l = s.ok("GET", "/admin/history?table=wide", As::Admin, None).await;
+    let now = s.ok("POST", &format!("/admin/history/{}/restore", l["data"][0]["id"]), As::Admin, None).await;
+    assert_eq!((&now["f0"], &now["f499"]), (&json!("a"), &Value::Null), "an empty field comes back empty");
+}

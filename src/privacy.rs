@@ -1,8 +1,11 @@
 use crate::db::Tx;
 use crate::error::Result;
 use crate::jobs;
-use crate::sql::Dialect;
+use crate::schema::{Kind, OnDelete, Schema, USERS};
+use crate::sql::{Dialect, ident};
+use crate::value::Val;
 use serde_json::{Value as Json, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A person who is being deleted, as the service tables know them.
 pub struct Leaving {
@@ -21,6 +24,46 @@ fn gone(d: Dialect) -> &'static str {
     }
 }
 
+type Rows = BTreeMap<String, BTreeSet<String>>;
+
+/// Every link of the schema: its table, its name, the table it leads to and what happens to its row.
+fn links(s: &Schema) -> impl Iterator<Item = (&String, &String, &String, OnDelete)> {
+    let fields = s.tables.iter().flat_map(|(tn, t)| t.fields.iter().map(move |(n, f)| (tn, n, f)));
+    fields.filter(|(.., f)| f.kind == Kind::Link).filter_map(|(tn, n, f)| Some((tn, n, f.to.as_ref()?, f.on_delete)))
+}
+
+/// Rows of the trash that would have gone together with these, had they not been deleted before.
+async fn in_trash(tx: &mut Tx, schema: &Schema, gone: Vec<Vec<Val>>) -> Result<Rows> {
+    let (mut found, mut new) = (Rows::new(), Rows::new());
+    for r in gone {
+        new.entry(r[0].text()).or_default().insert(r[1].text());
+    }
+    let mut seen = new.clone();
+    let (body, ids) = match tx.dialect() {
+        Dialect::Sqlite => ("h.body", "select value from json_each($2)"),
+        Dialect::Postgres => ("h.body::jsonb", "select jsonb_array_elements_text($2::text::jsonb)"),
+    };
+    while !new.is_empty() {
+        let mut next = Rows::new();
+        for (tn, n, to, _) in links(schema).filter(|l| l.3 == OnDelete::Cascade) {
+            let Some(list) = new.get(to) else { continue };
+            let sql = format!(
+                "select h.record_id from _history h where h.table_name = $1 and h.action = 'delete' and {body} ->> '{n}' in ({ids})
+                 and not exists (select 1 from {} t where t.\"id\" = h.record_id)",
+                ident(tn)
+            );
+            for r in tx.query(&sql, &[tn.into(), json!(list).to_string().into()]).await? {
+                if seen.entry(tn.clone()).or_default().insert(r[0].text()) {
+                    found.entry(tn.clone()).or_default().insert(r[0].text());
+                    next.entry(tn.clone()).or_default().insert(r[0].text());
+                }
+            }
+        }
+        new = next;
+    }
+    Ok(found)
+}
+
 impl Leaving {
     pub async fn of(tx: &mut Tx, id: &str) -> Result<Leaving> {
         let email = tx.query("select \"email\" from \"users\" where \"id\" = $1", &[id.into()]).await?;
@@ -29,9 +72,23 @@ impl Leaving {
     }
 
     /// The audit keeps who did what to which id, without the details.
-    pub async fn forget(self, tx: &mut Tx) -> Result<()> {
+    pub async fn forget(self, tx: &mut Tx, schema: &Schema) -> Result<()> {
+        let pg = tx.dialect() == Dialect::Postgres;
         let gone = gone(tx.dialect());
         let (id, email, since) = (&self.id, &self.email, self.since);
+        let now = tx.query(gone, &[since.into()]).await?;
+        let ids =
+            if pg { "select jsonb_array_elements_text($2::text::jsonb)" } else { "select value from json_each($2)" };
+        for (table, list) in in_trash(tx, schema, now).await? {
+            for act in [
+                "delete from _history",
+                "update _events set body = '{}', before = null",
+                "update _files set table_name = null, record_id = null, field = null, created_at = 0",
+            ] {
+                let sql = format!("{act} where table_name = $1 and record_id in ({ids})");
+                tx.query(&sql, &[table.clone().into(), json!(list).to_string().into()]).await?;
+            }
+        }
         tx.query(
             &format!(
                 "update _events set body = '{{}}', before = null where seq <= $1 and (table_name, record_id) in ({gone})"
@@ -47,6 +104,15 @@ impl Leaving {
         )
         .await?;
         tx.query(&format!("delete from _history where (table_name, record_id) in ({gone})"), &[since.into()]).await?;
+        for (tn, n, ..) in links(schema).filter(|l| l.2 == USERS) {
+            let (set, at) = if pg {
+                (format!("jsonb_set(body::jsonb, '{{{n}}}', 'null')::text"), "body::jsonb")
+            } else {
+                (format!("json_set(body, '$.{n}', null)"), "body")
+            };
+            let sql = format!("update _history set body = {set} where table_name = $1 and {at} ->> '{n}' = $2");
+            tx.query(&sql, &[tn.into(), id.into()]).await?;
+        }
         tx.query(
             &format!(
                 "update _files set table_name = null, record_id = null, field = null where (table_name, record_id) in ({gone})"

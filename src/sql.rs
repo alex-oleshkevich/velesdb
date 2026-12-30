@@ -3,6 +3,9 @@ use crate::schema::{Action, Field, Kind, Problem, Schema, USERS};
 use crate::value::{self, Row, Val, scaled, unscaled};
 use serde_json::Value as Json;
 
+/// The largest decimal a field holds, without its point.
+const MOST: i64 = 999_999_999_999_999_999;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
     Sqlite,
@@ -267,12 +270,28 @@ impl<'a> Compiler<'a, '_> {
         if matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div) {
             let whole = ta == Ty::Int && tb == Ty::Int && op != Op::Div;
             let money = matches!((ta, tb), (Ty::Dec(x), Ty::Dec(y)) if x == y) && matches!(op, Op::Add | Op::Sub);
+            // What does not fit becomes the last number that does. An error would close a whole list because of one row,
+            // and tell about numbers the caller may not see.
             if whole || money {
-                return Ok((format!("({sa} {op} {sb})"), ta));
+                let most = unscaled(MOST, if let Ty::Dec(k) = ta { k } else { 0 });
+                let sql = match (self.dialect, whole) {
+                    (Dialect::Sqlite, true) => format!("cast({sa} {op} {sb} as integer)"),
+                    (Dialect::Sqlite, false) => format!("max(min({sa} {op} {sb}, {MOST}), -{MOST})"),
+                    (Dialect::Postgres, true) => format!("velesdb.whole({sa}::numeric {op} {sb}::numeric)"),
+                    (Dialect::Postgres, false) => format!("velesdb.money({sa} {op} {sb}, {most})"),
+                };
+                return Ok((sql, ta));
             }
             let (x, y) = (self.as_float(&sa, ta)?, self.as_float(&sb, tb)?);
             let y = if op == Op::Div { format!("nullif({y}, 0)") } else { y };
-            return Ok((format!("({x} {op} {y})"), Ty::Float));
+            let sql = match (self.dialect, op) {
+                (Dialect::Sqlite, _) => format!("max(min({x} {op} {y}, 1.797e308), -1.797e308)"),
+                (_, Op::Add) => format!("velesdb.plus({x}, {y})"),
+                (_, Op::Sub) => format!("velesdb.plus({x}, -({y}))"),
+                (_, Op::Mul) => format!("velesdb.times({x}, {y})"),
+                _ => format!("velesdb.over({x}, {y})"),
+            };
+            return Ok((sql, Ty::Float));
         }
         let sign = match op {
             Op::Eq => "=",
@@ -772,17 +791,7 @@ pub fn rule_problems(s: &Schema) -> Vec<Problem> {
             }
         }
         let Some(f) = &t.options.expire else { continue };
-        let mut c = Compiler {
-            schema: s,
-            dialect: Dialect::Sqlite,
-            auth: AuthSrc::Values(&nobody),
-            params: Params::Bound(&mut Vec::new()),
-            bypass: true,
-            veil: false,
-            can: None,
-        };
-        let env = Env { table: tn.clone(), record: Some(Base::Alias("t".into())), next: None, filter: true };
-        let done = c.parse_condition(f, &env).map(drop).and_then(|()| {
+        let done = expiry(s, tn, f, false).and_then(|()| {
             // Nobody asks here, so `auth.id == null` would delete every row.
             let e = crate::expr::parse(f).map_err(|e| e.to_string())?;
             let mut asks = e.mentions("auth");
@@ -803,6 +812,22 @@ pub fn rule_problems(s: &Schema) -> Vec<Problem> {
     out
 }
 
+/// Tries a filter that nobody asks. With `veil` it is refused when it looks at personal data.
+pub fn expiry(s: &Schema, table: &str, filter: &str, veil: bool) -> Res<()> {
+    let nobody = Auth::default();
+    let mut c = Compiler {
+        schema: s,
+        dialect: Dialect::Sqlite,
+        auth: AuthSrc::Values(&nobody),
+        params: Params::Bound(&mut Vec::new()),
+        bypass: true,
+        veil,
+        can: None,
+    };
+    let env = Env { table: table.into(), record: Some(Base::Alias("t".into())), next: None, filter: true };
+    c.parse_condition(filter, &env).map(drop)
+}
+
 /// Checks and computed fields look at their own row only: a link would show what the caller may not read.
 fn of_its_row(s: &Schema, table: &str, name: &str, field: &Field, src: &str) -> Res<()> {
     let e = expr::parse(src).map_err(|e| e.to_string())?;
@@ -821,8 +846,8 @@ fn of_its_row(s: &Schema, table: &str, name: &str, field: &Field, src: &str) -> 
                     Some(format!("{from} is computed too"))
                 } else if f.personal && !field.personal {
                     Some(format!("{from} is personal, so this field must be too"))
-                } else if f.hidden && !field.hidden || f.read.is_some() && field.read.is_none() && !field.hidden {
-                    Some(format!("{from} is closed, so this field needs to be hidden or to have a read rule"))
+                } else if !field.hidden && (f.hidden || f.read.is_some() && f.read != field.read) {
+                    Some(format!("{from} is closed, so this field needs the same read rule or to be hidden"))
                 } else {
                     None
                 }
@@ -837,6 +862,14 @@ fn of_its_row(s: &Schema, table: &str, name: &str, field: &Field, src: &str) -> 
     });
     if let Some(bad) = bad {
         return Err(bad);
+    }
+    let reads = e.reads();
+    let find = |hidden: bool| {
+        let own = &s.tables[table].fields;
+        reads.iter().find(|n| own.get(*n).is_some_and(|f| f.auto.is_none() && f.hidden == hidden))
+    };
+    if let (false, Some(shut), Some(open)) = (computed, find(true), find(false)) {
+        return Err(format!("{shut} is hidden, and whoever changes {open} would learn it from the answers"));
     }
     for dialect in [Dialect::Sqlite, Dialect::Postgres] {
         if computed {

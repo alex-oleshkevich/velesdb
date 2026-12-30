@@ -1,4 +1,4 @@
-import { addPasskey, api, ask, av, bare, bars, btn, can, closed, code, copy, day, draw, redrawWith, edit, forget, form, get, go, grid, html, ib, icon, input, kv, label, loadSchema, many, me, mono, none, num, pane, passkey, pin, pins, post, project, query, read, save, schema, sec, setChange, show, size, st, start, sure, sw, tag, titleOf, toast, turnTo, when } from '/studio/app.js';
+import { addPasskey, api, ask, av, bare, bars, btn, can, closed, code, copy, day, draw, redrawWith, edit, exact, forget, form, get, go, grid, html, ib, icon, input, kv, label, loadSchema, many, me, mono, none, num, pane, passkey, pin, pins, post, project, query, read, save, schema, sec, setChange, show, size, st, start, sure, sw, tag, titleOf, toast, turnTo, when } from '/studio/app.js';
 
 export const screens = {};
 const enc = encodeURIComponent;
@@ -268,14 +268,14 @@ const typedCell = (f, s, comma, sheet) => {
     s = s.replace(/(^|[;\t\r\n])("*)'(?='*[=+@-])/g, '$1$2');
     const t = f?.type;
     if (sheet && /^\d+(\.\d+)?$/.test(s) && ['date', 'datetime', 'time'].includes(t)) {
-        // Excel counts days from 1900 and keeps no time zone.
-        const d = new Date(Math.round((Number(s) - 25569) * 86400) * 1000).toISOString();
+        // Excel counts days from 1900 or 1904 and keeps no time zone.
+        const d = new Date(Math.round((Number(s) - sheet) * 86400) * 1000).toISOString();
         return t === 'date' ? d.slice(0, 10) : t === 'time' ? d.slice(11, 19) : new Date(d.slice(0, 19)).toISOString();
     }
     if (sheet && t === 'decimal' && Math.abs(Number(s) - Number(Number(s).toFixed(f.scale ?? 2))) < 1e-9) return Number(s).toFixed(f.scale ?? 2);
     if (RIGHT.includes(t)) {
         const n = comma && /^-?[\d. ]*,\d+$/.test(s) ? s.replace(/[. ]/g, '').replace(',', '.') : s;
-        return t !== 'decimal' && n.trim() && !Number.isNaN(Number(n)) && (t === 'float' || Number.isSafeInteger(Number(n)) || !/^-?\d+$/.test(n)) ? Number(n) : n;
+        return t !== 'decimal' && n.trim() && !Number.isNaN(Number(n)) && (t === 'float' || Number.isSafeInteger(Number(n)) || !Number.isInteger(Number(n))) ? Number(n) : n;
     }
     if (t === 'bool') return { true: true, false: false }[s.toLowerCase()] ?? s;
     if (t === 'point' && /^\s*-?[\d.]+\s*,\s*-?[\d.]+\s*$/.test(s)) return s.split(',').map(Number).reverse();
@@ -299,6 +299,7 @@ function parseCsv(src, sep) {
         else if (x === '\n' && !q) row.push(c.replace(/\r$/, '')), rows.push(row), (row = []), (c = '');
         else c += x;
     }
+    if (q) throw { message: '', fields: { file: 'has a quote that never closes' } };
     if (c || row.length) row.push(c), rows.push(row);
     return rows.filter((r) => r.length > 1 || r[0]);
 }
@@ -321,29 +322,37 @@ async function readXlsx(file) {
         const s = new Blob([new Uint8Array(b.buffer, from, p.size)]).stream();
         return new DOMParser().parseFromString(await new Response(p.packed ? s.pipeThrough(new DecompressionStream('deflate-raw')) : s).text(), 'application/xml');
     };
-    const sheet = all(await xml('xl/workbook.xml'), 'sheet')[0];
+    const book = await xml('xl/workbook.xml');
+    const sheet = all(book, 'sheet')[0];
     const id = sheet && [...sheet.attributes].find((a) => a.localName === 'id' && a.prefix)?.value;
     const path = all(await xml('xl/_rels/workbook.xml.rels'), 'Relationship').find((r) => r.getAttribute('Id') === id)?.getAttribute('Target');
     const main = path && (await xml(path.startsWith('/') ? path.slice(1) : `xl/${path}`));
     if (!main) throw { message: 'The file is not an Excel workbook', fields: {} };
     const text = (x) => all(x, 't').filter((t) => t.parentNode.localName !== 'rPh').map((t) => t.textContent).join('');
     const shared = all(await xml('xl/sharedStrings.xml'), 'si').map(text);
-    return all(main, 'row').map((r) => {
+    const rows = all(main, 'row').map((r) => {
         const row = [];
         for (const c of all(r, 'c')) {
             const at = [...(c.getAttribute('r') || '').replace(/\d+$/, '')].reduce((n, x) => n * 26 + x.charCodeAt(0) - 64, 0) - 1;
             const v = all(c, 'v')[0]?.textContent ?? '';
             const t = c.getAttribute('t');
-            row[at < 0 ? row.length : at] = t === 's' ? shared[v] : t === 'inlineStr' ? text(c) : t === 'b' ? (v === '1' ? 'true' : 'false') : t === 'e' ? '' : v;
+            if (t === 'e') throw { message: '', fields: { file: `has an error in cell ${c.getAttribute('r')}: ${v}` } };
+            row[at < 0 ? row.length : at] = t === 's' ? shared[v] : t === 'inlineStr' ? text(c) : t === 'b' ? (v === '1' ? 'true' : 'false') : v;
         }
         return Array.from(row, (x) => x ?? '');
     }).filter((r) => r.some(Boolean));
+    // Day 0 of the workbook, in days before 1970.
+    rows.epoch = ['1', 'true'].includes(all(book, 'workbookPr')[0]?.getAttribute('date1904')) ? 24107 : 25569;
+    return rows;
 }
 /** Columns and rows of a file, and what turns a cell into a value of a field. */
 async function readTable(file) {
     const bad = (m) => ({ message: '', fields: { file: m } });
     const as = (rows, cell) => ({ names: rows[0]?.map((n) => String(n).trim()) || [], rows: rows.slice(1), cell });
-    if (/\.xlsx$/i.test(file.name)) return as(await readXlsx(file), (f, s) => typedCell(f, s, false, true));
+    if (/\.xlsx$/i.test(file.name)) {
+        const rows = await readXlsx(file);
+        return as(rows, (f, s) => typedCell(f, s, false, rows.epoch));
+    }
     const text = (await file.text()).replace(/^\ufeff/, '');
     if (!/\.(geo)?json$/i.test(file.name)) {
         const sep = separator(text);
@@ -351,14 +360,14 @@ async function readTable(file) {
     }
     let l;
     try {
-        l = JSON.parse(text);
+        l = JSON.parse(text, exact);
     } catch {
         throw bad('is not JSON');
     }
     if (l?.type === 'FeatureCollection') l = (l.features || []).map((f) => ({ ...(f.id === undefined ? {} : { id: f.id }), ...f.properties, geometry: f.geometry }));
     if (!Array.isArray(l) || l.some((r) => !r || typeof r !== 'object' || Array.isArray(r))) throw bad('must hold a list of objects or GeoJSON features');
     const names = [...new Set(l.flatMap(Object.keys))];
-    return { names, rows: l.map((r) => names.map((n) => r[n])), cell: (f, v) => v };
+    return { names, rows: l.map((r) => names.map((n) => r[n])), cell: (f, v) => (f?.type === 'float' && /^-?\d+$/.test(v) ? Number(v) : v) };
 }
 const from = (t, id) => {
     const back = Object.entries(project.schema.tables).flatMap(([n, d]) => Object.entries(d.fields).filter(([, f]) => f.to === t).map(([f]) => [n, f]));
@@ -556,9 +565,9 @@ async function versions(t, r) {
     const fields = project.schema.tables[t].fields;
     let now = r;
     return l.length ? l.map((h) => {
-        const diff = h.was ? Object.keys(fields).filter((n) => JSON.stringify(h.was[n] ?? null) !== JSON.stringify(now[n] ?? null)) : [];
+        const diff = h.was ? Object.keys(fields).filter((n) => n in h.was && JSON.stringify(h.was[n]) !== JSON.stringify(now[n] ?? null)) : [];
         const after = now;
-        if (h.was) now = h.was;
+        now = { ...now, ...h.was };
         return html`${sec(html`${{ insert: 'Created', update: 'Changed', delete: 'Deleted' }[h.action]} <span class="faint">${when(h.at)} ${h.name || actor(h.who)}</span>`, h.was && diff.length > 0 && can('developer') && btn('Restore', { i: 'undo-2', k: 'g', do: 'restore', v: h.id }))}${kv(diff.map((n) => [n, closed(fields[n]) ? veil() : html`<s class="faint">${cell(fields[n], h.was[n], n)}</s> ${cell(fields[n], after[n], n)}`]))}`;
     }) : none('No versions yet');
 }

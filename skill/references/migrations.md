@@ -31,8 +31,8 @@ touched = { type = "datetime", auto = "update" }
 ```
 
 - Types: `text`, `email`, `url`, `markdown`, `int`, `float`, `decimal`, `bool`, `datetime`, `date`, `time`, `uuid`, `choice`, `choices`, `link`, `point`, `files`, `json`.
-- `pattern` fits the whole text. `check` reads fields of its own row, no links and no `auth`; a check that comes out as null passes. Rows that exist already are not looked at.
-- `computed` is `text`, `int`, `float`, `decimal` or `bool`, made of fields of the row with `+ - * /`, comparisons, `lower`, `length`, `contains`, `starts_with`; `+` joins texts. It is null when a part is null.
+- `pattern` fits the whole text. `check` reads fields of its own row, no links and no `auth`; a check that comes out as null passes. Rows that exist already are not looked at. A check may not compare a `hidden` field with an open one, and whoever may not read one field of a check may not change the others.
+- `computed` is `text`, `int`, `float`, `decimal` or `bool`, made of fields of the row with `+ - * /`, comparisons, `lower`, `length`, `contains`, `starts_with`; `+` joins texts. It is null when a part is null. A number that does not fit becomes the largest one that does. A source with a `read` rule asks for the same rule or `hidden`.
 - Nobody sends a `computed` or `auto` field. A field with values cannot become computed: add a new one.
 
 Options of a table, all off by default:
@@ -45,7 +45,7 @@ history = 90
 expire = "status == 'done' && updated_at < ago('90d')"
 ```
 
-`search` finds words by their beginnings in these text fields; a field that is `hidden` or has a `read` rule is refused. `trash` and `history` are days. `expire` is a filter and deletes the rows it is true for, once an hour, into the trash when there is one; it cannot use `auth`.
+`search` finds words by their beginnings in these text fields; a field that is `hidden` or has a `read` rule is refused. A query has at most 16 words. `trash` and `history` are days; a deleted row lives `trash` days when both are set. `expire` is a filter and deletes the rows it is true for, once an hour, into the trash when there is one; it cannot use `auth`.
 
 - One migration is one transaction. If a value does not fit a new type, nothing changes.
 - Dropping a field or a table and `raw` make a backup first.

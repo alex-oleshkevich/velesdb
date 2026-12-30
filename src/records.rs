@@ -14,6 +14,7 @@ type Columns = Vec<(String, Field)>;
 
 pub const CLOSED: &str = "is personal data, and your account in the studio may not see it";
 pub const GRANTS: &str = "opens data in the app, and your account in the studio may not see personal data";
+pub const FAILED: &str = "does not pass its check";
 pub const MAX_LIMIT: usize = 1000;
 const MAX_CHILDREN: usize = 100;
 
@@ -285,12 +286,18 @@ impl<'a> Scope<'a> {
             if !by_words.is_empty()
                 && !(self.veil && by_words.iter().any(|n| t.fields.get(n).is_none_or(|f| f.personal)))
             {
+                // Words are cut as the index cuts them: Postgres after `lower`, SQLite with the marks inside a word.
+                let pg = self.db.dialect() == Dialect::Postgres;
+                let s = if pg { s.to_lowercase() } else { s.to_string() };
+                let mark = |c: char| !pg && ('\u{300}'..='\u{36f}').contains(&c);
                 let words: Vec<String> = s
-                    .split(|c: char| !c.is_alphanumeric())
-                    .filter(|w| !w.is_empty())
-                    .take(16)
-                    .map(str::to_lowercase)
+                    .split(|c: char| !c.is_alphanumeric() && !mark(c))
+                    .filter(|w| w.contains(char::is_alphanumeric))
+                    .map(str::to_string)
                     .collect();
+                if words.len() > 16 {
+                    return Err(Error::bad("search: at most 16 words"));
+                }
                 out.push(if words.is_empty() {
                     "(1=0)".into()
                 } else {
@@ -734,6 +741,45 @@ impl<'a> Scope<'a> {
         Ok(out)
     }
 
+    /// A person learns nothing about fields they do not know.
+    fn known(&self, t: &Table, mut e: Error) -> Error {
+        if self.person.is_some() {
+            e.fields.retain(|n, _| self.visible(t, n).is_some());
+        }
+        e
+    }
+
+    /// The answer of a check tells about every field it reads, so whoever may not read one of them changes none.
+    async fn may_ask(&self, tx: &mut Tx, table: &str, row: &Row, old: &Row, checks: &[(&String, &str)]) -> Result<()> {
+        let t = self.table(table)?;
+        let mut errors = IndexMap::new();
+        let mut personal = false;
+        for (n, src) in checks {
+            let reads = expr::parse(src).map(|e| e.reads()).unwrap_or_default();
+            for f in reads.iter().filter(|r| !row.contains_key(*r)).filter_map(|r| t.fields.get(r)) {
+                let veiled = self.veil && f.personal;
+                let shut = match f.read.as_deref().filter(|_| self.person.is_some()) {
+                    Some(rule) => !self.holds(tx, table, rule, None, old).await?,
+                    None => false,
+                };
+                if veiled || shut {
+                    personal |= veiled;
+                    let mut own: Vec<&String> = reads.iter().filter(|r| row.contains_key(*r)).collect();
+                    if own.is_empty() {
+                        own.push(n);
+                    }
+                    let why = if veiled { "is checked against personal data" } else { "you may not change this" };
+                    errors.extend(own.into_iter().map(|n| (n.clone(), why.to_string())));
+                }
+            }
+        }
+        match errors.is_empty() {
+            true => Ok(()),
+            false if personal => Err(self.known(t, Error::invalid(errors))),
+            false => Err(self.known(t, Error { fields: errors, ..Error::forbidden("the rules do not allow this") })),
+        }
+    }
+
     /// For a person it is called after the change is written: a caller the rules refuse learns nothing from a check.
     async fn hold_checks(&self, tx: &mut Tx, table: &str, row: &Row, old: Option<&Row>) -> Result<()> {
         let t = self.table(table)?;
@@ -746,14 +792,16 @@ impl<'a> Scope<'a> {
         if list.is_empty() {
             return Ok(());
         }
+        if let Some(old) = old {
+            self.may_ask(tx, table, row, old, &list).await?;
+        }
         let mut params = Vec::new();
         let sql = crate::sql::checks(self.schema, table, &whole, &list, self.db.dialect(), &mut params);
         let said = tx.query(&sql.map_err(Error::internal)?, &params).await?.swap_remove(0);
         // The text of the check may name fields the caller does not know.
         let failed = list.iter().zip(said).filter(|(_, ok)| !ok.truthy());
-        let errors: IndexMap<String, String> =
-            failed.map(|((n, _), _)| ((*n).clone(), "does not pass its check".into())).collect();
-        if errors.is_empty() { Ok(()) } else { Err(Error::invalid(errors)) }
+        let errors: IndexMap<String, String> = failed.map(|((n, _), _)| ((*n).clone(), FAILED.into())).collect();
+        if errors.is_empty() { Ok(()) } else { Err(self.known(t, Error::invalid(errors))) }
     }
 
     fn fill(t: &Table, row: &mut Row, fresh: bool, now: &str) {
@@ -799,7 +847,7 @@ impl<'a> Scope<'a> {
             // Before the database finds a taken address: signing up must not tell that it is known.
             self.hold_checks(tx, table, &row, None).await?;
         }
-        tx.query(&sql, &params).await?;
+        tx.query(&sql, &params).await.map_err(|e| self.known(t, e.into()))?;
         if self.person.is_some() {
             self.hold_checks(tx, table, &row, None).await?;
         }
@@ -833,14 +881,27 @@ impl<'a> Scope<'a> {
 
     /// Puts a deleted row back as it was. Its files were never let go.
     pub async fn bring_back(&self, tx: &mut Tx, table: &str, row: &Row) -> Result<Row> {
+        let t = self.table(table)?;
         let mut row = row.clone();
-        row.insert("updated_at".into(), iso(now_ms()).into());
+        // Fields that were made after it was deleted.
+        for (n, f) in t.fields.iter().filter(|(_, f)| !f.made_here()) {
+            match &f.default {
+                _ if row.contains_key(n) => {}
+                Some(d) => drop(row.insert(n.clone(), d.clone())),
+                None if f.required => return Err(Error::field(n, "is required")),
+                None => {}
+            }
+        }
+        let now = iso(now_ms());
+        row.insert("updated_at".into(), now.clone().into());
+        Self::fill(t, &mut row, false, &now);
+        self.hold_checks(tx, table, &row, None).await?;
         let mut params = Vec::new();
         let (cols, vals): (Vec<_>, Vec<_>) = self.stored(table, &row, &mut params)?.into_iter().unzip();
         let sql = format!("insert into {} ({}) values ({})", ident(table), cols.join(", "), vals.join(", "));
         tx.query(&sql, &params).await?;
         let id = row["id"].as_str().unwrap_or_default();
-        crate::files::claim(tx, self.table(table)?, table, id, &row, None).await?;
+        crate::files::claim(tx, t, table, id, &row, None).await?;
         self.get_in(tx, table, id, None).await?.ok_or_else(Error::not_found)
     }
 
@@ -913,7 +974,7 @@ impl<'a> Scope<'a> {
         params.push(id.into());
         let sql =
             format!("update {} set {} where \"id\" = ${} returning \"id\"", ident(table), set.join(", "), params.len());
-        if tx.query(&sql, &params).await?.is_empty() {
+        if tx.query(&sql, &params).await.map_err(|e| self.known(t, e.into()))?.is_empty() {
             return Err(Error::forbidden("the update rule does not allow this"));
         }
         self.hold_checks(tx, table, &row, Some(&old)).await?;
@@ -981,7 +1042,7 @@ impl<'a> Scope<'a> {
             true if self.person.is_some() => Err(Error::forbidden("the delete rule does not allow this")),
             true => Err(Error::not_found()),
             false => match person {
-                Some(p) => p.forget(tx).await,
+                Some(p) => p.forget(tx, self.schema).await,
                 None => Ok(()),
             },
         }
