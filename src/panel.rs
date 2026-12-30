@@ -785,7 +785,12 @@ fn local(c: &tokio_postgres::Config) -> bool {
 
 async fn connect(c: &tokio_postgres::Config) -> anyhow::Result<deadpool_postgres::Object> {
     let pool = crate::db::pool_of(c.clone())?;
-    pool.get().await.map_err(|e| anyhow::anyhow!("Postgres at {} does not let the panel in: {e}", at(c)))
+    let why = |e| match e {
+        // Without its reason the error of a pool says nothing.
+        deadpool_postgres::PoolError::Backend(e) => anyhow::Error::from(e),
+        e => e.into(),
+    };
+    pool.get().await.map_err(|e| why(e).context(format!("Postgres at {} does not let the panel in", at(c))))
 }
 
 async fn set_server(State(app): St, c: Caller, Body2(n): Body2<Server>) -> Out {
