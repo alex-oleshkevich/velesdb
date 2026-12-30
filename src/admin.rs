@@ -853,24 +853,25 @@ async fn person_change(State(app): St, c: Caller, Path(id): Path<String>, Body2(
     }
     let mut tx = app.db.write(Who::Admin).await?;
     tx.by(&who.user).await?;
-    // The row of the person before the one of the account, like `auth::stands`.
+    let ms: Option<Val> = match &until {
+        None => None,
+        Some(Value::Null) => Some(Val::Null),
+        Some(v) => {
+            let t = v
+                .as_str()
+                .and_then(|s| crate::value::norm_time(s).ok())
+                .ok_or_else(|| Error::field("banned_until", "must be a time"))?;
+            Some(t.parse::<jiff::Timestamp>().map_err(Error::internal)?.as_millisecond().into())
+        }
+    };
+    // Everybody locks the owners first, then the person, then the account.
+    if ms.as_ref().is_some_and(|m| *m != Val::Null) {
+        crate::http::keep_an_owner(&mut tx, &id).await?;
+    }
     let row = crate::records::Scope { staff: true, ..c.scope(&app, &schema) }
         .update_in(&mut tx, USERS, &id, &r, None)
         .await?;
-    if let Some(u) = &until {
-        let ms: Val = match u {
-            Value::Null => Val::Null,
-            v => {
-                let t = v
-                    .as_str()
-                    .and_then(|s| crate::value::norm_time(s).ok())
-                    .ok_or_else(|| Error::field("banned_until", "must be a time"))?;
-                t.parse::<jiff::Timestamp>().map_err(Error::internal)?.as_millisecond().into()
-            }
-        };
-        if ms != Val::Null {
-            crate::http::keep_an_owner(&mut tx, &id).await?;
-        }
+    if let Some(ms) = ms {
         tx.query("update _accounts set banned_until = $1 where user_id = $2", &[ms, id.clone().into()]).await?;
         tx.query("delete from _sessions where user_id = $1", &[id.clone().into()]).await?;
     }

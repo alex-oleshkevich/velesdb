@@ -182,7 +182,11 @@ pub async fn list(State(app): St, c: Caller) -> Result<Json<Value>> {
 pub async fn remove(State(app): St, c: Caller, Path(id): Path<String>) -> Result<StatusCode> {
     let (_, s) = c.signed_in()?;
     auth::need_sudo(s)?;
-    app.db.admin("delete from _passkeys where id = $1 and user_id = $2", &[id.into(), s.user.clone().into()]).await?;
+    let mut tx = app.db.write(crate::db::Who::Admin).await?;
+    auth::stands(&mut tx, &s.user, &[]).await?;
+    tx.query("delete from _passkeys where id = $1 and user_id = $2", &[id.into(), s.user.clone().into()]).await?;
+    auth::drop_tickets(&mut tx, &s.user).await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

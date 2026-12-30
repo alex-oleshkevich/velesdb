@@ -637,6 +637,10 @@ pub async fn stands(tx: &mut crate::db::Tx, id: &str, ways: &[Way<'_>]) -> Resul
     if !lock.is_empty() {
         tx.query(&format!("select 1 from \"users\" where \"id\" = $1{lock}"), &[id.into()]).await?;
     }
+    let once = format!(
+        "delete from _codes where user_id = $1 and hash = $2 and kind = 'mfa' and expires_at > {} returning 1",
+        now_ms()
+    );
     for way in ways {
         let (sql, v) = match way {
             Way::Email(v) => ("select 1 from \"users\" where \"id\" = $1 and \"email\" = $2", v),
@@ -644,7 +648,7 @@ pub async fn stands(tx: &mut crate::db::Tx, id: &str, ways: &[Way<'_>]) -> Resul
             Way::Identity(v) => ("select 1 from _identities where user_id = $1 and provider = $2", v),
             Way::Passkey(v) => ("select 1 from _passkeys where user_id = $1 and id = $2", v),
             Way::Session(v) => ("select 1 from _sessions where user_id = $1 and id = $2", v),
-            Way::Ticket(v) => ("delete from _codes where user_id = $1 and hash = $2 and kind = 'mfa' returning 1", v),
+            Way::Ticket(v) => (once.as_str(), v),
             Way::Totp => ("select 1 from _accounts where user_id = $1 and totp <> $2", &""),
         };
         let lock = if matches!(way, Way::Ticket(_)) { "" } else { lock };
@@ -699,7 +703,7 @@ pub async fn drop_ways_in_tx(tx: &mut crate::db::Tx, id: &str) -> Result<()> {
 }
 
 /// A ticket for the second factor is worth as much as the first one, which has just been taken away.
-async fn drop_tickets(tx: &mut crate::db::Tx, id: &str) -> Result<()> {
+pub async fn drop_tickets(tx: &mut crate::db::Tx, id: &str) -> Result<()> {
     tx.query("delete from _codes where user_id = $1 and kind = 'mfa'", &[id.into()]).await?;
     Ok(())
 }

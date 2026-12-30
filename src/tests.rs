@@ -2088,6 +2088,9 @@ both!(sign_up_hides_an_address_that_the_schema_looks_at, s, {
     let once = crate::crypto::sha(ticket().await);
     open(Way::Ticket(&once)).await.unwrap();
     assert_eq!(open(Way::Ticket(&once)).await.err(), Some("expired"));
+    let late = crate::crypto::sha(ticket().await);
+    s.app.db.admin("update _codes set expires_at = 1 where hash = $1", &[late.clone().into()]).await.unwrap();
+    assert_eq!(open(Way::Ticket(&late)).await.err(), Some("expired"));
     let ticket = ticket().await;
     pass("second password", Way::Email(&now)).await.unwrap();
     let gone = [
