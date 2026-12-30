@@ -460,7 +460,7 @@ screens.data = async ([t, id], q) => {
             };
             const keys = into.filter((n) => n === 'id' || def.fields[n].unique);
             const columns = file.names.map((n, k) => ({ name: `c${k}`, label: n || `Column ${k + 1}`, type: 'select', options: [['', 'Skip'], ...into.map((x) => [x, x])], value: guess(n, k) }));
-            const done = await ask(`Import ${many(file.rows.length, 'row')}`, [...columns, { name: 'key', label: 'Update records with the same', type: 'select', options: keys, value: 'id' }, { name: 'skip', label: 'Skip bad rows', type: 'bool', value: false }], 'Import', async (v) => {
+            await ask(`Import ${many(file.rows.length, 'row')}`, [...columns, { name: 'key', label: 'Update records with the same', type: 'select', options: keys, value: 'id' }, { name: 'skip', label: 'Skip bad rows', type: 'bool', value: false }], 'Import', async (v) => {
                 const to = file.names.map((_, k) => v[`c${k}`]);
                 const twice = to.findIndex((x, k) => x && to.indexOf(x) < k);
                 if (twice >= 0) throw { message: '', fields: { [`c${twice}`]: 'is taken by another column' } };
@@ -472,9 +472,13 @@ screens.data = async ([t, id], q) => {
                     let saved = 0;
                     const errors = [];
                     for (let k = 0; k < rows.length; k += 500) {
-                        const r = await post(`/admin/import/${enc(t)}`, { rows: rows.slice(k, k + 500), key: v.key, ...o });
+                        const r = await post(`/admin/import/${enc(t)}`, { rows: rows.slice(k, k + 500), key: v.key, ...o }).catch((e) => {
+                            if (saved) e.message = `${num(saved)} saved, then: ${e.message}`;
+                            throw e;
+                        });
                         saved += r.saved;
                         errors.push(...r.errors.map((e) => [k + e.row, why(e)]));
+                        if (errors.length && !o.check && !o.skip_bad) break;
                     }
                     return { saved, errors };
                 };
@@ -484,11 +488,14 @@ screens.data = async ([t, id], q) => {
                     if (errors.length) throw { message: 'Nothing is saved', fields: Object.fromEntries(errors.slice(0, 5).map(([k, w]) => [`Row ${k}:`, w])) };
                 }
                 const { saved, errors } = await run({ skip_bad: v.skip });
-                if (errors.length) show(`${num(saved)} saved, ${num(errors.length)} skipped`, grid([{ h: 'Row', m: 's', v: (e) => num(e[0]) }, { h: 'Error', m: 't', v: (e) => e[1] }], errors.slice(0, 100)));
-                else toast(`${num(saved)} saved`);
+                // Not after `ask`, which ends early when its window is closed. A redraw removes open dialogs, so it goes first.
+                setTimeout(async () => {
+                    await draw();
+                    if (errors.length) show(`${num(saved)} saved, ${num(rows.length - saved)} not`, grid([{ h: 'Row', m: 's', v: (e) => num(e[0]) }, { h: 'Error', m: 't', v: (e) => e[1] }], errors.slice(0, 100)));
+                    else toast(`${num(saved)} saved`);
+                });
                 return true;
             });
-            if (done) draw();
         },
         pin: () => (pin(t), draw()),
     };

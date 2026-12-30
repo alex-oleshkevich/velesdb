@@ -39,7 +39,7 @@ velesdb-panel serve --hosts docker,prod \
 
 ```
 gh attestation verify velesdb-*.tar.gz --repo alex-oleshkevich/velesdb
-gh attestation verify oci://ghcr.io/alex-oleshkevich/velesdb:0.1.0 --repo alex-oleshkevich/velesdb
+gh attestation verify oci://ghcr.io/alex-oleshkevich/velesdb:<версия> --repo alex-oleshkevich/velesdb
 ```
 
 ## Разработка

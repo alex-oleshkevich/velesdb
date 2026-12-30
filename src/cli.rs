@@ -1088,10 +1088,11 @@ async fn database(c: DbCmd, out: &Output) -> Result<()> {
             for (t, r) in codegen::seed(&schema, rows) {
                 by.entry(t).or_default().push(r.into());
             }
+            let mut done = Vec::new();
             for (t, r) in by {
-                import(&s, &t, r, false, None).await?;
+                done.push(import(&s, &t, r, false, None).await?);
             }
-            Ok(())
+            out.show(&done.into(), String::new)
         }
         DbCmd::Import { table: t, file, skip_bad, key } => {
             let src = std::fs::read_to_string(&file).with_context(|| format!("cannot read {}", file.display()))?;
@@ -1115,29 +1116,38 @@ async fn database(c: DbCmd, out: &Output) -> Result<()> {
                 })
                 .collect()
             };
-            import(&s, &t, rows, skip_bad, key.as_deref()).await
+            let done = import(&s, &t, rows, skip_bad, key.as_deref()).await?;
+            out.show(&done, String::new)
         }
     }
 }
 
-async fn import(s: &Server, t: &str, rows: Vec<Value>, skip_bad: bool, key: Option<&str>) -> Result<()> {
-    let (mut saved, mut bad) = (0, 0);
+async fn import(s: &Server, t: &str, rows: Vec<Value>, skip_bad: bool, key: Option<&str>) -> Result<Value> {
+    let mut saved = 0;
     // All rows are tried before the first is saved: a file is not left half in the table.
-    for check in [true, false] {
+    let passes: &[bool] = if skip_bad { &[false] } else { &[true, false] };
+    for &check in passes {
+        let mut good = true;
         for (k, part) in rows.chunks(500).enumerate() {
             let b = json!({ "rows": part, "skip_bad": skip_bad, "check": check, "key": key });
-            let v = s.call("POST", &format!("/admin/import/{t}"), Some(b)).await?;
+            let v = s.call("POST", &format!("/admin/import/{t}"), Some(b)).await.inspect_err(|_| {
+                if saved > 0 {
+                    eprintln!("{t}: {saved} of {} rows are already saved", rows.len());
+                }
+            })?;
             saved += v["saved"].as_i64().unwrap_or(0);
-            for e in v["errors"].as_array().into_iter().flatten().filter(|_| check) {
-                bad += 1;
+            for e in v["errors"].as_array().into_iter().flatten() {
+                good = false;
                 let row = k as i64 * 500 + e["row"].as_i64().unwrap_or(0);
                 eprintln!("row {row}: {} {}", e["message"].as_str().unwrap_or(""), e["fields"]);
             }
+            // The try does not see a value that repeats in another part of the file.
+            ensure!(check || skip_bad || good, "{t}: only the first {saved} of {} rows are saved", rows.len());
         }
-        ensure!(skip_bad || bad == 0, "{t}: nothing is saved, {bad} bad rows");
+        ensure!(!check || good, "{t}: nothing is saved");
     }
-    eprintln!("{t}: {saved} rows");
-    Ok(())
+    eprintln!("{t}: {saved} of {} rows", rows.len());
+    Ok(json!({ "table": t, "saved": saved, "bad": rows.len() as i64 - saved }))
 }
 
 fn generate(what: &str, out: Option<PathBuf>, check: bool, schema: &Path) -> Result<()> {

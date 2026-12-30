@@ -116,7 +116,7 @@ async fn a_project_from_the_command_line() {
     let schema = p.path("work/schema.toml");
     append(
         &schema,
-        "[tables.visits.fields]\ntitle = { type = \"text\", required = true }\nhours = { type = \"int\" }\n[tables.visits.rules]\nread = \"auth.role == 'admin'\"\n",
+        "[tables.visits.fields]\ntitle = { type = \"text\", required = true, unique = true }\nhours = { type = \"int\" }\n[tables.visits.rules]\nread = \"auth.role == 'admin'\"\n",
     );
     assert_eq!(p.run(&["status"], "").0, 3);
     p.ok(&["migration", "diff", "visits"], "");
@@ -125,8 +125,15 @@ async fn a_project_from_the_command_line() {
     p.ok(&["status"], "");
 
     std::fs::write(p.path("work/v.csv"), "title,hours\n\"a, b\",2\nc,3\n").unwrap();
-    p.ok(&["db", "import", "visits", "v.csv"], "");
+    let done: Value = serde_json::from_str(&p.ok(&["--json", "db", "import", "visits", "v.csv"], "")).unwrap();
+    assert_eq!(done, json!({ "table": "visits", "saved": 2, "bad": 0 }));
     p.ok(&["db", "seed", "--rows", "5"], "");
+    let twice: String = (0..=500).map(|n| format!("n{},7\n", n % 500)).collect();
+    std::fs::write(p.path("work/twice.csv"), format!("title,hours\n{twice}")).unwrap();
+    assert_eq!(p.run(&["db", "import", "visits", "twice.csv"], "").0, 1, "row 501 repeats row 1");
+    let done: Value =
+        serde_json::from_str(&p.ok(&["--json", "db", "import", "--skip-bad", "visits", "twice.csv"], "")).unwrap();
+    assert_eq!(done, json!({ "table": "visits", "saved": 0, "bad": 501 }), "500 are there since the first time");
     let rows: Value =
         serde_json::from_str(&p.ok(&["--json", "db", "query", "select title, hours from visits where hours = 2"], ""))
             .unwrap();
