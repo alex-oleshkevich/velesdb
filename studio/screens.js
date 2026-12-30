@@ -383,11 +383,12 @@ async function readTable(file) {
     } catch {
         throw bad('is not JSON');
     }
-    if (l?.type === 'FeatureCollection') l = (l.features || []).map((f) => {
-        const properties = Object.entries(f.properties ?? {}).map(([n, v]) =>
-            [/^(properties\.)*(id|geometry)$/.test(n) ? `properties.${n}` : n, v]);
-        return { ...(f.id === undefined ? {} : { id: f.id }), ...Object.fromEntries(properties), geometry: f.geometry };
-    });
+    if (l?.type === 'FeatureCollection') {
+        const list = l.features || [];
+        const taken = list.some((f) => f.id !== undefined) ? /^(properties\.)*(id|geometry)$/ : /^(properties\.)*geometry$/;
+        const own = (f) => Object.fromEntries(Object.entries(f.properties ?? {}).map(([n, v]) => [taken.test(n) ? `properties.${n}` : n, v]));
+        l = list.map((f) => ({ ...(f.id === undefined ? {} : { id: f.id }), ...own(f), geometry: f.geometry }));
+    }
     if (!Array.isArray(l) || l.some((r) => !r || typeof r !== 'object' || Array.isArray(r))) throw bad('must hold a list of objects or GeoJSON features');
     const names = [...new Set(l.flatMap(Object.keys))];
     return { names, rows: l.map((r) => names.map((n) => r[n])), cell: (f, v) => (!(v instanceof Exact) ? v : f?.type === 'decimal' && !/e/i.test(v.s) ? v.s : f?.type === 'int' && whole(v.s) ? Number(v.s) : v) };

@@ -716,7 +716,28 @@ both!(files_follow_their_row, s, {
     assert_eq!(s.send("PATCH", &path, As::Admin, Some(json!({ "file": [id] }))).await.0, 422);
     s.ok("DELETE", &path, As::Admin, None).await;
     again["file"] = json!([id]);
-    assert_eq!(s.send("POST", "/api/photos", As::Admin, Some(again)).await.0, 422);
+    assert_eq!(s.send("POST", "/api/photos", As::Admin, Some(again.clone())).await.0, 422);
+
+    let h: Value = up(a.clone(), b"new").await.unwrap().json().await.unwrap();
+    again["file"] = json!([h["data"][0]["id"]]);
+    s.ok("POST", "/api/photos", As::Admin, Some(again)).await;
+    let tied = "select count(*) from _files where table_name = 'photos'";
+    crate::history::sweep(&s.app).await.unwrap();
+    assert_eq!(s.count(tied).await, 2, "the trash still holds the old file");
+    s.app.db.admin("delete from _history where table_name = 'photos'", &[]).await.unwrap();
+    crate::history::sweep(&s.app).await.unwrap();
+    assert_eq!(s.count(tied).await, 1, "the row that came after does not");
+    let new = h["data"][0]["id"].as_str().unwrap();
+    let options = with_options(&s, "photos", json!({ "trash": 7, "history": 7 }));
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(options)).await;
+    let w = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "w" }))).await;
+    s.ok("PATCH", &path, As::Admin, Some(json!({ "file": [], "visit": w["id"] }))).await;
+    s.ok("DELETE", &format!("/files/{new}"), As::Admin, None).await;
+    let l = s.ok("GET", "/admin/history?table=photos", As::Admin, None).await;
+    let back = v["id"].clone();
+    let v = s.ok("POST", &format!("/admin/history/{}/restore", l["data"][0]["id"]), As::Admin, None).await;
+    assert_eq!(v["visit"], back);
+    assert_eq!(v["file"], json!([]), "a deleted file does not stop the row");
 });
 
 both!(live_changes, s, {
@@ -2044,6 +2065,19 @@ both!(sign_up_hides_a_collision_on_email_length, s, {
     let known = s.send("POST", "/auth/sign-up", As::Visitor, up("ann@x.de")).await;
     assert_eq!(known.0, 202);
     assert_eq!(known, s.send("POST", "/auth/sign-up", As::Visitor, up("new@x.de")).await);
+
+    let mut n = (*s.app.schema()).clone();
+    let f = &mut n.tables.get_mut("users").unwrap().fields;
+    f.shift_remove("size");
+    f.insert("handle".into(), serde_json::from_value(json!({ "type": "text" })).unwrap());
+    let key = json!({ "type": "text", "computed": "lower(record.handle)", "unique": true, "hidden": true });
+    f.insert("handle_key".into(), serde_json::from_value(key).unwrap());
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    let up = |e: &str, h: &str| Some(json!({ "email": e, "password": "long enough", "handle": h }));
+    assert_eq!(s.send("POST", "/auth/sign-up", As::Visitor, up("bob@x.de", "bob")).await.0, 202);
+    let known = s.send("POST", "/auth/sign-up", As::Visitor, up("ann@x.de", "Bob")).await;
+    assert_eq!(known.0, 409, "no letter comes, so none is promised");
+    assert_eq!(known, s.send("POST", "/auth/sign-up", As::Visitor, up("another@x.de", "Bob")).await);
 });
 
 both!(sign_up_hides_an_address_that_the_schema_looks_at, s, {
@@ -2157,8 +2191,8 @@ both!(unique_keys_do_not_compare_closed_values, s, {
             t.indexes.push(serde_json::from_value(json!({ "fields": ["phone", "company"], "unique": true })).unwrap());
         }
         s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
-        let trial = async |id: &Value| {
-            let b = json!({ "check": true, "rows": [{ "id": id, "company": "A" }] });
+        let trial = async |id: &Value, company: &str| {
+            let b = json!({ "check": true, "rows": [{ "id": id, "company": company }] });
             let r = s
                 .http
                 .post(format!("{}/admin/import/customers", s.url))
@@ -2170,8 +2204,9 @@ both!(unique_keys_do_not_compare_closed_values, s, {
                 .unwrap();
             (r.status().as_u16(), r.json::<Value>().await.unwrap())
         };
-        let refused = trial(&same).await;
-        assert_eq!(refused, trial(&other).await, "computed = {computed}");
+        let refused = trial(&same, "A").await;
+        assert_eq!(refused, trial(&other, "A").await, "computed = {computed}");
+        assert_eq!(trial(&same, "B").await.1["errors"], json!([]), "what stays the same asks nothing");
         assert_eq!(refused.1["errors"][0]["fields"]["company"], "is checked against personal data");
     }
 });
@@ -3299,6 +3334,8 @@ both!(numbers_that_do_not_fit_stop_nothing, s, {
         assert_eq!(v["same"], v["x"]);
         assert_eq!(s.titles("x / 1 == x", As::Admin).await, ["big"]);
     }
+    s.ok("PATCH", &at, As::Admin, Some(json!({ "x": 5.992310449541053e307 }))).await;
+    assert_eq!(s.titles("x * 3 > 1 && x + x + x > 1", As::Admin).await, ["big"], "just at the edge");
     let v = s.ok("PATCH", &at, As::Admin, Some(json!({ "x": -1e-200, "n": 2, "price": null }))).await;
     assert_eq!(
         (&v["more"], &v["twice"], &v["square"], &v["sum"]),

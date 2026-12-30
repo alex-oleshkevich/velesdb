@@ -749,6 +749,7 @@ impl<'a> Scope<'a> {
     }
 
     /// The answer of a check tells about every field it reads, so whoever may not read one of them changes none.
+    /// `same` lets values pass that stay as they are. A closed one never counts as such, or that would tell it.
     async fn may_ask(
         &self,
         tx: &mut Tx,
@@ -756,6 +757,7 @@ impl<'a> Scope<'a> {
         row: &Row,
         old: &Row,
         checks: impl Iterator<Item = BTreeSet<String>>,
+        same: bool,
     ) -> Result<()> {
         let t = self.table(table)?;
         let mut errors = IndexMap::new();
@@ -764,18 +766,26 @@ impl<'a> Scope<'a> {
             if !reads.iter().any(|n| row.contains_key(n)) {
                 continue;
             }
-            for f in reads.iter().filter(|r| !row.contains_key(*r)).filter_map(|r| t.fields.get(r)) {
+            let mut closed = Vec::new();
+            for (n, f) in reads.iter().filter_map(|r| Some((r, t.fields.get(r)?))) {
                 let veiled = self.veil && f.personal;
                 let shut = match f.read.as_deref().filter(|_| self.person.is_some()) {
                     Some(rule) => !self.holds(tx, table, rule, None, old).await?,
                     None => false,
                 };
                 if veiled || shut || self.person.is_some() && f.hidden {
-                    personal |= veiled;
-                    let own = reads.iter().filter(|r| row.contains_key(*r));
-                    let why = if veiled { "is checked against personal data" } else { "you may not change this" };
-                    errors.extend(own.map(|n| (n.clone(), why.to_string())));
+                    closed.push((n, veiled));
                 }
+            }
+            let new = |n: &String| row.get(n) != old.get(n) || closed.iter().any(|c| c.0 == n);
+            if same && !reads.iter().any(|n| row.contains_key(n) && new(n)) {
+                continue;
+            }
+            for (_, veiled) in closed.iter().filter(|c| !row.contains_key(c.0)) {
+                personal |= veiled;
+                let own = reads.iter().filter(|r| row.contains_key(*r));
+                let why = if *veiled { "is checked against personal data" } else { "you may not change this" };
+                errors.extend(own.map(|n| (n.clone(), why.to_string())));
             }
         }
         match errors.is_empty() {
@@ -797,7 +807,7 @@ impl<'a> Scope<'a> {
             return Ok(());
         }
         if let Some(old) = old {
-            self.may_ask(tx, table, row, old, list.iter().map(|(_, src)| t.sources(src))).await?;
+            self.may_ask(tx, table, row, old, list.iter().map(|(_, src)| t.sources(src)), false).await?;
         }
         let mut params = Vec::new();
         let sql = crate::sql::checks(self.schema, table, &whole, &list, self.db.dialect(), &mut params);
@@ -975,7 +985,7 @@ impl<'a> Scope<'a> {
         }
         // A unique constraint can answer a question about an unchanged field before the update returns.
         if self.veil || self.person.is_some() {
-            self.may_ask(tx, table, &row, &old, t.unique_sources()).await?;
+            self.may_ask(tx, table, &row, &old, t.unique_sources(), true).await?;
         }
         let mut params = Vec::new();
         let set: Vec<String> =

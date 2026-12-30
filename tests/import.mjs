@@ -84,6 +84,8 @@ const feature = {
     type: 'Feature', id: '108996c8-53cc-4bc8-ac92-b146dd83d9d5', geometry: null,
     properties: { id: '0d2f6901-bbc4-4dcf-aa2f-2331f335af0e', geometry: 'lot', 'properties.id': 'external' },
 };
+const plain = { type: 'Feature', geometry: null, properties: { id: feature.properties.id, title: 'a' } };
+assert.deepEqual((await readTable(new File([JSON.stringify({ type: 'FeatureCollection', features: [plain] })], 'a.geojson'))).names, ['id', 'title', 'geometry']);
 const geo = await readTable(new File([JSON.stringify({ type: 'FeatureCollection', features: [feature] })], 'a.geojson'));
 assert.deepEqual(Object.fromEntries(geo.names.map((n, k) => [n, geo.rows[0][k]])), {
     id: feature.id, geometry: null, 'properties.id': feature.properties.id, 'properties.geometry': 'lot', 'properties.properties.id': 'external',

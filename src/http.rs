@@ -870,12 +870,18 @@ pub async fn remove_user(app: &App, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// The last owner stays, or nobody could enter the studio.
-pub async fn keep_an_owner(tx: &mut crate::db::Tx, without: &str) -> Result<()> {
-    // Two owners who remove each other would both count the other one. SQLite has one writer.
+/// Owners are locked before any person: `auth::stands`. SQLite has one writer.
+pub async fn hold_owners(tx: &mut crate::db::Tx) -> Result<()> {
     if tx.dialect() == crate::sql::Dialect::Postgres {
         tx.query("select 1 from _admins where role = 'owner' order by user_id for update", &[]).await?;
     }
+    Ok(())
+}
+
+/// The last owner stays, or nobody could enter the studio.
+pub async fn keep_an_owner(tx: &mut crate::db::Tx, without: &str) -> Result<()> {
+    // Two owners who remove each other would both count the other one.
+    hold_owners(tx).await?;
     let r = tx
         .query(
             "select (select count(*) from _admins a join _accounts c on c.user_id = a.user_id

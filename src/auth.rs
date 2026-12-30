@@ -212,7 +212,7 @@ async fn new_user(
             && e.code == "taken"
             && e.fields.keys().any(|n| schema.tables[USERS].field_sources(n).contains("email"))
         {
-            e.fields.clear();
+            e.code = "address";
         } else {
             e.fields.retain(|n, _| trusted || !hidden(n));
         }
@@ -250,7 +250,7 @@ pub async fn sign_up(app: &Arc<App>, mut fields: Row, c: &Client) -> Result<Entr
             let host = email.split_once('@').map_or("", |(_, h)| h);
             like.insert("email".into(), format!("{}@{host}", uuid::Uuid::new_v4().simple()).into());
             if let Err(e) = new_user(app, like, None, false, false).await
-                && (e.code != "taken" || !e.fields.is_empty())
+                && e.code != "address"
             {
                 return Err(e);
             }
