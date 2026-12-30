@@ -1130,7 +1130,11 @@ async fn import(s: &Server, t: &str, rows: Vec<Value>, skip_bad: bool, key: Opti
         let mut good = true;
         for (k, part) in rows.chunks(500).enumerate() {
             let b = json!({ "rows": part, "skip_bad": skip_bad, "check": check, "key": key });
-            let v = s.call("POST", &format!("/admin/import/{t}"), Some(b)).await?;
+            let v = s.call("POST", &format!("/admin/import/{t}"), Some(b)).await.inspect_err(|_| {
+                if saved > 0 {
+                    eprintln!("{t}: {saved} of {} rows are already saved", rows.len());
+                }
+            })?;
             saved += v["saved"].as_i64().unwrap_or(0);
             for e in v["errors"].as_array().into_iter().flatten() {
                 good = false;
@@ -1142,7 +1146,7 @@ async fn import(s: &Server, t: &str, rows: Vec<Value>, skip_bad: bool, key: Opti
         }
         ensure!(!check || good, "{t}: nothing is saved");
     }
-    eprintln!("{t}: {saved} rows");
+    eprintln!("{t}: {saved} of {} rows", rows.len());
     Ok(json!({ "table": t, "saved": saved, "bad": rows.len() as i64 - saved }))
 }
 
