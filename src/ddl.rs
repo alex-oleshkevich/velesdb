@@ -639,21 +639,22 @@ declare r record; begin
 end $f$;
 revoke all on function velesdb.keep() from public;
 drop function if exists velesdb.claim_files(text, text, text, text, boolean);
-create or replace function velesdb.claim_files(tab text, rec text, fld text, ids text, everything boolean, closed boolean) returns boolean
+drop function if exists velesdb.claim_files(text, text, text, text, boolean, boolean);
+create or replace function velesdb.claim_files(tab text, rec text, fld text, ids text, previous text, everything boolean, closed boolean) returns boolean
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $f$
 declare list text[] := array(select jsonb_array_elements_text(ids::jsonb)); n int; begin
   if session_user = '{role}' then everything := false; end if;
   select count(*) into n from public._files f where f.id = any (list)
-    and ((f.table_name = tab and f.record_id = rec and f.field = fld)
-      or (f.record_id is null and (closed or f.personal = 0) and (everything or f.owner = velesdb.auth('id'))));
+    and ((f.table_name = tab and f.record_id = rec and f.field = fld and jsonb_exists(previous::jsonb, f.id))
+      or (f.record_id is null and f.created_at > 0 and (closed or f.personal = 0) and (everything or f.owner = velesdb.auth('id'))));
   if n <> cardinality(list) then return false; end if;
   update public._files f set table_name = null, record_id = null, field = null
-    where f.table_name = tab and f.record_id = rec and f.field = fld and not (f.id = any (list));
+    where f.table_name = tab and f.record_id = rec and f.field = fld and jsonb_exists(previous::jsonb, f.id) and not (f.id = any (list));
   update public._files f set table_name = tab, record_id = rec, field = fld, personal = case when closed then 1 else f.personal end
     where f.id = any (list);
   return true;
 end $f$;
-revoke all on function velesdb.claim_files(text, text, text, text, boolean, boolean) from public;
+revoke all on function velesdb.claim_files(text, text, text, text, text, boolean, boolean) from public;
 create or replace function velesdb.whole(v numeric) returns int8 language sql immutable strict parallel safe
   as $f$ select greatest(least(v, 9223372036854775807), -9223372036854775808)::int8 $f$;
 create or replace function velesdb.money(v numeric, most numeric) returns numeric language sql immutable strict parallel safe
@@ -681,7 +682,7 @@ end $f$;\n"
                 + crate::geo::POSTGRES
                 + &format!(
                     "grant execute on function velesdb.auth(text), \
-                     velesdb.claim_files(text, text, text, text, boolean, boolean), velesdb.distance(float8, float8, float8, float8), \
+                     velesdb.claim_files(text, text, text, text, text, boolean, boolean), velesdb.distance(float8, float8, float8, float8), \
                      velesdb.in_polygon(float8, float8, jsonb) to {};\n",
                     ident(app_role)
                 )

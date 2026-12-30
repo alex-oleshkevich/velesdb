@@ -1084,14 +1084,7 @@ async fn download(
         }
         let f = crate::files::find(&app, &id).await?;
         // The file of a deleted row stays for the trash, but its links end with the row.
-        let gone = match (&f.table, &f.record) {
-            (Some(t), Some(r)) => {
-                let sql = format!("select 1 from {} where \"id\" = $1", crate::sql::ident(t));
-                !app.schema().tables.contains_key(t) || app.db.admin_read(&sql, &[r.into()]).await?.is_empty()
-            }
-            _ => false,
-        };
-        if f.dropped || gone {
+        if f.dropped || f.record.is_some() && !crate::files::named(&app, &f, None).await? {
             return Err(Error::new(StatusCode::GONE, "expired", "this link does not work any more"));
         }
         f

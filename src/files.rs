@@ -1,5 +1,5 @@
 use crate::app::App;
-use crate::db::{Tx, Who};
+use crate::db::Tx;
 use crate::error::{Error, Result};
 use crate::schema::{Kind, Table};
 use crate::sql::{Auth, Dialect};
@@ -155,21 +155,38 @@ pub async fn upload(app: &App, owner: Option<&str>, name: &str, body: Vec<u8>) -
 }
 
 /// Ties files to the row that names them. Only the one who uploaded a file can give it to a row.
-pub async fn claim(tx: &mut Tx, t: &Table, table: &str, id: &str, row: &Row, person: Option<&Auth>) -> Result<()> {
+pub async fn claim(
+    tx: &mut Tx,
+    t: &Table,
+    table: &str,
+    id: &str,
+    row: &Row,
+    old: Option<&Row>,
+    person: Option<&Auth>,
+) -> Result<()> {
     for (n, f) in t.fields.iter().filter(|(n, f)| f.kind == Kind::Files && row.contains_key(*n)) {
-        let ids = row[n].as_array().map_or_else(|| "[]".to_string(), |l| Json::Array(l.clone()).to_string());
-        let mut p: Vec<Val> =
-            vec![table.into(), id.into(), n.into(), ids.into(), person.is_none().into(), f.personal.into()];
+        let ids = |v: Option<&Json>| v.filter(|v| v.is_array()).map_or_else(|| "[]".to_string(), Json::to_string);
+        let before = ids(old.and_then(|r| r.get(n)));
+        let mut p: Vec<Val> = vec![
+            table.into(),
+            id.into(),
+            n.into(),
+            ids(row.get(n)).into(),
+            before.into(),
+            person.is_none().into(),
+            f.personal.into(),
+        ];
         let ok = if tx.dialect() == Dialect::Postgres {
-            tx.query("select velesdb.claim_files($1, $2, $3, $4, $5, $6)", &p).await?[0][0].truthy()
+            tx.query("select velesdb.claim_files($1, $2, $3, $4, $5, $6, $7)", &p).await?[0][0].truthy()
         } else {
             p.push(person.and_then(|a| a.id.clone()).into());
             let list = "(select value from json_each($4))";
+            let previous = "(select value from json_each($5))";
             let found = tx
                 .query(
                     &format!(
-                        "select (select count(*) from _files where id in {list} and ((table_name = $1 and record_id = $2 and field = $3)
-                         or (record_id is null and ($6 or personal = 0) and ($5 or owner = $7)))) = json_array_length($4)"
+                        "select (select count(*) from _files where id in {list} and ((table_name = $1 and record_id = $2 and field = $3 and id in {previous})
+                         or (record_id is null and created_at > 0 and ($7 or personal = 0) and ($6 or owner = $8)))) = json_array_length($4)"
                     ),
                     &p,
                 )
@@ -178,13 +195,13 @@ pub async fn claim(tx: &mut Tx, t: &Table, table: &str, id: &str, row: &Row, per
             if found {
                 let free = "update _files set table_name = null, record_id = null, field = null";
                 tx.query(
-                    &format!("{free} where table_name = $1 and record_id = $2 and field = $3 and id not in {list}"),
-                    &p[..4],
+                    &format!("{free} where table_name = $1 and record_id = $2 and field = $3 and id in {previous} and id not in {list}"),
+                    &p[..5],
                 )
                 .await?;
                 tx.query(
                     &format!("update _files set table_name = $1, record_id = $2, field = $3, personal = max(personal, $5) where id in {list}"),
-                    &[&p[..4], &p[5..6]].concat(),
+                    &[&p[..4], &p[6..7]].concat(),
                 )
                 .await?;
             }
@@ -222,15 +239,19 @@ pub async fn readable(app: &App, id: &str, person: Option<&Auth>, veiled: Option
         return Err(Error::forbidden(format!("this file {}", crate::records::CLOSED)));
     }
     let Some(me) = person else { return Ok(f) };
-    if let (Some(t), Some(r), Some(n)) = (&f.table, &f.record, &f.field) {
-        let schema = app.schema();
-        let scope = app.scope(&schema, Some(me));
-        let mut tx = app.db.read(Who::Person(me)).await?;
-        let row = scope.get_in(&mut tx, t, r, Some(n)).await.map_err(|_| Error::not_found())?;
-        let named = row.and_then(|r| r.get(n)?.as_array().map(|l| l.iter().any(|v| v == id)));
-        return if named == Some(true) { Ok(f) } else { Err(Error::not_found()) };
+    if f.record.is_some() {
+        return if named(app, &f, person).await? { Ok(f) } else { Err(Error::not_found()) };
     }
     if me.id.is_some() && f.owner == me.id { Ok(f) } else { Err(Error::not_found()) }
+}
+
+pub async fn named(app: &App, f: &File, person: Option<&Auth>) -> Result<bool> {
+    let (Some(t), Some(r), Some(n)) = (&f.table, &f.record, &f.field) else { return Ok(false) };
+    let schema = app.schema();
+    let scope = app.scope(&schema, person);
+    let mut tx = app.db.read(scope.who()).await?;
+    let Ok(Some(row)) = scope.get_in(&mut tx, t, r, Some(n)).await else { return Ok(false) };
+    Ok(row.get(n).and_then(Json::as_array).is_some_and(|l| l.iter().any(|v| v == f.id.as_str())))
 }
 
 pub fn sign(app: &App, id: &str, until: i64) -> String {

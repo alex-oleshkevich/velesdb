@@ -711,6 +711,8 @@ both!(files_follow_their_row, s, {
     s.ok("POST", "/api/photos", As::Admin, Some(again.clone())).await;
     assert_eq!(s.http.get(url).send().await.unwrap().status(), 410);
     let path = format!("/api/photos/{}", p["id"].as_str().unwrap());
+    s.ok("PATCH", &path, As::Admin, Some(json!({ "file": [] }))).await;
+    assert_eq!(s.http.get(url).send().await.unwrap().status(), 410);
     assert_eq!(s.send("PATCH", &path, As::Admin, Some(json!({ "file": [id] }))).await.0, 422);
     s.ok("DELETE", &path, As::Admin, None).await;
     again["file"] = json!([id]);

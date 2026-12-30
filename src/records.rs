@@ -864,7 +864,7 @@ impl<'a> Scope<'a> {
             .await?;
         }
         self.own_files(tx, table, &id, &row).await?;
-        crate::files::claim(tx, t, table, &id, &row, self.person).await?;
+        crate::files::claim(tx, t, table, &id, &row, None, self.person).await?;
         // The creator may have no right to read the row: then only its id comes back.
         let open = if self.person.is_none() { self.reach(table).is_ok() } else { t.rules.read.is_some() };
         let seen = if open { self.get_in(tx, table, &id, None).await? } else { None };
@@ -906,7 +906,7 @@ impl<'a> Scope<'a> {
         let sql = format!("insert into {} ({}) values ({})", ident(table), cols.join(", "), vals.join(", "));
         tx.query(&sql, &params).await?;
         let id = row["id"].as_str().unwrap_or_default();
-        crate::files::claim(tx, t, table, id, &row, None).await?;
+        crate::files::claim(tx, t, table, id, &row, Some(&row), None).await?;
         self.get_in(tx, table, id, None).await?.ok_or_else(Error::not_found)
     }
 
@@ -988,7 +988,7 @@ impl<'a> Scope<'a> {
         }
         self.hold_checks(tx, table, &row, Some(&old)).await?;
         self.own_files(tx, table, id, &row).await?;
-        crate::files::claim(tx, t, table, id, &row, self.person).await?;
+        crate::files::claim(tx, t, table, id, &row, Some(&old), self.person).await?;
         if moved {
             // Letters and sessions of the old address must not open the account any more.
             for t in ["_codes", "_sessions"] {
