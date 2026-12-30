@@ -277,7 +277,10 @@ class Exact {
 }
 const written = (_, v, c) => (typeof v === 'number' && c?.source && c.source !== String(v) ? new Exact(c.source) : v);
 // Told by the digits: `Number` makes a whole number of 9007199254740991.1.
-const whole = (s) => /^[+-]?\d+(\.0*)?(e\+?\d+)?$/i.test(s) && Number.isSafeInteger(Number(s));
+const whole = (s) => {
+    const m = /^[+-]?\d+(?:\.(\d*?)0*)?(?:e([+-]?\d+))?$/i.exec(s);
+    return !!m && (m[1] || '').length <= Number(m[2] || 0) && Number.isSafeInteger(Number(s));
+};
 const typedCell = (f, s, comma, sheet) => {
     if (s === '') return null;
     s = s.replace(/(^|[;\t\r\n])("*)'(?='*[=+@-])/g, '$1$2');

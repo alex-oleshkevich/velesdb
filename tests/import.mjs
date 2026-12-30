@@ -60,6 +60,7 @@ for (const [name, file, type, want] of [
     ['the same, for the server to refuse', json('9007199254740993.0'), 'int', '[9007199254740993.0]'],
     ['a whole number with a point', json('12.0'), 'int', '[12]'],
     ['a whole number with an exponent', json('1.0e3'), 'int', '[1000]'],
+    ['one with a fraction and an exponent', csv('v\n1.20e3'), 'int', '[1200]'],
     ['a fraction that rounds to a whole number', json('9007199254740991.1'), 'int', '[9007199254740991.1]'],
     ['a fraction that rounds to zero', json('1e-400'), 'int', '[1e-400]'],
     ['a fraction in CSV', csv('v\n9007199254740991.1'), 'int', '["9007199254740991.1"]'],

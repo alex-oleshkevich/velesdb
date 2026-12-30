@@ -250,7 +250,7 @@ pub async fn sign_up(app: &Arc<App>, mut fields: Row, c: &Client) -> Result<Entr
         return Err(sent());
     }
     send_code(app, "verify", Some(&id), &email, "", DAY).await?;
-    enter(app, &id, c, "password", false).await
+    enter(app, &id, c, "password", false, Way::Email(&email)).await
 }
 
 pub async fn sign_in(app: &App, email: &str, password: String, c: &Client) -> Result<Entry> {
@@ -266,8 +266,8 @@ pub async fn sign_in(app: &App, email: &str, password: String, c: &Client) -> Re
         None => None,
     };
     let hash = acc.and_then(|a| a[0].opt());
-    let ok = crypto::check_password(password, hash).await;
-    let Some(id) = id.filter(|_| ok) else { return Err(wrong()) };
+    let ok = crypto::check_password(password, hash.clone()).await;
+    let (Some(id), Some(hash), true) = (id, hash, ok) else { return Err(wrong()) };
     if app.settings().verify_email && !is_verified(app, &id).await? {
         send_code(app, "verify", Some(&id), &email, "", DAY).await?;
         return Err(Error::new(
@@ -276,7 +276,7 @@ pub async fn sign_in(app: &App, email: &str, password: String, c: &Client) -> Re
             "confirm the address first, a letter is sent",
         ));
     }
-    enter(app, &id, c, "password", false).await
+    enter(app, &id, c, "password", false, Way::Password(&hash)).await
 }
 
 async fn is_verified(app: &App, id: &str) -> Result<bool> {
@@ -297,7 +297,7 @@ async fn factors(app: &App, id: &str, acc: &[Val]) -> Result<Vec<&'static str>> 
 }
 
 /// Lets a proven person in, or asks for the second factor. A passkey counts as two.
-pub async fn enter(app: &App, id: &str, c: &Client, method: &str, strong: bool) -> Result<Entry> {
+pub async fn enter(app: &App, id: &str, c: &Client, method: &str, strong: bool, way: Way<'_>) -> Result<Entry> {
     let acc = account(app, id).await?.ok_or_else(wrong)?;
     if acc[4].int() > now_ms() {
         return Err(Error::forbidden("this account is blocked"));
@@ -308,7 +308,7 @@ pub async fn enter(app: &App, id: &str, c: &Client, method: &str, strong: bool) 
         let ticket = put_code(app, "mfa", Some(id), None, method, 5 * MINUTE).await?.0;
         return Ok(Entry::More { mfa: ticket, methods });
     }
-    open_session(app, id, c, method, strong, None).await
+    open_session(app, id, c, method, strong, None, way).await
 }
 
 pub async fn open_session(
@@ -318,6 +318,7 @@ pub async fn open_session(
     method: &str,
     mfa: bool,
     via: Option<String>,
+    way: Way<'_>,
 ) -> Result<Entry> {
     let token = crypto::token("vs");
     let now = now_ms();
@@ -326,25 +327,29 @@ pub async fn open_session(
     // Somebody else's session never counts as proof of being that person.
     let sudo = if via.is_some() || method == "panel" { 0 } else { now };
     let live = if via.is_some() { 60 * MINUTE } else { app.settings().session_days * DAY };
-    app.db
-        .admin(
-            "insert into _sessions (id, hash, user_id, created_at, seen_at, expires_at, sudo_at, mfa, method, ip, agent, via)
-             values ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9, $10, $11)",
-            &[
-                uuid::Uuid::now_v7().to_string().into(),
-                crypto::sha(&token).into(),
-                id.into(),
-                now.into(),
-                (now + live).into(),
-                sudo.into(),
-                i64::from(mfa).into(),
-                method.into(),
-                c.ip.clone().into(),
-                c.agent.chars().take(300).collect::<String>().into(),
-                via.into(),
-            ],
-        )
-        .await?;
+    let mut tx = app.db.write(Who::Admin).await?;
+    stands(&mut tx, id, way).await?;
+    let sql =
+        "insert into _sessions (id, hash, user_id, created_at, seen_at, expires_at, sudo_at, mfa, method, ip, agent, via)
+         values ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9, $10, $11)";
+    tx.query(
+        sql,
+        &[
+            uuid::Uuid::now_v7().to_string().into(),
+            crypto::sha(&token).into(),
+            id.into(),
+            now.into(),
+            (now + live).into(),
+            sudo.into(),
+            i64::from(mfa).into(),
+            method.into(),
+            c.ip.clone().into(),
+            c.agent.chars().take(300).collect::<String>().into(),
+            via.into(),
+        ],
+    )
+    .await?;
+    tx.commit().await?;
     app.db.admin("update _accounts set last_seen = $1 where user_id = $2", &[now.into(), id.into()]).await?;
     Ok(Entry::In { token, user })
 }
@@ -561,7 +566,7 @@ pub async fn use_link(app: &App, p: Proof<'_>, c: &Client) -> Result<Entry> {
         }
     };
     prove_email(app, &id, &email).await?;
-    enter(app, &id, c, "link", false).await
+    enter(app, &id, c, "link", false, Way::Email(&email)).await
 }
 
 /// The first proof of an address drops every way in made before it: somebody else could have signed up with it.
@@ -574,9 +579,7 @@ pub async fn prove_email(app: &App, id: &str, email: &str) -> Result<()> {
     let acc = account(app, id).await?.ok_or_else(wrong)?;
     let bare = factors(app, id, &acc).await?.is_empty();
     let mut tx = app.db.write(Who::Admin).await?;
-    if !hold(&mut tx, id, email).await? {
-        return Err(expired());
-    }
+    stands(&mut tx, id, Way::Email(email)).await?;
     verified(app, &mut tx, id).await?;
     if bare {
         drop_ways_in_tx(&mut tx, id).await?;
@@ -589,11 +592,35 @@ pub async fn prove_email(app: &App, id: &str, email: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether the address is still theirs. The row stays locked, or another address could slip under the proof.
-async fn hold(tx: &mut crate::db::Tx, id: &str, email: &str) -> Result<bool> {
-    let lock = if tx.dialect() == crate::sql::Dialect::Postgres { " for update" } else { "" };
-    let sql = format!("select 1 from \"users\" where \"id\" = $1 and \"email\" = $2{lock}");
-    Ok(!tx.query(&sql, &[id.into(), email.into()]).await?.is_empty())
+/// What a person has just proven who they are with.
+#[derive(Clone, Copy)]
+pub enum Way<'a> {
+    Email(&'a str),
+    /// The hash that fitted.
+    Password(&'a str),
+    Identity(&'a str),
+    Passkey(&'a str),
+    Session(&'a str),
+    Totp,
+    Trusted,
+}
+
+/// Fails when that way in was closed since. Whoever closes one touches the row of the person first, so the lock on it
+/// keeps the way open until `tx` ends.
+pub async fn stands(tx: &mut crate::db::Tx, id: &str, way: Way<'_>) -> Result<()> {
+    if tx.dialect() == crate::sql::Dialect::Postgres {
+        tx.query("select 1 from \"users\" where \"id\" = $1 for update", &[id.into()]).await?;
+    }
+    let (sql, v) = match way {
+        Way::Email(v) => ("select 1 from \"users\" where \"id\" = $1 and \"email\" = $2", v),
+        Way::Password(v) => ("select 1 from _accounts where user_id = $1 and password = $2", v),
+        Way::Identity(v) => ("select 1 from _identities where user_id = $1 and provider = $2", v),
+        Way::Passkey(v) => ("select 1 from _passkeys where user_id = $1 and id = $2", v),
+        Way::Session(v) => ("select 1 from _sessions where user_id = $1 and id = $2", v),
+        Way::Totp => ("select 1 from _accounts where user_id = $1 and totp <> $2", ""),
+        Way::Trusted => return Ok(()),
+    };
+    if tx.query(sql, &[id.into(), v.into()]).await?.is_empty() { Err(expired()) } else { Ok(()) }
 }
 
 async fn verified(app: &App, tx: &mut crate::db::Tx, id: &str) -> Result<()> {
@@ -665,11 +692,10 @@ pub async fn use_verify(app: &App, p: Proof<'_>, me: Option<&str>, password: Str
     let code = take(app, "verify", p, c).await?;
     let (Some(id), Some(email)) = (code.user, code.email) else { return Err(wrong()) };
     let mut tx = app.db.write(Who::Admin).await?;
-    if hold(&mut tx, &id, &email).await? {
-        verified(app, &mut tx, &id).await?;
-        tx.commit().await?;
-        app.written.notify_waiters();
-    }
+    stands(&mut tx, &id, Way::Email(&email)).await?;
+    verified(app, &mut tx, &id).await?;
+    tx.commit().await?;
+    app.written.notify_waiters();
     Ok(())
 }
 
@@ -699,14 +725,15 @@ pub async fn reset(app: &App, p: Proof<'_>, password: String, c: &Client) -> Res
         return Err(expired());
     }
     prove_email(app, &id, &email).await?;
-    set_password(app, &id, password, None).await?;
-    enter(app, &id, c, "reset", false).await
+    set_password(app, &id, password, None, Way::Email(&email)).await?;
+    enter(app, &id, c, "reset", false, Way::Email(&email)).await
 }
 
-pub async fn set_password(app: &App, id: &str, password: String, keep: Option<&str>) -> Result<()> {
+pub async fn set_password(app: &App, id: &str, password: String, keep: Option<&str>, way: Way<'_>) -> Result<()> {
     good_password(&password)?;
     let hash = crypto::hash_password(password).await?;
     let mut tx = app.db.write(Who::Admin).await?;
+    stands(&mut tx, id, way).await?;
     tx.query("update _accounts set password = $1 where user_id = $2", &[hash.into(), id.into()]).await?;
     tx.query("delete from _sessions where user_id = $1 and id <> $2", &[id.into(), keep.unwrap_or("").into()]).await?;
     tx.commit().await?;
@@ -727,7 +754,7 @@ pub async fn change_password(app: &App, s: &Session, old: String, new: String) -
             return Err(Error::field("old", "is wrong"));
         }
     }
-    set_password(app, &s.user, new, Some(&s.id)).await
+    set_password(app, &s.user, new, Some(&s.id), Way::Session(&s.id)).await
 }
 
 /// A code from the authenticator app or a recovery code. Either works once.
@@ -777,7 +804,7 @@ pub async fn use_mfa(app: &App, ticket: &str, code: &str, c: &Client) -> Result<
         return Err(Error::new(axum::http::StatusCode::UNAUTHORIZED, "wrong", "the code is wrong"));
     }
     take_code(app, "mfa", ticket).await?;
-    open_session(app, &id, c, "totp", true, None).await
+    open_session(app, &id, c, "totp", true, None, Way::Totp).await
 }
 
 /// Starts an authenticator app. It works only after the first right code.
@@ -806,6 +833,7 @@ pub async fn totp_finish(app: &App, id: &str, session: &str, ticket: &str, code:
     let codes: Vec<String> = (0..10).map(|_| crypto::base32(&crypto::random::<10>()).to_lowercase()).collect();
     let hashes: Vec<String> = codes.iter().map(|c| crypto::sha(format!("{id} {c}"))).collect();
     let mut tx = app.db.write(Who::Admin).await?;
+    stands(&mut tx, id, Way::Session(session)).await?;
     tx.query(
         "update _accounts set totp = $1, totp_step = $2, recovery = $3 where user_id = $4",
         &[sealed.into(), step.into(), json!(hashes).to_string().into(), id.into()],
@@ -846,12 +874,11 @@ pub async fn use_identity(app: &App, provider: &str, who: Identity) -> Result<St
             add_user(app, f, None, true).await?
         }
     };
-    app.db
-        .admin(
-            "insert into _identities (provider, subject, user_id, email, created_at) values ($1, $2, $3, $4, $5)",
-            &[provider.into(), who.subject.into(), id.clone().into(), email.into(), now_ms().into()],
-        )
-        .await?;
+    let mut tx = app.db.write(Who::Admin).await?;
+    stands(&mut tx, &id, email.as_deref().map_or(Way::Trusted, Way::Email)).await?;
+    let sql = "insert into _identities (provider, subject, user_id, email, created_at) values ($1, $2, $3, $4, $5)";
+    tx.query(sql, &[provider.into(), who.subject.into(), id.clone().into(), email.into(), now_ms().into()]).await?;
+    tx.commit().await?;
     Ok(id)
 }
 

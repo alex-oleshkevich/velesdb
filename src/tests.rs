@@ -2065,9 +2065,40 @@ both!(sign_up_hides_an_address_that_the_schema_looks_at, s, {
     s.app.db.admin(set, &[]).await.unwrap();
     assert!(crate::auth::prove_email(&s.app, &ann, "ann@x.de").await.is_err(), "the address has changed since");
     assert_eq!(s.ok("GET", &format!("/api/users/{ann}"), As::Admin, None).await["verified"], false);
-    crate::auth::prove_email(&s.app, &ann, &format!("a{long}")).await.unwrap();
+    let now = format!("a{long}");
+    crate::auth::prove_email(&s.app, &ann, &now).await.unwrap();
     let v = s.ok("GET", &format!("/api/users/{ann}"), As::Admin, None).await;
     assert!(v["verified"] == true && v["seen"].is_string(), "{v}");
+
+    use crate::auth::Way;
+    let pass = async |new: &str, way: Way<'_>| {
+        crate::auth::set_password(&s.app, &ann, new.into(), None, way).await.map_err(|e| e.code)
+    };
+    let open = async |way: Way<'_>| {
+        crate::auth::open_session(&s.app, &ann, &Default::default(), "x", false, None, way).await.map_err(|e| e.code)
+    };
+    let hash = async || {
+        let r = s.app.db.admin_read("select password from _accounts where user_id = $1", &[ann.clone().into()]).await;
+        r.unwrap()[0][0].text()
+    };
+    pass("first password", Way::Email(&now)).await.unwrap();
+    let old = hash().await;
+    open(Way::Password(&old)).await.unwrap();
+    pass("second password", Way::Email(&now)).await.unwrap();
+    let gone = [
+        Way::Email("ann@x.de"),
+        Way::Password(&old),
+        Way::Identity("clerk"),
+        Way::Passkey("x"),
+        Way::Session("x"),
+        Way::Totp,
+    ];
+    for (n, way) in gone.into_iter().enumerate() {
+        assert_eq!(open(way).await.err(), Some("expired"), "{n}");
+        assert_eq!(pass("third password", way).await.err(), Some("expired"), "{n}");
+    }
+    assert_eq!(s.count(&format!("select count(*) from _sessions where user_id = '{ann}'")).await, 0);
+    open(Way::Password(&hash().await)).await.unwrap();
 });
 
 both!(personal_fields_need_the_right, s, {

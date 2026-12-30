@@ -201,7 +201,7 @@ async fn setup(State(app): St, c: Client, Body2(s): Body2<Setup1>) -> Result<Res
     if let Some(n) = s.name.filter(|n| !n.trim().is_empty()) {
         app.set_settings(Settings { name: n, ..(*app.settings()).clone() }).await?;
     }
-    let e = auth::open_session(&app, &id, &c, "password", false, None).await?;
+    let e = auth::open_session(&app, &id, &c, "password", false, None, auth::Way::Trusted).await?;
     Ok(crate::http::entered(&app, e, true))
 }
 
@@ -909,7 +909,7 @@ async fn person_enter(State(app): St, c: Caller, cl: Client, Path(id): Path<Stri
         return Err(Error::forbidden("nobody can enter as a person of the studio"));
     }
     app.audit(&who.user, "people.enter", &id, json!({ "reason": r.reason })).await?;
-    let e = auth::open_session(&app, &id, &cl, "admin", false, Some(who.user.clone())).await?;
+    let e = auth::open_session(&app, &id, &cl, "admin", false, Some(who.user.clone()), auth::Way::Trusted).await?;
     Ok(Json(json!(e)))
 }
 

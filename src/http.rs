@@ -994,7 +994,7 @@ async fn oauth_back(
     let who = who.map_err(|e| Error::new(StatusCode::UNAUTHORIZED, "provider", e.to_string()))?;
     let id = auth::use_identity(&app, &p, who).await?;
     let to = data["to"].as_str().unwrap_or("/studio");
-    match auth::enter(&app, &id, &c, &p, false).await? {
+    match auth::enter(&app, &id, &c, &p, false, auth::Way::Identity(&p)).await? {
         Entry::In { token, .. } => redirect(to, Some(set_cookie(&app, &token, app.settings().session_days * 86_400))),
         Entry::More { mfa, .. } => redirect(&format!("/studio#mfa={mfa}"), None),
     }
@@ -1007,7 +1007,7 @@ async fn external(State(app): St, c: Client, Path(p): Path<String>, Body2(l): Bo
     let who =
         idp.verify(&l.token).await.map_err(|e| Error::new(StatusCode::UNAUTHORIZED, "provider", e.to_string()))?;
     let id = auth::use_identity(&app, &p, who).await?;
-    Ok(entered(&app, auth::enter(&app, &id, &c, &p, false).await?, l.cookie))
+    Ok(entered(&app, auth::enter(&app, &id, &c, &p, false, auth::Way::Identity(&p)).await?, l.cookie))
 }
 
 async fn test_provider(State(app): St, Query(q): Query<OAuth>) -> Result<Response> {

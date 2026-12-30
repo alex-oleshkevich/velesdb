@@ -146,20 +146,22 @@ pub async fn add(State(app): St, c: Caller, Body2(a): Body2<Added>) -> Result<Js
     let (id, point) = new_key(&data)?;
     let id = b64(&id);
     let name = if a.name.trim().is_empty() { "Passkey".into() } else { a.name.chars().take(60).collect::<String>() };
-    app.db
-        .admin(
-            "insert into _passkeys (id, user_id, name, public_key, counter, created_at) values ($1, $2, $3, $4, $5, $6)",
-            &[
-                id.clone().into(),
-                s.user.clone().into(),
-                name.into(),
-                b64(&point).into(),
-                i64::from(data.counter).into(),
-                now_ms().into(),
-            ],
-        )
-        .await?;
-    app.db.admin("update _sessions set mfa = 1 where id = $1", &[s.id.clone().into()]).await?;
+    let mut tx = app.db.write(crate::db::Who::Admin).await?;
+    auth::stands(&mut tx, &s.user, auth::Way::Session(&s.id)).await?;
+    tx.query(
+        "insert into _passkeys (id, user_id, name, public_key, counter, created_at) values ($1, $2, $3, $4, $5, $6)",
+        &[
+            id.clone().into(),
+            s.user.clone().into(),
+            name.into(),
+            b64(&point).into(),
+            i64::from(data.counter).into(),
+            now_ms().into(),
+        ],
+    )
+    .await?;
+    tx.query("update _sessions set mfa = 1 where id = $1", &[s.id.clone().into()]).await?;
+    tx.commit().await?;
     Ok(Json(json!({ "id": id })))
 }
 
@@ -231,7 +233,7 @@ pub async fn sign_in(State(app): St, caller: Caller, c: Client, Body2(a): Body2<
         return Err(bad("this passkey looks like a copy"));
     }
     let sql = "update _passkeys set counter = $1, used_at = $2 where id = $3";
-    app.db.admin(sql, &[i64::from(d.counter).into(), now_ms().into(), a.id.into()]).await?;
+    app.db.admin(sql, &[i64::from(d.counter).into(), now_ms().into(), a.id.clone().into()]).await?;
     let user = r[0].text();
     if a.sudo {
         let (_, s) = caller.signed_in()?;
@@ -254,12 +256,8 @@ pub async fn sign_in(State(app): St, caller: Caller, c: Client, Body2(a): Body2<
         }
         strong = true;
     }
-    let e = if strong {
-        auth::enter(&app, &user, &c, "passkey", true).await?
-    } else {
-        // The key was touched, but the device did not check who touched it: that is one factor.
-        auth::enter(&app, &user, &c, "passkey", false).await?
-    };
+    // A key that was touched, but whose device did not check who touched it, is one factor.
+    let e = auth::enter(&app, &user, &c, "passkey", strong, auth::Way::Passkey(&a.id)).await?;
     Ok(entered(&app, e, a.cookie))
 }
 
