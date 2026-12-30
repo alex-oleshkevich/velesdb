@@ -3357,16 +3357,21 @@ both!(a_check_tells_nothing_about_closed_fields, s, {
         .await;
     s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "Known" }))).await;
     let through = ("share", json!({ "type": "int", "check": "record.share <= record.twice" }));
-    let b = of(&[limit(json!({ "read": boss })), twice(json!({ "hidden": true })), through]);
+    let secret = ("secret", json!({ "type": "bool", "hidden": true, "check": "record.secret != null" }));
+    let b = of(&[limit(json!({ "read": boss })), twice(json!({ "hidden": true })), through, secret]);
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(b)).await;
-    let b = json!({ "title": "v", "assignee": anna, "top": 50 });
+    let b = json!({ "title": "v", "assignee": anna, "top": 50, "secret": true });
     let v = s.ok("POST", "/api/visits", As::Admin, Some(b)).await;
     let at = format!("/api/visits/{}", v["id"].as_str().unwrap());
     let low = s.send("PATCH", &at, As::Token(&token), Some(json!({ "part": 10 }))).await;
     assert!(low.0 == 403 && low.1["error"]["fields"]["part"].is_string(), "{}", low.1);
     assert_eq!(low, s.send("PATCH", &at, As::Token(&token), Some(json!({ "part": 90 }))).await);
     assert_eq!(s.send("PATCH", &at, As::Admin, Some(json!({ "part": 90 }))).await.0, 422);
-    s.ok("PATCH", &at, As::Token(&token), Some(json!({ "title": "w" }))).await;
+    for secret in [true, false] {
+        s.ok("PATCH", &at, As::Admin, Some(json!({ "secret": secret }))).await;
+        let open = s.ok("PATCH", &at, As::Token(&token), Some(json!({ "title": "w" }))).await;
+        assert!(open.get("secret").is_none());
+    }
     for share in [10, 900] {
         let r = s.send("PATCH", &at, As::Token(&token), Some(json!({ "share": share }))).await;
         assert_eq!(r.0, 403, "a hidden computed field does not lead around the rule of its source: {}", r.1);

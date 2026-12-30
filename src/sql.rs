@@ -863,10 +863,9 @@ fn of_its_row(s: &Schema, table: &str, name: &str, field: &Field, src: &str) -> 
     if let Some(bad) = bad {
         return Err(bad);
     }
-    let (own, reads) = (&s.tables[table].fields, s.tables[table].sources(src));
-    let find = |hidden: bool| {
-        reads.iter().find(|n| own.get(*n).is_some_and(|f| f.hidden == hidden && (hidden || f.auto.is_none())))
-    };
+    let t = &s.tables[table];
+    let reads = t.sources(src);
+    let find = |hidden: bool| reads.iter().find(|n| t.field(n).is_some_and(|f| f.hidden == hidden));
     if let (false, Some(shut), Some(open)) = (computed, find(true), find(false)) {
         return Err(format!("{shut} is hidden, and whoever changes {open} would learn it from the answers"));
     }

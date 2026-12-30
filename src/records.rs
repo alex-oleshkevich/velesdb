@@ -761,7 +761,7 @@ impl<'a> Scope<'a> {
                     Some(rule) => !self.holds(tx, table, rule, None, old).await?,
                     None => false,
                 };
-                if veiled || shut {
+                if veiled || shut || self.person.is_some() && f.hidden {
                     personal |= veiled;
                     let mut own: Vec<&String> = reads.iter().filter(|r| row.contains_key(*r)).collect();
                     if own.is_empty() {
