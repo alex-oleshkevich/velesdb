@@ -31,7 +31,8 @@ touched = { type = "datetime", auto = "update" }
 ```
 
 - Types: `text`, `email`, `url`, `markdown`, `int`, `float`, `decimal`, `bool`, `datetime`, `date`, `time`, `uuid`, `choice`, `choices`, `link`, `point`, `files`, `json`.
-- `pattern` fits the whole text. `check` reads fields of its own row, no links and no `auth`; a check that comes out as null passes. Rows that exist already are not looked at. A check may not compare a `hidden` field with an open one, and whoever may not read one field of a check may not change the others.
+- `pattern` fits the whole text. `check` reads fields of its own row without following links or using `auth`. A null result passes. Existing rows are checked when a source changes. A check may not compare a `hidden` field with an open one, including system fields.
+- Whoever cannot read a source of a check or a unique key cannot change its other sources. This includes the inputs of computed fields.
 - `computed` is `text`, `int`, `float`, `decimal` or `bool`, made of fields of the row with `+ - * /`, comparisons, `lower`, `length`, `contains`, `starts_with`; `+` joins texts. It is null when a part is null. A number that does not fit becomes the largest one that does. A source with a `read` rule asks for the same rule or `hidden`.
 - Nobody sends a `computed` or `auto` field. A field with values cannot become computed: add a new one.
 

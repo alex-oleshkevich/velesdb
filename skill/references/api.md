@@ -26,7 +26,7 @@ The rights of the studio team need the header `x-velesdb-admin: 1`. Without it a
 
 | Request | Does |
 |---|---|
-| `POST /auth/sign-up`, `/auth/sign-in` | `{"email","password"}` gives `{"token","user"}`, or `{"mfa","methods"}` when a second factor is on |
+| `POST /auth/sign-up`, `/auth/sign-in` | `{"email","password"}` gives `{"token","user"}`, or `{"mfa","methods"}` when a second factor is on. With `verify_email`, sign-up returns `202` even if the address or a key computed from it is taken. |
 | `POST /auth/mfa` | `{"mfa","code"}` |
 | `POST /auth/link`, `/auth/link/confirm` | a letter; then `{"token"}` or `{"email","code"}` |
 | `POST /auth/reset`, `/auth/reset/confirm` | a letter; then the same with `password` |
