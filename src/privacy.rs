@@ -121,13 +121,19 @@ impl Leaving {
         .await?;
         tx.query(&format!("delete from _history where (table_name, record_id) in ({gone})"), &[since.into()]).await?;
         for (tn, n, ..) in links(schema).filter(|l| l.2 == USERS) {
-            let (set, at) = if pg {
-                (format!("jsonb_set(body::jsonb, '{{{n}}}', 'null')::text"), "body::jsonb")
-            } else {
-                (format!("json_set(body, '$.{n}', null)"), "body")
-            };
-            let sql = format!("update _history set body = {set} where table_name = $1 and {at} ->> '{n}' = $2");
-            tx.query(&sql, &[tn.into(), id.into()]).await?;
+            let t = &schema.tables[tn];
+            let copies =
+                t.fields.iter().filter(|(_, f)| f.computed.as_ref().is_some_and(|src| t.sources(src).contains(n)));
+            // Clear the link last, since it identifies the versions that hold a copy.
+            for field in copies.map(|(k, _)| k).chain([n]) {
+                let (set, at) = if pg {
+                    (format!("jsonb_set(body::jsonb, '{{{field}}}', 'null')::text"), "body::jsonb")
+                } else {
+                    (format!("json_set(body, '$.{field}', null)"), "body")
+                };
+                let sql = format!("update _history set body = {set} where table_name = $1 and {at} ->> '{n}' = $2");
+                tx.query(&sql, &[tn.into(), id.into()]).await?;
+            }
         }
         tx.query(
             &format!(
