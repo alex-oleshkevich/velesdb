@@ -38,13 +38,20 @@ jobs:
     timeout-minutes: 45
     services:
       postgres:
-        image: postgres:18-alpine
+        image: pgvector/pgvector:0.8.3-pg18
         env:
           POSTGRES_PASSWORD: t
         ports: ["5432:5432"]
         options: --health-cmd pg_isready --health-interval 2s --health-retries 30
+      without-pgvector:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: t
+        ports: ["5433:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
     env:
       VELESDB_TEST_PG: postgres://postgres:t@127.0.0.1:5432/postgres
+      VELESDB_TEST_PG_PLAIN: postgres://postgres:t@127.0.0.1:5433/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

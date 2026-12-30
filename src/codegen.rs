@@ -84,6 +84,7 @@ fn ts_type(f: &Field) -> String {
         }
         Kind::Choices | Kind::Files => "string[]".into(),
         Kind::Point => "Point".into(),
+        Kind::Vector => "number[]".into(),
         _ => "string".into(),
     }
 }
@@ -199,6 +200,7 @@ const fits = (p: string) => {{
                 Kind::Choices if !d.choices.is_empty() => format!("z.array(z.enum([{}]))", quoted(&d)),
                 Kind::Choices | Kind::Files => "z.array(z.string())".into(),
                 Kind::Point => "point".into(),
+                Kind::Vector => format!("z.array(z.number()).length({})", d.dimensions.unwrap_or_default()),
                 Kind::Link | Kind::Uuid => "z.string().uuid()".into(),
                 Kind::Time => "z.string().regex(/^([01]\\d|2[0-3]):[0-5]\\d(:[0-5]\\d)?$/)".into(),
                 Kind::Text | Kind::Markdown => {
@@ -236,6 +238,7 @@ pub fn structs(s: &Schema, lang: &str) -> Option<String> {
             ("rust", Kind::Float) => "f64",
             ("rust", Kind::Bool) => "bool",
             ("rust", Kind::Json | Kind::Point) => "serde_json::Value",
+            ("rust", Kind::Vector) => "Vec<f64>",
             ("rust", _) => {
                 if list {
                     "Vec<String>"
@@ -247,6 +250,7 @@ pub fn structs(s: &Schema, lang: &str) -> Option<String> {
             ("go", Kind::Float) => "float64",
             ("go", Kind::Bool) => "bool",
             ("go", Kind::Json | Kind::Point) => "json.RawMessage",
+            ("go", Kind::Vector) => "[]float64",
             ("go", _) => {
                 if list {
                     "[]string"
@@ -258,6 +262,7 @@ pub fn structs(s: &Schema, lang: &str) -> Option<String> {
             ("python", Kind::Float) => "float",
             ("python", Kind::Bool) => "bool",
             ("python", Kind::Json | Kind::Point) => "Any",
+            ("python", Kind::Vector) => "list[float]",
             ("python", _) => {
                 if list {
                     "list[str]"
@@ -269,6 +274,7 @@ pub fn structs(s: &Schema, lang: &str) -> Option<String> {
             ("kotlin", Kind::Float) => "Double",
             ("kotlin", Kind::Bool) => "Boolean",
             ("kotlin", Kind::Json | Kind::Point) => "JsonElement",
+            ("kotlin", Kind::Vector) => "List<Double>",
             ("kotlin", _) => {
                 if list {
                     "List<String>"
@@ -280,6 +286,7 @@ pub fn structs(s: &Schema, lang: &str) -> Option<String> {
             ("swift", Kind::Float) => "Double",
             ("swift", Kind::Bool) => "Bool",
             ("swift", Kind::Json | Kind::Point) => "JSONValue",
+            ("swift", Kind::Vector) => "[Double]",
             ("swift", _) => {
                 if list {
                     "[String]"
@@ -291,6 +298,7 @@ pub fn structs(s: &Schema, lang: &str) -> Option<String> {
             (_, Kind::Float) => "double",
             (_, Kind::Bool) => "bool",
             (_, Kind::Json | Kind::Point) => "Object",
+            (_, Kind::Vector) => "List<double>",
             _ => {
                 if list {
                     "List<String>"
@@ -383,6 +391,11 @@ pub fn structs(s: &Schema, lang: &str) -> Option<String> {
                     let q = if nullable(d) { "?" } else { "" };
                     let _ = match kind(d) {
                         "List<String>" => writeln!(o, "    {}: (j['{f}'] as List{q}){q}.cast<String>(),", id(f)),
+                        "List<double>" => writeln!(
+                            o,
+                            "    {}: (j['{f}'] as List{q}){q}.map((n) => (n as num).toDouble()).toList(),",
+                            id(f)
+                        ),
                         "double" => writeln!(o, "    {}: (j['{f}'] as num{q}){q}.toDouble(),", id(f)),
                         k => writeln!(o, "    {}: j['{f}'] as {k}{q},", id(f)),
                     };
@@ -407,6 +420,10 @@ fn json_schema(f: &Field) -> Value {
         }
         Kind::Choices | Kind::Files => json!({ "type": "array", "items": { "type": "string" } }),
         Kind::Point => json!({ "$ref": "#/components/schemas/Point" }),
+        Kind::Vector => {
+            let n = f.dimensions;
+            json!({ "type": "array", "items": { "type": "number", "format": "float" }, "minItems": n, "maxItems": n })
+        }
         Kind::Email => json!({ "type": "string", "format": "email" }),
         Kind::Url => json!({ "type": "string", "format": "uri" }),
         Kind::Datetime => json!({ "type": "string", "format": "date-time" }),
@@ -561,6 +578,9 @@ pub fn seed(s: &Schema, per_table: usize) -> Vec<(String, serde_json::Map<String
                         _ => continue,
                     },
                     Kind::Files => continue,
+                    Kind::Vector => {
+                        (0..f.dimensions.unwrap_or_default() as usize).map(|k| ((n + k) % 8) as f64 / 8.0).collect()
+                    }
                 };
                 row.insert(name.clone(), v);
             }

@@ -77,13 +77,21 @@ impl Server {
     }
 
     async fn start_as(database: Option<&str>, panel: Option<crate::panel::Setup>) -> Server {
+        let database = match database {
+            None => String::new(),
+            Some(pg) => fresh_database(pg).await,
+        };
+        Server::start_at(database, panel).await
+    }
+
+    /// On this empty database, or on a new file.
+    async fn start_at(mut database: String, panel: Option<crate::panel::Setup>) -> Server {
         let dir = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let database = match database {
-            None => dir.path().join("t.db").to_str().unwrap().to_string(),
-            Some(pg) => fresh_database(pg).await,
-        };
+        if database.is_empty() {
+            database = dir.path().join("t.db").to_str().unwrap().to_string();
+        }
         let config = Config {
             database,
             data: dir.path().join("data"),
@@ -1180,6 +1188,200 @@ async fn a_panel_refuses_bad_parameters() {
     let (_, e) = p.send("POST", "/panel/instances", As::Admin, Some(b)).await;
     assert!(e["error"]["fields"]["file_limit_mb"].is_string(), "{e}");
     assert_eq!(p.ok("GET", "/panel/instances", As::Admin, None).await["data"], json!([]));
+}
+
+/// Adds a vector to `visits` and gives the answer of the server.
+async fn with_vector(s: &Server, name: &str, dimensions: u32) -> (u16, Value) {
+    let mut n = (*s.app.schema()).clone();
+    let f = json!({ "type": "vector", "dimensions": dimensions });
+    n.tables.get_mut("visits").unwrap().fields.insert("about".into(), serde_json::from_value(f).unwrap());
+    s.send("POST", "/admin/schema/apply", As::Admin, Some(json!({ "name": name, "toml": n.to_toml() }))).await
+}
+
+both!(vectors, s, {
+    let (st, e) = with_vector(&s, "none", 0).await;
+    assert_eq!(st, 422, "{e}");
+    let (st, e) = with_vector(&s, "vector", 3).await;
+    assert_eq!(st, 200, "{e}");
+    let mut n = (*s.app.schema()).clone();
+    n.tables.get_mut("visits").unwrap().options.history = Some(5);
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "name": "keep", "toml": n.to_toml() }))).await;
+
+    let about = json!([0.1, -2, 1e10]);
+    let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "a", "about": about }))).await;
+    assert_eq!(v["about"], json!([0.1, -2, 10_000_000_000i64]));
+    let one = format!("/api/visits/{}", v["id"].as_str().unwrap());
+    assert_eq!(s.ok("GET", &one, As::Admin, None).await["about"], v["about"]);
+    for bad in [json!([1, 2]), json!([1, 2, 3, 4]), json!([1, 2, "x"]), json!([1, 2, 1e39]), json!("x")] {
+        let (st, e) = s.send("PATCH", &one, As::Admin, Some(json!({ "about": bad }))).await;
+        assert_eq!((st, e["error"]["fields"]["about"].is_string()), (422, true), "{bad}: {e}");
+    }
+    s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "b" }))).await;
+    assert_eq!(s.titles("about != null", As::Admin).await, ["a"]);
+    assert_eq!(s.get("visits", &[("sort", "about")], As::Admin).await.0, 400);
+    assert_eq!(s.get("visits", &[("filter", "about == about")], As::Admin).await.0, 400);
+    let sql = json!({ "sql": "select about from visits where about is not null" });
+    let r = s.ok("POST", "/admin/sql", As::Admin, Some(sql)).await;
+    assert_eq!(r["rows"], json!([["[0.1,-2,10000000000]"]]), "SQL of the studio reads it");
+
+    s.ok("PATCH", &one, As::Admin, Some(json!({ "about": [1, 2, 3] }))).await;
+    let h = s.ok("GET", "/admin/history?table=visits", As::Admin, None).await;
+    assert_eq!(h["data"][0]["was"]["about"], v["about"], "{h}");
+
+    // To the other database when there is one.
+    let dir = tempfile::tempdir().unwrap();
+    let to = match std::env::var("VELESDB_TEST_PG") {
+        Ok(u) if s.app.db.dialect() == crate::sql::Dialect::Sqlite => fresh_database(&u).await,
+        _ => dir.path().join("c.db").to_str().unwrap().to_string(),
+    };
+    let (store, key, data) = (s.app.backups.as_ref(), backup::key(&s.app), dir.path().join("copy"));
+    let name = backup::create(&s.app, store).await.unwrap();
+    backup::restore(store, &name, &key, &to, &data).await.unwrap();
+    let copy = App::open(Config { database: to, data, ..s.app.config.clone() }).await.unwrap();
+    let schema = copy.schema();
+    let mut tx = copy.db.read(crate::db::Who::Admin).await.unwrap();
+    let rows = copy.scope(&schema, None).dump(&mut tx, "visits", "", 10).await.unwrap();
+    let a = rows.iter().find(|r| r["title"] == "a").unwrap();
+    assert_eq!(a["about"], json!([1, 2, 3]));
+    drop(tx);
+
+    let (st, e) = with_vector(&s, "other", 4).await;
+    assert_eq!(st, 422, "three numbers do not become four: {e}");
+    let mut n = (*s.app.schema()).clone();
+    n.tables.get_mut("visits").unwrap().fields["about"] = crate::schema::Field::of(crate::schema::Kind::Json);
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "name": "json", "toml": n.to_toml() }))).await;
+    assert_eq!(s.ok("GET", &one, As::Admin, None).await["about"], json!([1, 2, 3]));
+    let (st, e) = with_vector(&s, "back", 3).await;
+    assert_eq!(st, 200, "{e}");
+    assert_eq!(s.ok("GET", &one, As::Admin, None).await["about"], json!([1, 2, 3]));
+});
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_without_pgvector_refuses_only_vectors() {
+    let Ok(u) = std::env::var("VELESDB_TEST_PG_PLAIN") else {
+        return eprintln!("skipped: VELESDB_TEST_PG_PLAIN is not set");
+    };
+    let s = Server::start(Some(&u)).await;
+    s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "a" }))).await;
+    let (st, e) = with_vector(&s, "vector", 3).await;
+    assert_eq!(st, 422, "{e}");
+    assert!(e.to_string().contains("does not have it: install pgvector on the server"), "{e}");
+    assert_eq!(s.titles("true", As::Admin).await, ["a"]);
+}
+
+/// A panel with the test server as its Postgres, and one instance on it: its address for this machine and its name.
+async fn shared_instance(p: &Server, name: &str) -> (String, String) {
+    let new = json!({ "name": name, "host": "docker", "database": "shared", "image": "velesdb.invalid/none:1" });
+    p.ok("POST", "/panel/instances", As::Admin, Some(new)).await;
+    let file = p._dir.path().join("data/instances").join(name).join("compose.yaml");
+    let text = std::fs::read_to_string(file).unwrap();
+    let line = text.lines().find_map(|l| l.trim().strip_prefix("VELESDB_DATABASE: ")).unwrap();
+    let url: String = serde_json::from_str(line).unwrap();
+    let database = url.rsplit_once('/').unwrap().1.split('?').next().unwrap().to_string();
+    (url.replace("host.docker.internal", "127.0.0.1"), database)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn instances_share_a_postgres_server_and_not_their_data() {
+    let Ok(admin) = std::env::var("VELESDB_TEST_PG") else {
+        return eprintln!("skipped: VELESDB_TEST_PG is not set");
+    };
+    let p = Server::start_as(None, Some(setup())).await;
+    let new = json!({ "name": "early", "host": "docker", "database": "shared" });
+    let (st, e) = p.send("POST", "/panel/instances", As::Admin, Some(new)).await;
+    assert_eq!((st, e["error"]["fields"]["database"].is_string()), (422, true), "{e}");
+
+    // A password of its own, to look for it everywhere.
+    let word = crate::crypto::hex(&crate::crypto::random::<12>());
+    let login = format!("panel_{}", &word[..8]);
+    let (c, conn) = tokio_postgres::connect(&admin, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    c.batch_execute(&format!("create role {login} login superuser password '{word}'")).await.unwrap();
+    let parsed: tokio_postgres::Config = admin.parse().unwrap();
+    let port = parsed.get_ports()[0];
+    let url = format!("postgres://{login}:{word}@127.0.0.1:{port}/postgres");
+    let wrong = json!({ "url": url.replace(&login, "nobody") });
+    let (st, e) = p.send("POST", "/panel/postgres", As::Admin, Some(wrong)).await;
+    assert_eq!(st, 422, "{e}");
+    let r = p.ok("POST", "/panel/postgres", As::Admin, Some(json!({ "url": url }))).await;
+    assert_eq!(r, json!({ "postgres": format!("127.0.0.1:{port}") }));
+
+    let (one, first) = shared_instance(&p, "one").await;
+    let (two, second) = shared_instance(&p, "two").await;
+    let l = p.ok("GET", "/panel/instances", As::Admin, None).await;
+    let state = p.app.state("postgres").await.unwrap().unwrap();
+    let audit = p.ok("GET", "/admin/audit", As::Admin, None).await;
+    let files = ["one", "two"]
+        .map(|n| std::fs::read_to_string(p._dir.path().join("data/instances").join(n).join("compose.yaml")).unwrap());
+    for text in [l.to_string(), state, audit.to_string(), files.concat()] {
+        assert!(!text.contains(&word) && !text.contains(&login), "{text}");
+    }
+
+    // Both really run: every role that velesdb makes is made by the login of the instance, also at a second start.
+    let a = Server::start_at(one.clone(), None).await;
+    let b = Server::start_at(two.clone(), None).await;
+    let again = Config { ..a.app.config.clone() };
+    App::open(again).await.unwrap();
+    let (anna, t) = a.person("anna", "user", "red").await;
+    a.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "x", "assignee": anna }))).await;
+    assert_eq!(a.titles("true", As::Token(&t)).await, ["x"]);
+    assert_eq!(b.titles("true", As::Admin).await, Vec::<String>::new());
+    let (st, e) = with_vector(&a, "vector", 3).await;
+    assert_eq!(st, 200, "{e}");
+    let l = a.ok("POST", "/admin/logins", As::Admin, Some(json!({ "name": "bi", "user": anna }))).await;
+    let bi = l["url"].as_str().unwrap().to_string();
+    let denied = Some(tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE);
+    let count = async |url: &str| {
+        let (c, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
+        tokio::spawn(conn);
+        c.query_one("select count(*) from velesdb_data.visits", &[]).await.map(|r| r.get::<_, i64>(0))
+    };
+    assert_eq!(count(&bi).await.unwrap(), 1);
+    let (c2, conn) = tokio_postgres::connect(&bi, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let sql = "begin read write; select lo_create(0)";
+    assert_eq!(c2.batch_execute(sql).await.expect_err("it leaves nothing behind").code().cloned(), denied);
+
+    let refused = async |url: String| {
+        let e = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.err().expect("must be refused");
+        e.code().cloned()
+    };
+    let to = |url: &str, name: &str| format!("{}/{name}", url.split('?').next().unwrap().rsplit_once('/').unwrap().0);
+    assert_eq!(refused(to(&one, &second)).await, denied);
+    assert_eq!(refused(to(&two, &first)).await, denied);
+    assert_eq!(refused(to(&bi, &second)).await, denied, "a login of an instance is no way in either");
+    let (c1, conn) = tokio_postgres::connect(&one, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    for sql in [
+        format!("alter role \"{second}\" password 'x'"),
+        format!("alter role \"{second}_app\" password 'x'"),
+        format!("grant \"{second}\" to \"{first}\""),
+        format!("grant pg_read_all_data to \"{first}\""),
+        format!("alter role \"{first}\" superuser"),
+        "create database more".to_string(),
+        "copy (select 1) to program 'true'".to_string(),
+    ] {
+        let e = c1.batch_execute(&sql).await.expect_err(&sql);
+        assert_eq!(e.code().cloned(), denied, "{sql}");
+    }
+
+    // The database stays when its instance goes.
+    let l = p.ok("GET", "/panel/instances", As::Admin, None).await;
+    let id = l["data"].as_array().unwrap().iter().find(|i| i["name"] == "two").unwrap()["id"].as_str().unwrap();
+    for _ in 0..600 {
+        let (st, r) = p.send("DELETE", &format!("/panel/instances/{id}"), As::Admin, None).await;
+        if st == 409 {
+            // Docker still looks for the image that does not exist.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            continue;
+        }
+        assert_eq!((st, &r["database"]), (200, &json!(second)), "{r}");
+        break;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let left = "select count(*) from pg_database where datname = $1";
+    assert_eq!(c.query_one(left, &[&second]).await.unwrap().get::<_, i64>(0), 1);
+    c.batch_execute(&format!("drop role {login}")).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

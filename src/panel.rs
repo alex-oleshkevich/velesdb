@@ -26,7 +26,9 @@ const FIRST_PORT: i64 = 18_100;
 const TOKEN_MS: i64 = 60_000;
 
 const FILE: &str = "compose.yaml";
-const POSTGRES: &str = "postgres:18-alpine";
+const POSTGRES: &str = "pgvector/pgvector:0.8.3-pg18";
+/// A database of its own on the Postgres server of the team.
+const SHARED: &str = "Shared Postgres";
 /// Pulling an image for the first time takes minutes.
 const PATIENCE: Duration = Duration::from_secs(15 * 60);
 
@@ -414,6 +416,7 @@ pub fn router() -> Router<Arc<App>> {
     Router::new()
         .route("/auth/panel", get(enter).post(obey))
         .route("/panel/instances", get(list).post(add))
+        .route("/panel/postgres", post(set_server))
         .route("/panel/instances/{id}", delete(remove))
         .route("/panel/instances/{id}/open", post(open))
         .route("/panel/instances/{id}/{act}", post(act))
@@ -463,6 +466,12 @@ impl Instance {
     }
     fn volumes(&self) -> Vec<String> {
         ["data", "db"][..self.services().len()].iter().map(|v| format!("{}-{v}", self.base())).collect()
+    }
+    /// The database and its owner on a shared server. velesdb adds up to 13 characters to it for its own roles and cuts
+    /// what is longer than 50, so the part that differs always fits.
+    fn shared(&self) -> Option<String> {
+        let name: String = self.name.replace('-', "_").chars().take(28).collect();
+        (self.database == SHARED).then(|| format!("velesdb_{name}_{}", &self.id[self.id.len() - 12..]))
     }
     /// The panel talks to its own instances directly, past the proxy.
     fn near(&self) -> String {
@@ -543,8 +552,9 @@ async fn list(State(app): St, c: Caller) -> Out {
     });
     let data = futures_util::future::join_all(rows).await;
     let hosts: Vec<String> = p.setup.hosts.iter().map(Host::to_string).collect();
+    let server = if crate::admin::admin(&c, "owner").is_ok() { server(&app).await? } else { None };
     Ok(Json(json!({
-        "data": data, "hosts": hosts, "image": p.setup.image, "address": p.setup.address, "version": env!("CARGO_PKG_VERSION"),
+        "data": data, "postgres": server.as_ref().map(at), "hosts": hosts, "image": p.setup.image, "address": p.setup.address, "version": env!("CARGO_PKG_VERSION"),
     })))
 }
 
@@ -560,7 +570,8 @@ struct New {
     /// The only machine of the cluster to run on.
     machine: String,
     address: String,
-    /// `sqlite`, `postgres` for a new server next to the instance, or `existing` with `database_url`.
+    /// `sqlite`, `postgres` for a new server next to the instance, `shared` for a new database on the server of the team,
+    /// or `existing` with `database_url`.
     database: String,
     database_url: String,
     image: String,
@@ -584,7 +595,7 @@ async fn add(State(app): St, c: Caller, Body2(n): Body2<New>) -> Out {
     if known.iter().any(|i| i.name == n.name) {
         return Err(Error::field("name", "is already taken"));
     }
-    let i = if n.url.is_empty() { make(p, &known, &n)? } else { join(&app, &n).await? };
+    let i = if n.url.is_empty() { make(&app, p, &known, n).await? } else { join(&app, &n).await? };
     app.db
         .admin(
             "insert into _instances (id, name, url, host, port, database, key, wanted, created_at) values ($1, $2, $3, $4, $5, $6, $7, 1, $8)",
@@ -631,8 +642,8 @@ async fn join(app: &App, n: &New) -> Result<Instance> {
     Ok(i)
 }
 
-/// Writes the compose file of a new instance.
-fn make(p: &Panel, known: &[Instance], n: &New) -> Result<Instance> {
+/// Writes the compose file of a new instance, and makes its database on a shared server.
+async fn make(app: &App, p: &Panel, known: &[Instance], mut n: New) -> Result<Instance> {
     let host = p.setup.hosts.iter().find(|h| h.to_string() == n.host);
     let host = host.ok_or_else(|| Error::field("host", "is not one of this panel"))?;
     let port = (*host == Host::Docker).then(|| free_port(known)).transpose()?;
@@ -676,11 +687,12 @@ fn make(p: &Panel, known: &[Instance], n: &New) -> Result<Instance> {
     let database = match n.database.as_str() {
         "sqlite" => "SQLite",
         "postgres" => "Postgres",
+        "shared" => SHARED,
         "existing" => {
             check_database(&n.database_url)?;
             "Existing Postgres"
         }
-        _ => return Err(Error::field("database", "is sqlite, postgres or existing")),
+        _ => return Err(Error::field("database", "is sqlite, postgres, shared or existing")),
     };
     let i = Instance {
         id: uuid::Uuid::now_v7().to_string(),
@@ -693,13 +705,182 @@ fn make(p: &Panel, known: &[Instance], n: &New) -> Result<Instance> {
         wanted: true,
         created_at: now_ms(),
     };
-    let text = compose(&i, at.host_str().unwrap_or(""), image, &Value::Object(settings).to_string(), n);
     let dir = p.folder.join(&i.name);
     if dir.exists() {
         return Err(Error::field("name", "has a folder already"));
     }
-    save(&dir, &text).with_context(|| format!("cannot write {}", dir.display()))?;
+    let made = match i.shared() {
+        Some(name) => {
+            let s =
+                server(app).await?.ok_or_else(|| Error::field("database", "needs a Postgres server, add it first"))?;
+            if port.is_none() && local(&s) {
+                return Err(Error::field("database", "is on localhost of the panel, the cluster cannot reach it"));
+            }
+            let fail = |e| Error::field("database", format!("{e:#}"));
+            n.database_url = give_database(&s, &name).await.map_err(fail)?;
+            Some((s, name))
+        }
+        None => None,
+    };
+    let image = if n.image.trim().is_empty() { p.setup.image.as_str() } else { n.image.trim() };
+    let text = compose(&i, at.host_str().unwrap_or(""), image, &Value::Object(settings).to_string(), &n);
+    if let Err(e) = save(&dir, &text) {
+        if let Some((s, name)) = made {
+            take_back(&*connect(&s).await?, &name).await;
+        }
+        return Err(anyhow::Error::from(e).context(format!("cannot write {}", dir.display())).into());
+    }
     Ok(i)
+}
+
+/* the Postgres server of the team */
+
+#[derive(Deserialize)]
+struct Server {
+    /// With the login of an administrator. Empty forgets the server.
+    url: String,
+}
+
+fn parse_server(url: &str) -> Result<tokio_postgres::Config> {
+    let known = url.starts_with("postgres://") || url.starts_with("postgresql://");
+    let cfg: Option<tokio_postgres::Config> = url.parse().ok().filter(|_| known);
+    let one = |c: &tokio_postgres::Config| {
+        matches!(c.get_hosts(), [tokio_postgres::config::Host::Tcp(_)]) && c.get_hostaddrs().is_empty()
+    };
+    let mut cfg =
+        cfg.filter(one).ok_or_else(|| Error::field("url", "is like postgres://admin:password@host:5432/postgres"))?;
+    if cfg.get_dbname().is_none() {
+        cfg.dbname("postgres");
+    }
+    cfg.connect_timeout(Duration::from_secs(10));
+    Ok(cfg)
+}
+
+async fn server(app: &App) -> Result<Option<tokio_postgres::Config>> {
+    match app.state("postgres").await?.filter(|s| !s.is_empty()) {
+        Some(s) => parse_server(&unseal(app, &s)?).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The host as an address writes it, and the port.
+fn place(c: &tokio_postgres::Config) -> (String, u16) {
+    let host = match c.get_hosts() {
+        [tokio_postgres::config::Host::Tcp(h)] if h.contains(':') => format!("[{h}]"),
+        [tokio_postgres::config::Host::Tcp(h)] => h.clone(),
+        _ => String::new(),
+    };
+    (host, c.get_ports().first().copied().unwrap_or(5432))
+}
+
+/// All that anybody is told about the server.
+fn at(c: &tokio_postgres::Config) -> String {
+    let (host, port) = place(c);
+    format!("{host}:{port}")
+}
+
+fn local(c: &tokio_postgres::Config) -> bool {
+    c.get_hosts().iter().any(near)
+}
+
+async fn connect(c: &tokio_postgres::Config) -> anyhow::Result<deadpool_postgres::Object> {
+    let pool = crate::db::pool_of(c.clone())?;
+    pool.get().await.map_err(|e| anyhow::anyhow!("Postgres at {} does not let the panel in: {e}", at(c)))
+}
+
+async fn set_server(State(app): St, c: Caller, Body2(n): Body2<Server>) -> Out {
+    let who = crate::admin::careful(&c, "owner")?;
+    panel(&app)?;
+    let url = n.url.trim();
+    let (sealed, place) = if url.is_empty() {
+        (String::new(), None)
+    } else {
+        let s = parse_server(url)?;
+        able(&s).await.map_err(|e| Error::field("url", format!("{e:#}")))?;
+        (seal(&app, url), Some(at(&s)))
+    };
+    app.put_state("postgres", &sealed).await?;
+    app.audit(&who.user, "panel.postgres", place.as_deref().unwrap_or(""), json!({})).await?;
+    Ok(Json(json!({ "postgres": place })))
+}
+
+async fn able(s: &tokio_postgres::Config) -> anyhow::Result<()> {
+    let sql = "select current_setting('server_version_num')::int, rolsuper or rolcreatedb and rolcreaterole from pg_roles where rolname = current_user";
+    let r = connect(s).await?.query_one(sql, &[]).await.map_err(crate::db::DbError::from)?;
+    // Before 16 whoever may create roles may also change the password of any other instance.
+    ensure!(r.get::<_, i32>(0) >= 160_000, "Postgres 16 or newer is needed to keep instances apart");
+    ensure!(r.get::<_, bool>(1), "this login must be a superuser, or have createdb and createrole");
+    Ok(())
+}
+
+/// Makes a database with an owner of its own and gives the address for the instance.
+async fn give_database(s: &tokio_postgres::Config, name: &str) -> anyhow::Result<String> {
+    let c = connect(s).await?;
+    let password = crypto::hex(&crypto::random::<24>());
+    let role = crate::sql::ident(name);
+    // The instance makes roles itself: for people, for SQL of the studio and for database logins.
+    let sql = format!(
+        "create role {role} login createrole nosuperuser nocreatedb noreplication nobypassrls password '{password}'"
+    );
+    c.batch_execute(&sql).await.map_err(crate::db::DbError::from)?;
+    if let Err(e) = fill(&c, s, name).await {
+        take_back(&c, name).await;
+        return Err(e);
+    }
+    let (host, port) = place(s);
+    let host = if local(s) { "host.docker.internal".into() } else { host };
+    let mode = if crate::db::ssl_mode(s) == tokio_postgres::config::SslMode::Disable { "disable" } else { "require" };
+    Ok(format!("postgres://{name}:{password}@{host}:{port}/{name}?sslmode={mode}"))
+}
+
+async fn fill(c: &tokio_postgres::Client, s: &tokio_postgres::Config, name: &str) -> anyhow::Result<()> {
+    let db = crate::sql::ident(name);
+    let run =
+        async |c: &tokio_postgres::Client, sql: &str| c.batch_execute(sql).await.map_err(crate::db::DbError::from);
+    // Only a member may give a database to another role, and a superuser counts as one.
+    let own = "select rolsuper from pg_roles where rolname = current_user";
+    if !c.query_one(own, &[]).await.map_err(crate::db::DbError::from)?.get::<_, bool>(0) {
+        run(c, &format!("grant {db} to current_user with inherit true, set true")).await?;
+    }
+    // Nobody may connect until public has lost its right to: a session that is already inside would stay.
+    run(c, &format!("create database {db} owner {db} template template0 encoding 'UTF8' allow_connections false"))
+        .await?;
+    run(c, &format!("revoke all on database {db} from public")).await?;
+    run(c, &format!("alter database {db} allow_connections true")).await?;
+
+    let mut inside = s.clone();
+    inside.dbname(name);
+    let c = connect(&inside).await?;
+    // Only a superuser may take these away, so the instance cannot do it itself.
+    run(&c, "revoke execute on function lo_create(oid), lo_creat(int), lo_from_bytea(oid, bytea) from public").await?;
+    let sql = "select 1 from pg_available_extensions where name = 'vector'";
+    if c.query_opt(sql, &[]).await.map_err(crate::db::DbError::from)?.is_some()
+        && let Err(e) = run(&c, "create extension vector schema public").await
+    {
+        // A project without vectors works all the same, and a migration that needs them says what to do.
+        tracing::warn!("{name} has no pgvector: {e}");
+    }
+    Ok(())
+}
+
+/// Only for a database that was made a moment ago and that no instance has seen.
+async fn take_back(c: &tokio_postgres::Client, name: &str) {
+    // By force: the session that filled it may still be closing.
+    for (what, how) in [("database", " with (force)"), ("role", "")] {
+        if let Err(e) = c.batch_execute(&format!("drop {what} if exists {}{how}", crate::sql::ident(name))).await {
+            tracing::warn!("the {what} {name} stays: {}", crate::db::DbError::from(e));
+        }
+    }
+}
+
+/// The machine of the panel itself.
+fn near(h: &tokio_postgres::config::Host) -> bool {
+    match h {
+        tokio_postgres::config::Host::Tcp(h) => {
+            h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
+        }
+        tokio_postgres::config::Host::Unix(_) => true,
+    }
 }
 
 /// Passwords and the key of the instance are in the file.
@@ -723,12 +904,6 @@ fn check_database(url: &str) -> Result<()> {
         .ok()
         .filter(|_| known)
         .ok_or_else(|| Error::field("database_url", "is like postgres://user:password@host/name"))?;
-    let near = |h: &tokio_postgres::config::Host| match h {
-        tokio_postgres::config::Host::Tcp(h) => {
-            h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
-        }
-        tokio_postgres::config::Host::Unix(_) => true,
-    };
     if c.get_hosts().is_empty() || c.get_hosts().iter().any(near) {
         return Err(Error::field(
             "database_url",
@@ -758,7 +933,7 @@ fn compose(i: &Instance, domain: &str, image: &str, settings: &str, n: &New) -> 
             "VELESDB_DATABASE",
             format!("postgres://velesdb:{password}@{base}-db:5432/velesdb?sslmode=disable"),
         )),
-        "Existing Postgres" => env.push(("VELESDB_DATABASE", n.database_url.trim().into())),
+        "Existing Postgres" | SHARED => env.push(("VELESDB_DATABASE", n.database_url.trim().into())),
         _ => {}
     }
 
@@ -887,15 +1062,15 @@ async fn act(State(app): St, c: Caller, Path((id, act)): Path<(String, String)>)
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Data is never deleted here: the volumes stay, the folder moves aside, and a person clears them by hand.
+/// Data is never deleted here: the volumes and a database on a shared server stay, the folder moves aside, and a person clears them by hand.
 async fn remove(State(app): St, c: Caller, Path(id): Path<String>) -> Out {
     let who = crate::admin::careful(&c, "owner")?;
     panel(&app)?;
     let i = find(&app, &id).await?;
-    let mut left = json!({ "folder": null, "volumes": [] });
+    let mut left = json!({ "folder": null, "volumes": [], "database": null });
     if i.host.is_some() {
         begin(&app, &i, "remove")?;
-        left = json!({ "folder": panel(&app)?.folder.join(kept(&i)), "volumes": i.volumes() });
+        left = json!({ "folder": panel(&app)?.folder.join(kept(&i)), "volumes": i.volumes(), "database": i.shared() });
     } else {
         app.db.admin("delete from _instances where id = $1", &[id.into()]).await?;
     }
@@ -971,7 +1146,7 @@ mod tests {
             "x-machines: [\"one\"]",
             "mem_limit: 512m",
             "cpus: 0.5",
-            "  velesdb-shop-abcdef-db:\n    image: postgres:18-alpine",
+            "  velesdb-shop-abcdef-db:\n    image: pgvector/pgvector:0.8.3-pg18",
             "@velesdb-shop-abcdef-db:5432/velesdb?sslmode=disable",
             "  db: { name: velesdb-shop-abcdef-db }",
         ] {

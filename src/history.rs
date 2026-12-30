@@ -200,7 +200,7 @@ pub async fn follow(tx: &mut Tx, m: &Migration, mid: &Schema) -> std::result::Re
     }
     for c in &m.change_field {
         let Some(was) = mid.tables.get(&c.table).and_then(|t| t.field(&c.name)) else { continue };
-        if was.kind != c.field.kind || was.scale() != c.field.scale() {
+        if was.kind != c.field.kind || was.scale() != c.field.scale() || was.dimensions != c.field.dimensions {
             convert(tx, &c.table, &c.name, &was, &c.field).await?;
         }
     }

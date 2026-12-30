@@ -370,11 +370,13 @@ fn cast(from: &Field, to: &Field, col: &str) -> Res<String> {
         Kind::Bool => format!("({text})::boolean"),
         Kind::Datetime => format!("({text})::timestamptz"),
         Kind::Date => format!("left({text}, 10)::date"),
+        Kind::Json if from.kind == Kind::Vector => format!("({text})::jsonb"),
         Kind::Json => format!("to_jsonb({c})"),
         Kind::Choices => format!("jsonb_build_array({text})"),
         Kind::Text | Kind::Email | Kind::Url | Kind::Choice | Kind::Link | Kind::Time | Kind::Uuid | Kind::Markdown => {
             text
         }
+        Kind::Vector => format!("({text})::{}", ddl::column_type(to, Dialect::Postgres)),
         Kind::Point | Kind::Files => bail!("a field cannot become a {:?}, add a new one", to.kind),
     })
 }
@@ -411,6 +413,7 @@ pub fn turn(to: &Field, old: &Json) -> Result<Vec<Val>, String> {
         Kind::Date => text().chars().take(10).collect::<String>().into(),
         Kind::Json => old.clone(),
         Kind::Choices => Json::Array(vec![text().into()]),
+        Kind::Vector => serde_json::from_str(&text()).map_err(|_| bad(()))?,
         Kind::Point | Kind::Files => return Err(bad(())),
         _ => text().into(),
     };
@@ -554,7 +557,7 @@ fn rebuild_sqlite(mid: &Schema, m: &Migration, new: &Schema, out: &mut Vec<Strin
             for c in columns(&n, &f) {
                 into.push(ident(&c));
                 from.push(match was.field(&n) {
-                    Some(o) if o.kind != f.kind || o.scale != f.scale => {
+                    Some(o) if o.kind != f.kind || o.scale != f.scale || o.dimensions != f.dimensions => {
                         let spec = |f: &Field| quote(&serde_json::to_string(f).expect("a field is plain data"));
                         format!("velesdb_convert({}, {}, {})", ident(&c), spec(&o), spec(&f))
                     }
@@ -707,6 +710,27 @@ pub async fn drop_triggers(tx: &mut Tx) -> Res<()> {
     Ok(())
 }
 
+/// Only a schema with vectors asks for the extension.
+async fn need_pgvector(tx: &mut Tx) -> Res<()> {
+    let sql = "select n.nspname::text from pg_extension e join pg_namespace n on n.oid = e.extnamespace where e.extname = 'vector'";
+    if let Some(r) = tx.query(sql, &[]).await?.first() {
+        let at = r[0].text();
+        ensure!(
+            at == "public",
+            "pgvector is in the schema {at} of this database, move it: alter extension vector set schema public"
+        );
+        return Ok(());
+    }
+    let sql = "select 1::int8 from pg_available_extensions where name = 'vector'";
+    ensure!(
+        !tx.query(sql, &[]).await?.is_empty(),
+        "a vector field needs the extension pgvector, and this Postgres server does not have it: install pgvector on the server"
+    );
+    tx.batch("create extension vector schema public").await.context(
+        "a vector field needs the extension pgvector, let an administrator run this in the database: create extension vector schema public",
+    )
+}
+
 pub async fn run(db: &Db, old: &Schema, name: &str, m: &Migration, trial: bool) -> Res<Outcome> {
     let new = m.apply_to(old)?;
     let problems = new.problems();
@@ -724,6 +748,9 @@ pub async fn run(db: &Db, old: &Schema, name: &str, m: &Migration, trial: bool) 
         crate::logins::hang_up(&mut tx).await?;
         // Policies hold on to columns, so they go first and come back in `after_tables`.
         tx.batch(&ddl::policies(&Schema::default(), app_role(db))?).await?;
+        if new.has_vectors() {
+            need_pgvector(&mut tx).await?;
+        }
     } else {
         drop_triggers(&mut tx).await?;
     }

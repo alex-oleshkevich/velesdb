@@ -87,7 +87,7 @@ fn shown(col: &str, t: Ty, d: Dialect) -> String {
         (Dialect::Postgres, Ty::Time) => {
             format!("to_char({col} at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')")
         }
-        (Dialect::Postgres, Ty::Dec(_) | Ty::Date | Ty::Json | Ty::List) => format!("({col})::text"),
+        (Dialect::Postgres, Ty::Dec(_) | Ty::Date | Ty::Json | Ty::List | Ty::Vector) => format!("({col})::text"),
         _ => col.to_string(),
     }
 }

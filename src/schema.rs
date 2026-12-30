@@ -154,6 +154,7 @@ pub enum Kind {
     Time,
     Uuid,
     Markdown,
+    Vector,
 }
 
 /// When the server fills a field itself.
@@ -199,6 +200,9 @@ pub struct Field {
     pub max: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<u32>,
+    /// How many numbers a vector holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<String>,
     /// A regular expression that fits the whole text.
@@ -294,6 +298,8 @@ impl Table {
 
 // Postgres cuts names at 63 bytes, and "table.column" must fit.
 pub const MAX_NAME: usize = 28;
+/// What a column of pgvector can hold.
+const MAX_DIMENSIONS: u32 = 16_000;
 
 pub fn valid_name(n: &str) -> bool {
     n.len() <= MAX_NAME
@@ -310,6 +316,9 @@ pub struct Problem {
 impl Schema {
     pub fn is_personal(&self, table: &str) -> bool {
         self.tables.get(table).is_some_and(|t| t.fields.values().any(|f| f.personal))
+    }
+    pub fn has_vectors(&self) -> bool {
+        self.tables.values().any(|t| t.fields.values().any(|f| f.kind == Kind::Vector))
     }
     /// A schema with the `users` table every project has.
     pub fn base() -> Schema {
@@ -430,6 +439,12 @@ impl Schema {
                 if f.scale.is_some() && f.kind != Kind::Decimal {
                     bad(at.clone(), "only a decimal has `scale`");
                 }
+                match (f.kind, f.dimensions) {
+                    (Kind::Vector, Some(1..=MAX_DIMENSIONS)) => {}
+                    (Kind::Vector, _) => bad(at.clone(), "a vector needs `dimensions` from 1 to 16000"),
+                    (_, Some(_)) => bad(at.clone(), "only a vector has `dimensions`"),
+                    _ => {}
+                }
                 if f.scale() > 9 {
                     bad(at.clone(), "scale is at most 9");
                 }
@@ -453,7 +468,7 @@ impl Schema {
                 if f.computed.is_some() && !plain {
                     bad(at.clone(), "a computed field is text, int, float, decimal or bool");
                 }
-                if f.unique && matches!(f.kind, Kind::Json | Kind::Choices | Kind::Point | Kind::Files) {
+                if f.unique && matches!(f.kind, Kind::Json | Kind::Choices | Kind::Point | Kind::Files | Kind::Vector) {
                     bad(at.clone(), "this type cannot be unique");
                 }
                 if let Some(d) = &f.default
@@ -466,7 +481,7 @@ impl Schema {
                 for n in &ix.fields {
                     match t.field(n) {
                         None => bad(tn.clone(), &format!("index on an unknown field {n}")),
-                        Some(f) if matches!(f.kind, Kind::Json | Kind::Choices | Kind::Files) => {
+                        Some(f) if matches!(f.kind, Kind::Json | Kind::Choices | Kind::Files | Kind::Vector) => {
                             bad(tn.clone(), &format!("{n} cannot be indexed"));
                         }
                         _ => {}

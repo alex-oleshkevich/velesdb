@@ -13,7 +13,7 @@ description: Where a test of velesdb goes, how it runs on SQLite and Postgres, a
 | Access rules of a project | `rules/*.test.toml`, run by `velesdb rules test` |
 | `studio/` | `node --check`, then the screen in a browser (skill `live-testing`) |
 
-The Postgres half runs only when `VELESDB_TEST_PG` holds an address; the skill `live-testing` starts the container. CI runs it on Linux, not on macOS.
+The Postgres half runs only when `VELESDB_TEST_PG` holds an address; the skill `live-testing` starts the container. One case needs a server without pgvector, in `VELESDB_TEST_PG_PLAIN`. CI runs it on Linux, not on macOS.
 
 `just test <name>` while you work, the whole `just test` and `just lint` once before the pull request.
 

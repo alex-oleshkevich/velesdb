@@ -260,7 +260,7 @@ impl Db {
 }
 
 /// Another machine is reached only by TLS, unless the address says `sslmode=disable`.
-fn ssl_mode(cfg: &tokio_postgres::Config) -> SslMode {
+pub fn ssl_mode(cfg: &tokio_postgres::Config) -> SslMode {
     let near = |h: &Host| match h {
         Host::Tcp(h) => h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback()),
         Host::Unix(_) => true,
@@ -289,6 +289,10 @@ fn pool(url: &str, login: Option<(&str, &str)>) -> anyhow::Result<deadpool_postg
     if let Some((user, password)) = login {
         cfg.user(user).password(password);
     }
+    pool_of(cfg)
+}
+
+pub fn pool_of(mut cfg: tokio_postgres::Config) -> anyhow::Result<deadpool_postgres::Pool> {
     cfg.application_name("velesdb");
     let mode = ssl_mode(&cfg);
     cfg.ssl_mode(mode);
@@ -322,8 +326,9 @@ impl Pg {
             let password = crate::crypto::derive_hex(secret, purpose);
             let role = crate::sql::ident(name);
             let known = c.query_opt("select 1 from pg_roles where rolname = $1", &[name]).await?.is_some();
+            // Without `nosuperuser`, which is the default: Postgres lets only a superuser name it in `alter`.
             let verb = if known { "alter" } else { "create" };
-            c.batch_execute(&format!("{verb} role {role} login nosuperuser noinherit password '{password}'")).await?;
+            c.batch_execute(&format!("{verb} role {role} login noinherit password '{password}'")).await?;
             c.batch_execute(&format!(
                 "create schema if not exists velesdb; grant usage on schema velesdb, public to {role}"
             ))
@@ -336,10 +341,20 @@ impl Pg {
         }
         // Without these a login leaves nothing behind and cannot put its own type before one of Postgres.
         let db: String = c.query_one("select current_database()::text", &[]).await?.get(0);
+        // Public may have no right to connect, then the logins need their own. The functions belong to a superuser:
+        // when public has lost them already, somebody else gets an error here and not a warning.
         c.batch_execute(&format!(
-            "revoke create on schema public from public; revoke temporary on database {} from public;
-             revoke execute on function lo_create(oid), lo_creat(int), lo_from_bytea(oid, bytea) from public",
-            crate::sql::ident(&db)
+            "revoke create on schema public from public; revoke temporary on database {db} from public;
+             grant connect on database {db} to {}, {}, {};
+             do $$ declare f text; begin
+               foreach f in array array['lo_create(oid)', 'lo_creat(int)', 'lo_from_bytea(oid, bytea)'] loop
+                 if has_function_privilege('public', f, 'execute') then execute format('revoke execute on function %s from public', f); end if;
+               end loop;
+             end $$",
+            crate::sql::ident(&self.app_role),
+            crate::sql::ident(&reader),
+            crate::sql::ident(&direct),
+            db = crate::sql::ident(&db)
         ))
         .await?;
         Ok(())
@@ -520,6 +535,7 @@ impl<'a> tokio_postgres::types::FromSql<'a> for AsText {
             Type::JSONB => std::str::from_utf8(b.get(1..).ok_or("empty json")?)?.into(),
             Type::UUID => uuid::Uuid::from_slice(b)?.to_string(),
             Type::XID8 => u64::from_be_bytes(b.try_into()?).to_string(),
+            _ if t.name() == VECTOR => vector(b).ok_or("a broken vector")?,
             _ => std::str::from_utf8(b)?.into(),
         }))
     }
@@ -534,8 +550,17 @@ impl<'a> tokio_postgres::types::FromSql<'a> for AsText {
                 | Type::JSON
                 | Type::UUID
                 | Type::XID8
-        )
+        ) || t.name() == VECTOR
     }
+}
+
+/// The type of pgvector has another number in every database.
+const VECTOR: &str = "vector";
+
+/// The count and an unused field, two bytes each, then the numbers.
+fn vector(b: &[u8]) -> Option<String> {
+    let all: Vec<String> = b.get(4..)?.as_chunks::<4>().0.iter().map(|n| f32::from_be_bytes(*n).to_string()).collect();
+    Some(format!("[{}]", all.join(",")))
 }
 
 /// Digits of a numeric come in groups of four, `weight` is the place of the first group.
