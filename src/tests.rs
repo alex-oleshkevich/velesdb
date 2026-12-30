@@ -356,6 +356,14 @@ both!(values_and_filters, s, {
     assert_eq!(near["data"], json!([{ "title": "b" }, { "title": "a" }, { "title": "c" }]));
     let (_, found) = s.get("visits", &[("search", "A1")], As::Admin).await;
     assert_eq!(found["data"].as_array().unwrap().len(), 1);
+    let at = format!("/api/visits/{}", v["id"].as_str().unwrap());
+    for n in [1851851835185185.0, 4502979085432180.5, 9384.622566266335] {
+        assert_eq!(
+            s.ok("PATCH", &at, As::Admin, Some(json!({ "hours": n }))).await["hours"],
+            json!(n),
+            "to the last digit"
+        );
+    }
 
     for (body, field) in [
         (json!({ "title": "x".repeat(41) }), "title"),
@@ -724,10 +732,14 @@ both!(files_follow_their_row, s, {
     let tied = "select count(*) from _files where table_name = 'photos'";
     crate::history::sweep(&s.app).await.unwrap();
     assert_eq!(s.count(tied).await, 2, "the trash still holds the old file");
-    s.app.db.admin("delete from _history where table_name = 'photos'", &[]).await.unwrap();
+    s.app.db.admin("update _history set at = at - 864000000 where table_name = 'photos'", &[]).await.unwrap();
     crate::history::sweep(&s.app).await.unwrap();
     assert_eq!(s.count(tied).await, 1, "the row that came after does not");
+    assert_eq!(s.send("GET", &at, As::Admin, None).await.0, 404);
+    crate::files::sweep(&s.app).await.unwrap();
+    assert_eq!(s.count(&format!("select count(*) from _files where id = '{id}'")).await, 0);
     let new = h["data"][0]["id"].as_str().unwrap();
+    assert_eq!(s.send("GET", &format!("/files/{new}"), As::Admin, None).await.0, 200);
     let options = with_options(&s, "photos", json!({ "trash": 7, "history": 7 }));
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(options)).await;
     let w = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "w" }))).await;
@@ -2168,6 +2180,44 @@ both!(sign_up_hides_an_address_that_the_schema_looks_at, s, {
     open(Way::Password(&hash().await)).await.unwrap();
 });
 
+both!(unique_keys_respect_field_access, s, {
+    let mut n = (*s.app.schema()).clone();
+    let t = n.tables.get_mut("visits").unwrap();
+    t.fields["done"].hidden = true;
+    t.fields["done"].default = Some(false.into());
+    t.indexes.push(crate::schema::Index { fields: vec!["title".into(), "done".into()], unique: true });
+    let diff = s.ok("POST", "/admin/schema/diff", As::Admin, Some(json!({ "schema": n }))).await;
+    assert!(diff["problems"].to_string().contains("hidden"), "{diff}");
+
+    let (anna, token) = s.person("anna", "user", "red").await;
+    let mut restricted = n.clone();
+    let t = restricted.tables.get_mut("visits").unwrap();
+    t.fields["done"].hidden = false;
+    t.fields["done"].read = Some("auth.role == 'dispatcher'".into());
+    t.rules.create = Some("true".into());
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": restricted, "reason": "test" }))).await;
+    let add = |title: &str| Some(json!({ "title": title, "assignee": anna }));
+    let v = s.ok("POST", "/api/visits", As::Admin, add("first")).await;
+    s.ok("POST", "/api/visits", As::Admin, add("taken")).await;
+    let at = format!("/api/visits/{}", v["id"].as_str().unwrap());
+    let user = As::Token(&token);
+    for title in ["taken", "free"] {
+        assert_eq!(s.send("POST", "/api/visits", user, add(title)).await.0, 403);
+        for b in [json!({"title": title}), json!({"title": title, "done": false})] {
+            let (st, v) = s.send("PATCH", &at, user, Some(b)).await;
+            assert_eq!(st, 403, "{v}");
+        }
+    }
+    s.ok("PATCH", &at, user, Some(json!({"hours": 3}))).await;
+    let (_, dispatcher) = s.person("boss", "dispatcher", "red").await;
+    s.ok("PATCH", &at, As::Token(&dispatcher), Some(json!({"title": "free"}))).await;
+    // An existing project may predate the schema check.
+    s.app.set_schema(n);
+    let r = s.send("PATCH", &at, user, Some(json!({"title": "taken"}))).await;
+    assert_eq!(r.0, 403, "{}", r.1);
+    assert!(!r.1.to_string().contains("done"));
+});
+
 both!(unique_keys_do_not_compare_closed_values, s, {
     let (dev, token) = s.person("dev", "user", "red").await;
     s.ok("PUT", &format!("/admin/team/{dev}"), As::Admin, Some(json!({ "role": "developer" }))).await;
@@ -2182,6 +2232,7 @@ both!(unique_keys_do_not_compare_closed_values, s, {
         let mut n = (*s.app.schema()).clone();
         let t = n.tables.get_mut("customers").unwrap();
         t.fields["phone"].personal = true;
+        t.fields["phone"].hidden = false;
         if computed {
             t.indexes.clear();
             let key = json!({ "type": "text", "personal": true, "unique": true, "hidden": true,
@@ -2290,6 +2341,11 @@ both!(personal_fields_need_the_right, s, {
         assert!(st == 422 && v.contains("against personal data"), "{owes}: {st} {v}");
     }
     for phone in ["123", "456"] {
+        let b = json!([{ "do": "create", "table": "customers", "row": { "name": "guess", "phone": phone } },
+            { "do": "delete", "table": "customers" }]);
+        let (st, v) = call("POST", "/api/batch", b).await;
+        assert_eq!(st, 422, "{phone}: {v}");
+        assert_eq!(serde_json::from_str::<Value>(&v).unwrap()["error"]["fields"]["phone"], crate::records::CLOSED);
         let b = json!({ "rows": [{ "name": "guess", "phone": phone }], "check": true });
         let (st, v) = call("POST", "/admin/import/customers", b).await;
         assert!(st == 422 && v.contains("phone") && !v.contains("taken"), "{phone}: {st} {v}");
@@ -2655,6 +2711,39 @@ both!(limits_come_from_settings, s, {
     assert_eq!(hit(&s, "/admin/settings", As::Admin, 4).await, [200; 4], "the way back stays open");
 });
 
+both!(visitor_can_update_a_field_outside_a_closed_key, s, {
+    let mut n = (*s.app.schema()).clone();
+    let table = r#"
+        [tables.clients.rules]
+        read = "true"
+        update = "true"
+        [tables.clients.fields]
+        company = { type = "text" }
+        note = { type = "text" }
+        phone = { type = "text", read = "auth.id != null" }
+        [[tables.clients.indexes]]
+        fields = ["phone", "company"]
+        unique = true
+    "#;
+    n.tables.insert("clients".into(), Schema::from_toml(table).unwrap().tables["clients"].clone());
+    let step = |n: &Schema| Some(json!({ "schema": n, "reason": "test" }));
+    s.ok("POST", "/admin/schema/apply", As::Admin, step(&n)).await;
+    let body = json!({ "company": "C", "note": "n", "phone": "123" });
+    let v = s.ok("POST", "/api/clients", As::Admin, Some(body)).await;
+    let at = format!("/api/clients/{}", v["id"].as_str().unwrap());
+    let probe = async || {
+        let v = s.ok("POST", "/admin/access/probe", As::Admin, None).await;
+        let row = v["data"].as_array().unwrap().iter().find(|r| r["table"] == "clients").unwrap();
+        assert_eq!(row["update"], true, "{row}");
+    };
+    probe().await;
+    n.tables.get_mut("clients").unwrap().fields["company"].check = Some("record.company != record.phone".into());
+    s.ok("POST", "/admin/schema/apply", As::Admin, step(&n)).await;
+    assert_eq!(s.send("PATCH", &at, As::Visitor, Some(json!({ "company": "C" }))).await.0, 403);
+    s.ok("PATCH", &at, As::Visitor, Some(json!({ "note": "changed" }))).await;
+    probe().await;
+});
+
 both!(access_is_seen_tried_and_shut, s, {
     let (anna, _) = s.person("anna", "user", "red").await;
     for title in ["a", "b"] {
@@ -2934,6 +3023,7 @@ both!(a_person_leaves_no_versions_and_old_rows_expire, s, {
     t.options.history = Some(30);
     t.fields.insert("agent".into(), toml::from_str("type = 'link'\nto = 'users'\non_delete = 'clear'").unwrap());
     t.fields.insert("copy".into(), toml::from_str("type = 'text'\ncomputed = 'record.agent'").unwrap());
+    t.fields.insert("changed".into(), t.fields["copy"].clone());
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
     let bad = with_options(&s, "visits", json!({ "expire": "auth.id == null" }));
     assert!(s.send("POST", "/admin/schema/apply", As::Admin, Some(bad)).await.0 >= 400);
@@ -2977,6 +3067,14 @@ both!(a_person_leaves_no_versions_and_old_rows_expire, s, {
     assert_eq!(c["copy"], anna);
     s.ok("PATCH", &format!("/api/customers/{}", c["id"].as_str().unwrap()), As::Admin, Some(json!({ "agent": null })))
         .await;
+    let mut n = (*s.app.schema()).clone();
+    n.tables.get_mut("customers").unwrap().fields["changed"].computed = Some("record.name".into());
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    let l = s.ok("GET", "/admin/history?table=customers", As::Admin, None).await;
+    assert_eq!(l["data"][0]["was"]["copy"], anna);
+    assert!(l["data"][0]["was"]["changed"].is_null());
+    let now = s.ok("GET", &format!("/api/customers/{}", c["id"].as_str().unwrap()), As::Admin, None).await;
+    assert_eq!(now["changed"], "C");
     s.ok("PATCH", &format!("/admin/people/{anna}"), As::Admin, Some(json!({ "name": "Annabel" }))).await;
     let (bob, _) = s.person("bob", "user", "red").await;
     let given = add("given", "open").await;
@@ -3300,6 +3398,9 @@ both!(numbers_that_do_not_fit_stop_nothing, s, {
         ("more", json!({ "type": "int", "computed": "record.n + 1" })),
         ("twice", json!({ "type": "float", "computed": "record.x * 2" })),
         ("same", json!({ "type": "float", "computed": "record.x / 1" })),
+        ("triple", json!({ "type": "float", "computed": "record.x * 3" })),
+        ("added", json!({ "type": "float", "computed": "record.x + record.hours" })),
+        ("times", json!({ "type": "float", "computed": "record.hours * record.x" })),
         ("square", json!({ "type": "float", "computed": "record.x * record.x" })),
         ("sum", json!({ "type": "decimal", "computed": "record.price + record.price" })),
         ("part", json!({ "type": "int", "check": "record.part + record.n <= 100" })),
@@ -3333,6 +3434,16 @@ both!(numbers_that_do_not_fit_stop_nothing, s, {
         let v = s.ok("PATCH", &at, As::Admin, Some(json!({ "x": x }))).await;
         assert_eq!(v["same"], v["x"]);
         assert_eq!(s.titles("x / 1 == x", As::Admin).await, ["big"]);
+    }
+    for sign in [-1.0, 1.0] {
+        let x = sign * 5.992310449541053e307;
+        let hours = sign * 1.1984620899082103e308;
+        let v = s.ok("PATCH", &at, As::Admin, Some(json!({ "x": x, "hours": hours }))).await;
+        assert_eq!(v["triple"], sign * f64::MAX);
+        assert_eq!(v["added"], x + hours);
+        let y = sign * 7.816057108097024e306;
+        let v = s.ok("PATCH", &at, As::Admin, Some(json!({ "x": y, "hours": 23 }))).await;
+        assert_eq!(v["times"], y * 23.0);
     }
     s.ok("PATCH", &at, As::Admin, Some(json!({ "x": 5.992310449541053e307 }))).await;
     assert_eq!(s.titles("x * 3 > 1 && x + x + x > 1", As::Admin).await, ["big"], "just at the edge");
