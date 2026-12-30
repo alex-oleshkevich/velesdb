@@ -667,7 +667,7 @@ impl<'a> Scope<'a> {
                 errors.insert(n.clone(), "only an administrator can change this".into());
                 continue;
             }
-            if own_id && v.as_str().is_none_or(|s| s.len() != 36 || uuid::Uuid::parse_str(s).is_err()) {
+            if own_id && v.as_str().is_none_or(|s| uuid::Uuid::parse_str(s).is_err()) {
                 errors.insert(n.clone(), "must be a UUID".into());
                 continue;
             }

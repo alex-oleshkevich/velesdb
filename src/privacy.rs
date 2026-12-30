@@ -159,10 +159,6 @@ pub async fn forget_events(tx: &mut Tx, p: &Json) -> Result<()> {
     if records.is_empty() {
         return Ok(());
     }
-    let sql = "select payload from _jobs where kind = 'send' and status in ('ready', 'running')";
-    let sending = tx.query(sql, &[]).await?;
-    let sending: BTreeSet<i64> =
-        sending.iter().filter_map(|r| serde_json::from_str::<Json>(&r[0].text()).ok()?["id"].as_i64()).collect();
     let mut left: BTreeSet<&String> = BTreeSet::new();
     // Each table is read once, however many rows went with the person: SQLite has one writer, and this is it.
     for (table, sql) in [
@@ -172,6 +168,13 @@ pub async fn forget_events(tx: &mut Tx, p: &Json) -> Result<()> {
         let mut after = 0i64;
         loop {
             let rows = tx.query(&format!("{sql} and id > $1 order by id limit 1000"), &[after.into()]).await?;
+            // After the copies: Postgres shows what others commit in between, and a copy comes together with its job.
+            let sending = "select payload from _jobs where kind = 'send' and status in ('ready', 'running')";
+            let sending = tx.query(sending, &[]).await?;
+            let sending: BTreeSet<i64> = sending
+                .iter()
+                .filter_map(|r| serde_json::from_str::<Json>(&r[0].text()).ok()?["id"].as_i64())
+                .collect();
             for r in &rows {
                 let id = r[0].int();
                 let found = mentioned(&records, &r[1].text());
@@ -201,5 +204,24 @@ pub async fn forget_events(tx: &mut Tx, p: &Json) -> Result<()> {
 }
 
 fn mentioned<'a>(ids: &'a BTreeSet<String>, text: &str) -> Vec<&'a String> {
-    text.split(|c: char| !c.is_ascii_hexdigit() && c != '-').filter_map(|w| ids.get(w)).collect()
+    let usual = text.match_indices('-').filter_map(|(i, _)| ids.get(text.get(i.checked_sub(8)?..i + 28)?));
+    // An id may have come as {..}, urn:uuid:.. or without dashes.
+    usual.chain(ids.iter().filter(|id| id.len() != 36 && text.contains(id.as_str()))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_id_is_found_in_every_form_and_place() {
+        let id = "67e55044-10b1-426f-9247-bb680e5fe0c8";
+        for id in [id.to_string(), format!("{{{id}}}"), format!("urn:uuid:{id}"), id.replace('-', "")] {
+            let ids = BTreeSet::from([id.clone()]);
+            for text in [id.clone(), format!(r#"{{"record":"{id}"}}"#), format!("ab-{id}-я"), format!("я-ab{id}cd")] {
+                assert_eq!(mentioned(&ids, &text), [&id], "{text}");
+            }
+            assert!(mentioned(&ids, "я-67e55044-10b1-426f-9247-bb680e5fe0c9").is_empty());
+        }
+    }
 }

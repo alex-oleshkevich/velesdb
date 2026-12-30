@@ -706,6 +706,15 @@ both!(files_follow_their_row, s, {
     let l = s.ok("GET", "/admin/history?table=photos&trash=true", As::Admin, None).await;
     s.ok("POST", &format!("/admin/history/{}/restore", l["data"][0]["id"]), As::Admin, None).await;
     assert_eq!(s.http.get(url).send().await.unwrap().status(), 200, "it came back with its file");
+    s.ok("DELETE", &format!("/api/photos/{}", p["id"].as_str().unwrap()), As::Admin, None).await;
+    let mut again = json!({ "id": p["id"], "visit": v["id"] });
+    s.ok("POST", "/api/photos", As::Admin, Some(again.clone())).await;
+    assert_eq!(s.http.get(url).send().await.unwrap().status(), 410);
+    let path = format!("/api/photos/{}", p["id"].as_str().unwrap());
+    assert_eq!(s.send("PATCH", &path, As::Admin, Some(json!({ "file": [id] }))).await.0, 422);
+    s.ok("DELETE", &path, As::Admin, None).await;
+    again["file"] = json!([id]);
+    assert_eq!(s.send("POST", "/api/photos", As::Admin, Some(again)).await.0, 422);
 });
 
 both!(live_changes, s, {
@@ -2022,6 +2031,19 @@ both!(sign_up_does_not_tell_who_is_here, s, {
     s.letter("new@x.de", "verify").await;
 });
 
+both!(sign_up_hides_a_collision_on_email_length, s, {
+    s.person("ann", "user", "red").await;
+    s.ok("PATCH", "/admin/settings", As::Admin, Some(json!({ "verify_email": true }))).await;
+    let mut n = (*s.app.schema()).clone();
+    let len = json!({ "type": "int", "computed": "length(record.email)", "unique": true, "personal": true });
+    n.tables.get_mut("users").unwrap().fields.insert("size".into(), serde_json::from_value(len).unwrap());
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    let up = |e: &str| Some(json!({ "email": e, "password": "long enough" }));
+    let known = s.send("POST", "/auth/sign-up", As::Visitor, up("ann@x.de")).await;
+    assert_eq!(known.0, 202);
+    assert_eq!(known, s.send("POST", "/auth/sign-up", As::Visitor, up("new@x.de")).await);
+});
+
 both!(sign_up_hides_an_address_that_the_schema_looks_at, s, {
     let (ann, _) = s.person("ann", "user", "red").await;
     s.ok("PATCH", "/admin/settings", As::Admin, Some(json!({ "verify_email": true }))).await;
@@ -2110,6 +2132,48 @@ both!(sign_up_hides_an_address_that_the_schema_looks_at, s, {
     open(Way::Password(&hash().await)).await.unwrap();
 });
 
+both!(unique_keys_do_not_compare_closed_values, s, {
+    let (dev, token) = s.person("dev", "user", "red").await;
+    s.ok("PUT", &format!("/admin/team/{dev}"), As::Admin, Some(json!({ "role": "developer" }))).await;
+    let add = async |phone: &str, branch: &str| {
+        let b = json!({ "name": "C", "phone": phone, "company": branch });
+        s.ok("POST", "/api/customers", As::Admin, Some(b)).await["id"].clone()
+    };
+    add("123", "A").await;
+    let same = add("123", "B").await;
+    let other = add("456", "B").await;
+    for computed in [false, true] {
+        let mut n = (*s.app.schema()).clone();
+        let t = n.tables.get_mut("customers").unwrap();
+        t.fields["phone"].personal = true;
+        if computed {
+            t.indexes.clear();
+            let key = json!({ "type": "text", "personal": true, "unique": true, "hidden": true,
+                "computed": "record.phone + record.company" });
+            t.fields.insert("combined".into(), serde_json::from_value(key).unwrap());
+        } else {
+            t.indexes.push(serde_json::from_value(json!({ "fields": ["phone", "company"], "unique": true })).unwrap());
+        }
+        s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+        let trial = async |id: &Value| {
+            let b = json!({ "check": true, "rows": [{ "id": id, "company": "A" }] });
+            let r = s
+                .http
+                .post(format!("{}/admin/import/customers", s.url))
+                .bearer_auth(&token)
+                .header("x-velesdb-admin", "1")
+                .json(&b)
+                .send()
+                .await
+                .unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        };
+        let refused = trial(&same).await;
+        assert_eq!(refused, trial(&other).await, "computed = {computed}");
+        assert_eq!(refused.1["errors"][0]["fields"]["company"], "is checked against personal data");
+    }
+});
+
 both!(personal_fields_need_the_right, s, {
     use crate::schema::{Field, Kind};
     let mut n = (*s.app.schema()).clone();
@@ -2193,15 +2257,18 @@ both!(personal_fields_need_the_right, s, {
         let (st, v) = call("POST", "/admin/import/customers", b).await;
         assert!(st == 422 && v.contains("phone") && !v.contains("taken"), "{phone}: {st} {v}");
     }
-    let mut usual = (*s.app.schema()).clone();
-    usual.tables.get_mut("customers").unwrap().fields["phone"].default = Some("123".into());
-    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": usual }))).await;
-    let b = json!({ "rows": [{ "name": "guess" }, { "id": id, "name": "C" }], "check": true });
-    let (st, v) = call("POST", "/admin/import/customers", b).await;
-    let v: Value = serde_json::from_str(&v).unwrap();
-    assert!(st == 200 && v["errors"][0]["fields"]["phone"].is_string(), "a default is a guess too: {v}");
-    assert_eq!((v["errors"].as_array().unwrap().len(), &v["errors"][0]["row"]), (1, &json!(1)), "{v}");
-    s.undo().await;
+    for phone in ["123", "456"] {
+        let mut usual = (*s.app.schema()).clone();
+        usual.tables.get_mut("customers").unwrap().fields["phone"].default = Some(phone.into());
+        s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": usual }))).await;
+        let b = json!({ "rows": [{ "name": "guess" }, { "id": id, "name": "C" }], "check": true });
+        let (st, v) = call("POST", "/admin/import/customers", b).await;
+        let v: Value = serde_json::from_str(&v).unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(v["errors"][0]["fields"]["phone"], crate::records::CLOSED, "{phone}: {v}");
+        assert_eq!((v["errors"].as_array().unwrap().len(), &v["errors"][0]["row"]), (1, &json!(1)), "{v}");
+        s.undo().await;
+    }
     let b = json!({ "rows": [{ "name": "fine", "phone": null }], "check": true });
     assert_eq!(call("POST", "/admin/import/customers", b).await.0, 200);
 
@@ -2797,8 +2864,15 @@ both!(old_versions_and_deleted_rows_come_back, s, {
     assert!(s.count("select count(*) from _history where table_name = 'visits'").await > 0);
     assert_eq!(s.count("select count(*) from _history where table_name = 'customers'").await, 0, "its week is over");
     s.ok("DELETE", &at, As::Admin, None).await;
+    let versions = list(&format!("record={id}")).await;
+    assert_eq!(versions[0]["action"], "delete");
+    assert_eq!(versions[1]["action"], "update");
     s.app.db.admin("update _history set at = at - 864000000", &[]).await.unwrap();
     assert!(list("trash=true").await.as_array().unwrap().is_empty());
+    assert_eq!(list(&format!("record={id}")).await, json!([]));
+    for version in [&versions[0], &versions[1]] {
+        assert_eq!(s.send("POST", &restore(version), As::Admin, None).await.0, 404);
+    }
     crate::history::sweep(&s.app).await.unwrap();
     assert_eq!(s.count("select count(*) from _history").await, 0, "a deleted row lives as long as the trash says");
     s.ok("POST", "/api/visits", As::Admin, Some(json!({ "name": "last" }))).await;
@@ -2821,6 +2895,7 @@ both!(a_person_leaves_no_versions_and_old_rows_expire, s, {
     let t = n.tables.get_mut("customers").unwrap();
     t.options.history = Some(30);
     t.fields.insert("agent".into(), toml::from_str("type = 'link'\nto = 'users'\non_delete = 'clear'").unwrap());
+    t.fields.insert("copy".into(), toml::from_str("type = 'text'\ncomputed = 'record.agent'").unwrap());
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
     let bad = with_options(&s, "visits", json!({ "expire": "auth.id == null" }));
     assert!(s.send("POST", "/admin/schema/apply", As::Admin, Some(bad)).await.0 >= 400);
@@ -2861,6 +2936,7 @@ both!(a_person_leaves_no_versions_and_old_rows_expire, s, {
     n.tables.get_mut("photos").unwrap().fields["visit"].on_delete = crate::schema::OnDelete::Cascade;
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
     let c = s.ok("POST", "/api/customers", As::Admin, Some(json!({ "name": "C", "agent": anna }))).await;
+    assert_eq!(c["copy"], anna);
     s.ok("PATCH", &format!("/api/customers/{}", c["id"].as_str().unwrap()), As::Admin, Some(json!({ "agent": null })))
         .await;
     s.ok("PATCH", &format!("/admin/people/{anna}"), As::Admin, Some(json!({ "name": "Annabel" }))).await;
@@ -3185,6 +3261,7 @@ both!(numbers_that_do_not_fit_stop_nothing, s, {
         ("x", json!({ "type": "float" })),
         ("more", json!({ "type": "int", "computed": "record.n + 1" })),
         ("twice", json!({ "type": "float", "computed": "record.x * 2" })),
+        ("same", json!({ "type": "float", "computed": "record.x / 1" })),
         ("square", json!({ "type": "float", "computed": "record.x * record.x" })),
         ("sum", json!({ "type": "decimal", "computed": "record.price + record.price" })),
         ("part", json!({ "type": "int", "check": "record.part + record.n <= 100" })),
@@ -3218,6 +3295,11 @@ both!(numbers_that_do_not_fit_stop_nothing, s, {
     ] {
         assert_eq!(s.titles(f, As::Admin).await, ["big"], "{f}");
     }
+    for x in [1.7976e308, -1.7976e308] {
+        let v = s.ok("PATCH", &at, As::Admin, Some(json!({ "x": x }))).await;
+        assert_eq!(v["same"], v["x"]);
+        assert_eq!(s.titles("x / 1 == x", As::Admin).await, ["big"]);
+    }
     let v = s.ok("PATCH", &at, As::Admin, Some(json!({ "x": -1e-200, "n": 2, "price": null }))).await;
     assert_eq!(
         (&v["more"], &v["twice"], &v["square"], &v["sum"]),
@@ -3250,7 +3332,13 @@ both!(a_check_tells_nothing_about_closed_fields, s, {
     let guess = ("part", json!({ "type": "int", "check": "record.part <= record.sum" }));
     let key = ("key", json!({ "type": "uuid", "hidden": true, "auto": "create" }));
     let word = ("word", json!({ "type": "text", "check": "starts_with(record.key, record.word)" }));
+    let secret = (
+        "secret",
+        json!({ "type": "bool", "hidden": true,
+        "check": "record.secret == false || record.updated_at == record.created_at" }),
+    );
     for (list, good) in [
+        (vec![secret], false),
         (vec![limit(json!({ "hidden": true })), part.clone()], false),
         (vec![limit(json!({ "hidden": true })), twice(json!({ "read": boss }))], false),
         (vec![limit(json!({ "hidden": true })), sum, guess], false),
