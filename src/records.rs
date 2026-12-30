@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 type Columns = Vec<(String, Field)>;
 
@@ -749,12 +749,21 @@ impl<'a> Scope<'a> {
     }
 
     /// The answer of a check tells about every field it reads, so whoever may not read one of them changes none.
-    async fn may_ask(&self, tx: &mut Tx, table: &str, row: &Row, old: &Row, checks: &[(&String, &str)]) -> Result<()> {
+    async fn may_ask(
+        &self,
+        tx: &mut Tx,
+        table: &str,
+        row: &Row,
+        old: &Row,
+        checks: impl Iterator<Item = BTreeSet<String>>,
+    ) -> Result<()> {
         let t = self.table(table)?;
         let mut errors = IndexMap::new();
         let mut personal = false;
-        for (n, src) in checks {
-            let reads = t.sources(src);
+        for reads in checks {
+            if !reads.iter().any(|n| row.contains_key(n)) {
+                continue;
+            }
             for f in reads.iter().filter(|r| !row.contains_key(*r)).filter_map(|r| t.fields.get(r)) {
                 let veiled = self.veil && f.personal;
                 let shut = match f.read.as_deref().filter(|_| self.person.is_some()) {
@@ -763,12 +772,9 @@ impl<'a> Scope<'a> {
                 };
                 if veiled || shut || self.person.is_some() && f.hidden {
                     personal |= veiled;
-                    let mut own: Vec<&String> = reads.iter().filter(|r| row.contains_key(*r)).collect();
-                    if own.is_empty() {
-                        own.push(n);
-                    }
+                    let own = reads.iter().filter(|r| row.contains_key(*r));
                     let why = if veiled { "is checked against personal data" } else { "you may not change this" };
-                    errors.extend(own.into_iter().map(|n| (n.clone(), why.to_string())));
+                    errors.extend(own.map(|n| (n.clone(), why.to_string())));
                 }
             }
         }
@@ -791,7 +797,7 @@ impl<'a> Scope<'a> {
             return Ok(());
         }
         if let Some(old) = old {
-            self.may_ask(tx, table, row, old, &list).await?;
+            self.may_ask(tx, table, row, old, list.iter().map(|(_, src)| t.sources(src))).await?;
         }
         let mut params = Vec::new();
         let sql = crate::sql::checks(self.schema, table, &whole, &list, self.db.dialect(), &mut params);
@@ -966,6 +972,10 @@ impl<'a> Scope<'a> {
             if !ok {
                 return Err(Error::forbidden("the update rule does not allow this"));
             }
+        }
+        // A unique constraint can answer a question about an unchanged field before the update returns.
+        if self.veil || self.person.is_some() {
+            self.may_ask(tx, table, &row, &old, t.unique_sources()).await?;
         }
         let mut params = Vec::new();
         let set: Vec<String> =

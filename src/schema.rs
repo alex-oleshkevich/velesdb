@@ -1,7 +1,7 @@
 use crate::expr::{self, Expr};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const SYSTEM_FIELDS: [&str; 3] = ["id", "created_at", "updated_at"];
 pub const USERS: &str = "users";
@@ -264,13 +264,20 @@ impl Table {
         system_field(name).or_else(|| self.fields.get(name).cloned())
     }
     /// The fields that decide an expression on the row: a computed one stands for those it is made of.
-    pub fn sources(&self, src: &str) -> std::collections::BTreeSet<String> {
-        let reads = |src: &str| expr::parse(src).map(|e| e.reads()).unwrap_or_default();
-        let deep = |n: String| match self.fields.get(&n).and_then(|f| f.computed.as_deref()) {
-            Some(src) => reads(src),
-            None => [n].into(),
-        };
-        reads(src).into_iter().flat_map(deep).collect()
+    pub fn sources(&self, src: &str) -> BTreeSet<String> {
+        let reads = expr::parse(src).map(|e| e.reads()).unwrap_or_default();
+        reads.iter().flat_map(|n| self.field_sources(n)).collect()
+    }
+    pub fn field_sources(&self, name: &str) -> BTreeSet<String> {
+        match self.fields.get(name).and_then(|f| f.computed.as_deref()) {
+            Some(src) => expr::parse(src).map(|e| e.reads()).unwrap_or_default(),
+            None => [name.to_string()].into(),
+        }
+    }
+    pub fn unique_sources(&self) -> impl Iterator<Item = BTreeSet<String>> {
+        let single = self.fields.iter().filter(|(_, f)| f.unique).map(|(n, _)| self.field_sources(n));
+        let indexes = self.indexes.iter().filter(|i| i.unique);
+        single.chain(indexes.map(|i| i.fields.iter().flat_map(|n| self.field_sources(n)).collect()))
     }
     pub fn all_fields(&self) -> impl Iterator<Item = (String, Field)> + '_ {
         SYSTEM_FIELDS

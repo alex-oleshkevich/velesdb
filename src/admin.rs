@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::functions::{Can, Setup};
 use crate::http::{Body2, Caller, St};
 use crate::migrate::{self, Migration, Rename, RenameField};
-use crate::schema::{Field, Schema, USERS};
+use crate::schema::{Schema, USERS};
 use crate::value::{Row, Val, iso, now_ms};
 use crate::{backup, crypto, track};
 use anyhow::Context;
@@ -1938,12 +1938,7 @@ async fn import(State(app): St, c: Caller, Path(t): Path<String>, Body2(i): Body
     let mut shut = std::collections::BTreeSet::new();
     if let Some(t) = schema.tables.get(&t).filter(|_| c.veiled()) {
         // Every answer about a taken value confirms a guess, and a trial leaves no trace of them.
-        let one = |n: &String, f: &Field| f.unique || t.indexes.iter().any(|i| i.unique && i.fields.contains(n));
-        let from = |n: &String, f: &Field| match &f.computed {
-            Some(src) => crate::expr::parse(src).map(|e| e.reads()).unwrap_or_default(),
-            None => [n.clone()].into(),
-        };
-        shut = t.fields.iter().filter(|(n, f)| one(n, f)).flat_map(|(n, f)| from(n, f)).collect();
+        shut = t.unique_sources().flatten().collect();
         shut.retain(|n| t.fields.get(n).is_some_and(|f| f.personal));
         if let Some(n) = shut.iter().find(|n| i.rows.iter().any(|r| r.get(*n).is_some_and(|v| !v.is_null()))) {
             return Err(Error::field(n, crate::records::CLOSED));
