@@ -3,10 +3,12 @@ use crate::db::{Db, Tx, Who};
 use crate::error::{Error, Result};
 use crate::expr;
 use crate::records::Scope;
-use crate::schema::{Action, Schema};
-use crate::sql::{Auth, AuthSrc, Base, Compiler, Dialect, Env, Params};
-use crate::value::{Row, Val};
+use crate::schema::{Action, Field, Kind, Schema};
+use crate::sql::{Auth, AuthSrc, Base, Compiler, Dialect, Env, Params, columns};
+use crate::value::{Row, Val, decode, encode, norm_time, scaled, unscaled};
+use indexmap::IndexMap;
 use serde::Serialize;
+use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Value as Json, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,10 +22,10 @@ pub struct Event {
     pub id: String,
     pub action: String,
     #[serde(skip)]
-    pub body: Row,
+    pub body: Body,
     /// The row before an update: a person who loses it has to learn that.
     #[serde(skip)]
-    pub before: Option<Row>,
+    pub before: Option<Body>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,8 +59,8 @@ pub async fn after(tx: &mut Tx, mark: (i64, i64)) -> Result<Vec<Event>> {
             table: r[2].text(),
             id: r[3].text(),
             action: r[4].text(),
-            body: serde_json::from_str(&r[5].text()).unwrap_or_default(),
-            before: r[6].opt().and_then(|s| serde_json::from_str(&s).ok()),
+            body: parse(&r[5].text()).unwrap_or_default(),
+            before: r[6].opt().and_then(|s| parse(&s)),
         })
         .collect())
 }
@@ -227,40 +229,65 @@ fn text(s: &str) -> String {
     Json::from(s).to_string()
 }
 
-/// The body a trigger wrote, as the API would show it.
-pub fn plain(schema: &Schema, table: &str, body: &Row, d: Dialect) -> Row {
-    let Some(t) = schema.tables.get(table) else { return Row::new() };
-    let val = |v: Option<&Json>| match v {
-        None | Some(Json::Null) => Val::Null,
-        Some(Json::Bool(b)) => (*b).into(),
-        Some(Json::Number(n)) => n.as_i64().map_or_else(|| Val::Float(n.as_f64().unwrap_or(0.0)), Val::Int),
-        Some(Json::String(s)) => s.clone().into(),
-        Some(other) => other.to_string().into(),
+/// A body as a trigger wrote it. Its numbers stay text until the kind of the field is known: `f64` rounds long decimals.
+pub type Body = IndexMap<String, Box<RawValue>>;
+
+pub fn parse(body: &str) -> Option<Body> {
+    serde_json::from_str(body).ok()
+}
+
+/// One field of a body, or `None` when the table did not have it then.
+pub fn field_in(n: &str, f: &Field, body: &Body, d: Dialect) -> Option<Json> {
+    let val = |v: &RawValue| match serde_json::from_str(v.get()).unwrap_or_default() {
+        Json::Null => Val::Null,
+        Json::Bool(b) => b.into(),
+        Json::Number(n) => match n.as_i64() {
+            Some(n) => n.into(),
+            None if f.kind == Kind::Decimal => v.get().into(),
+            None => Val::Float(n.as_f64().unwrap_or(0.0)),
+        },
+        Json::String(s) => s.into(),
+        other => other.to_string().into(),
     };
-    t.all_fields()
-        .map(|(n, f)| {
-            use crate::schema::Kind;
-            let cols: Vec<Val> = crate::sql::columns(&n, &f).iter().map(|c| val(body.get(c))).collect();
-            let v = match (d, f.kind, &cols[0]) {
-                // ponytail: 17 digits at most, serde_json reads numbers as f64. Cast to text in the trigger if that is short.
-                (Dialect::Postgres, Kind::Decimal, v @ (Val::Int(_) | Val::Float(_))) => {
-                    crate::value::scaled(&v.text(), f.scale())
-                        .map_or(Json::Null, |n| crate::value::unscaled(n, f.scale()).into())
-                }
-                (Dialect::Postgres, Kind::Json, Val::Text(_)) => body.get(&n).cloned().unwrap_or_default(),
-                (Dialect::Postgres, Kind::Datetime, Val::Text(s)) => {
-                    crate::value::norm_time(s).map_or(Json::Null, Json::String)
-                }
-                _ => crate::value::decode(&f, &cols),
-            };
-            (n, v)
-        })
-        .collect()
+    let cols = columns(n, f).iter().map(|c| body.get(c).map(|v| val(v))).collect::<Option<Vec<Val>>>()?;
+    Some(match (d, f.kind, &cols[0]) {
+        (_, _, Val::Null) => Json::Null,
+        (Dialect::Postgres, Kind::Decimal, v) => {
+            scaled(&v.text(), f.scale()).map_or(Json::Null, |n| unscaled(n, f.scale()).into())
+        }
+        (Dialect::Postgres, Kind::Json, _) => serde_json::from_str(body[n].get()).unwrap_or_default(),
+        (Dialect::Postgres, Kind::Datetime, v) => norm_time(&v.text()).map_or(Json::Null, Json::String),
+        _ => decode(f, &cols),
+    })
+}
+
+/// The opposite of `field_in`: the columns of a value as the triggers of this database write them.
+pub fn columns_in(n: &str, f: &Field, v: &Json, d: Dialect) -> Vec<(String, Box<RawValue>)> {
+    let cols = columns(n, f);
+    let vals = encode(&f.stored(), v).unwrap_or_else(|_| vec![Val::Null; cols.len()]);
+    let json = |val: Val| match (d, f.kind, val) {
+        (_, _, Val::Null) => Json::Null,
+        (Dialect::Postgres, Kind::Json | Kind::Choices | Kind::Files, _) => v.clone(),
+        (Dialect::Sqlite, Kind::Decimal, Val::Text(s)) => scaled(&s, f.scale()).map_or(Json::Null, Json::from),
+        (Dialect::Sqlite, _, Val::Bool(b)) => i64::from(b).into(),
+        (_, _, Val::Bool(b)) => b.into(),
+        (_, _, Val::Int(n)) => n.into(),
+        (_, _, Val::Float(n)) => n.into(),
+        (_, _, Val::Text(s)) => s.into(),
+    };
+    let raw = vals.into_iter().map(|v| to_raw_value(&json(v)).expect("plain data"));
+    cols.into_iter().zip(raw).collect()
+}
+
+/// A body as the API would show it, without the fields the table did not have then.
+pub fn plain(schema: &Schema, table: &str, body: &Body, d: Dialect) -> Row {
+    let fields = schema.tables.get(table).into_iter().flat_map(|t| t.all_fields());
+    fields.filter_map(|(n, f)| field_in(&n, &f, body, d).map(|v| (n, v))).collect()
 }
 
 impl<'a> Scope<'a> {
     /// What a webhook or a function gets: the whole row without hidden fields.
-    pub fn open_part(&self, table: &str, body: &Row) -> Row {
+    pub fn open_part(&self, table: &str, body: &Body) -> Row {
         let mut r = plain(self.schema, table, body, self.db.dialect());
         if let Some(t) = self.schema.tables.get(table) {
             r.retain(|k, _| t.field(k).is_some_and(|f| !f.hidden));

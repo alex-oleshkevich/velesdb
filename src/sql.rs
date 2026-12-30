@@ -1,7 +1,11 @@
 use crate::expr::{self, Expr, Op};
-use crate::schema::{Action, Field, Kind, Problem, Schema, USERS};
+use crate::schema::{Action, Field, Kind, Problem, Schema, Table, USERS};
 use crate::value::{self, Row, Val, scaled, unscaled};
 use serde_json::Value as Json;
+use std::collections::BTreeSet;
+
+/// The largest decimal a field holds, without its point.
+const MOST: i64 = 999_999_999_999_999_999;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
@@ -267,12 +271,28 @@ impl<'a> Compiler<'a, '_> {
         if matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div) {
             let whole = ta == Ty::Int && tb == Ty::Int && op != Op::Div;
             let money = matches!((ta, tb), (Ty::Dec(x), Ty::Dec(y)) if x == y) && matches!(op, Op::Add | Op::Sub);
+            // What does not fit becomes the last number that does. An error would close a whole list because of one row,
+            // and tell about numbers the caller may not see.
             if whole || money {
-                return Ok((format!("({sa} {op} {sb})"), ta));
+                let most = unscaled(MOST, if let Ty::Dec(k) = ta { k } else { 0 });
+                let sql = match (self.dialect, whole) {
+                    (Dialect::Sqlite, true) => format!("cast({sa} {op} {sb} as integer)"),
+                    (Dialect::Sqlite, false) => format!("max(min({sa} {op} {sb}, {MOST}), -{MOST})"),
+                    (Dialect::Postgres, true) => format!("velesdb.whole({sa}::numeric {op} {sb}::numeric)"),
+                    (Dialect::Postgres, false) => format!("velesdb.money({sa} {op} {sb}, {most})"),
+                };
+                return Ok((sql, ta));
             }
             let (x, y) = (self.as_float(&sa, ta)?, self.as_float(&sb, tb)?);
             let y = if op == Op::Div { format!("nullif({y}, 0)") } else { y };
-            return Ok((format!("({x} {op} {y})"), Ty::Float));
+            let sql = match (self.dialect, op) {
+                (Dialect::Sqlite, _) => format!("max(min({x} {op} {y}, {max:e}), -{max:e})", max = f64::MAX),
+                (_, Op::Add) => format!("velesdb.plus({x}, {y})"),
+                (_, Op::Sub) => format!("velesdb.plus({x}, -({y}))"),
+                (_, Op::Mul) => format!("velesdb.times({x}, {y})"),
+                _ => format!("velesdb.over({x}, {y})"),
+            };
+            return Ok((sql, Ty::Float));
         }
         let sign = match op {
             Op::Eq => "=",
@@ -372,7 +392,7 @@ impl<'a> Compiler<'a, '_> {
     /// Finds the field a path leads to: its columns, its definition and what is left of the path.
     fn resolve<'q>(&mut self, p: &'q [String], env: &Env<'a>) -> Res<(Vec<String>, Field, &'q [String])> {
         let (mut base, mut rest) = match p[0].as_str() {
-            "auth" => return self.auth_path(p, env.filter && !self.bypass),
+            "auth" => return self.auth_path(p, env.filter),
             "record" if env.record.is_some() => (env.record.clone().expect("checked"), &p[1..]),
             "next" if env.next.is_some() => (env.next.clone().expect("checked"), &p[1..]),
             "next" if !env.filter => return Err("next exists only in the update rule".into()),
@@ -475,8 +495,11 @@ impl<'a> Compiler<'a, '_> {
             .tables
             .get(USERS)
             .and_then(|t| t.field(name))
-            .filter(|f| !(asked && (f.hidden || f.read.is_some() || self.veil && f.personal)));
+            .filter(|f| !(asked && !self.bypass && (f.hidden || f.read.is_some() || self.veil && f.personal)));
         let f = f.ok_or_else(|| format!("no field users.{name}"))?;
+        if asked && self.veil && f.personal {
+            return Err(format!("auth.{name} {}", crate::records::CLOSED));
+        }
         let t = ty(&f);
         if t == Ty::Point {
             return Err("a point of the person cannot be used in rules".into());
@@ -771,18 +794,12 @@ pub fn rule_problems(s: &Schema) -> Vec<Problem> {
                 }
             }
         }
+        let written = tn == USERS || t.rules.create.is_some() || t.rules.update.is_some();
+        for problem in t.unique_sources().filter(|_| written).filter_map(|reads| mixed(t, &reads).err()) {
+            out.push(Problem { at: format!("{tn}.unique"), problem });
+        }
         let Some(f) = &t.options.expire else { continue };
-        let mut c = Compiler {
-            schema: s,
-            dialect: Dialect::Sqlite,
-            auth: AuthSrc::Values(&nobody),
-            params: Params::Bound(&mut Vec::new()),
-            bypass: true,
-            veil: false,
-            can: None,
-        };
-        let env = Env { table: tn.clone(), record: Some(Base::Alias("t".into())), next: None, filter: true };
-        let done = c.parse_condition(f, &env).map(drop).and_then(|()| {
+        let done = expiry(s, tn, f, false).and_then(|()| {
             // Nobody asks here, so `auth.id == null` would delete every row.
             let e = crate::expr::parse(f).map_err(|e| e.to_string())?;
             let mut asks = e.mentions("auth");
@@ -803,6 +820,42 @@ pub fn rule_problems(s: &Schema) -> Vec<Problem> {
     out
 }
 
+/// Tries a filter that nobody asks. With `veil` it is refused when it looks at personal data.
+pub fn expiry(s: &Schema, table: &str, filter: &str, veil: bool) -> Res<()> {
+    tried(s, table, filter, veil, None)
+}
+
+/// Refuses an update rule that looks at personal data.
+pub fn open_rule(s: &Schema, table: &str, rule: &str) -> Res<()> {
+    tried(s, table, rule, true, Some(Base::Alias("n".into())))
+}
+
+fn tried(s: &Schema, table: &str, src: &str, veil: bool, next: Option<Base>) -> Res<()> {
+    let nobody = Auth::default();
+    let mut c = Compiler {
+        schema: s,
+        dialect: Dialect::Sqlite,
+        auth: AuthSrc::Values(&nobody),
+        params: Params::Bound(&mut Vec::new()),
+        bypass: true,
+        veil,
+        can: None,
+    };
+    let env = Env { table: table.into(), record: Some(Base::Alias("t".into())), next, filter: true };
+    c.parse_condition(src, &env).map(drop)
+}
+
+/// A check or a unique key of these fields answers whoever changes one of them about all the others.
+fn mixed(t: &Table, reads: &BTreeSet<String>) -> Res<()> {
+    let find = |hidden: bool| reads.iter().find(|n| t.field(n).is_some_and(|f| f.hidden == hidden));
+    match (find(true), find(false)) {
+        (Some(shut), Some(open)) => {
+            Err(format!("{shut} is hidden, and whoever changes {open} would learn it from the answers"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Checks and computed fields look at their own row only: a link would show what the caller may not read.
 fn of_its_row(s: &Schema, table: &str, name: &str, field: &Field, src: &str) -> Res<()> {
     let e = expr::parse(src).map_err(|e| e.to_string())?;
@@ -821,8 +874,8 @@ fn of_its_row(s: &Schema, table: &str, name: &str, field: &Field, src: &str) -> 
                     Some(format!("{from} is computed too"))
                 } else if f.personal && !field.personal {
                     Some(format!("{from} is personal, so this field must be too"))
-                } else if f.hidden && !field.hidden || f.read.is_some() && field.read.is_none() && !field.hidden {
-                    Some(format!("{from} is closed, so this field needs to be hidden or to have a read rule"))
+                } else if !field.hidden && (f.hidden || f.read.is_some() && f.read != field.read) {
+                    Some(format!("{from} is closed, so this field needs the same read rule or to be hidden"))
                 } else {
                     None
                 }
@@ -837,6 +890,10 @@ fn of_its_row(s: &Schema, table: &str, name: &str, field: &Field, src: &str) -> 
     });
     if let Some(bad) = bad {
         return Err(bad);
+    }
+    let t = &s.tables[table];
+    if !computed {
+        mixed(t, &t.sources(src))?;
     }
     for dialect in [Dialect::Sqlite, Dialect::Postgres] {
         if computed {

@@ -176,17 +176,33 @@ pub async fn probe(scope: &Scope<'_>) -> Result<Vec<Json>> {
         }
         let mut create = None;
         for r in list(&whole.list(tn, &few).await?).iter().chain([&Row::new()]) {
-            let mut tx = scope.db.write(visitor.who()).await?;
-            create = create.max(said(visitor.create_in(&mut tx, tn, &filled(r)).await.map(drop)));
+            let mut row = filled(r);
+            // A field may be closed while the rest is open: then it is tried once more without that one.
+            for _ in 0..2 {
+                let mut tx = scope.db.write(visitor.who()).await?;
+                match visitor.create_in(&mut tx, tn, &row).await.map(drop) {
+                    Err(e) if e.status == StatusCode::FORBIDDEN && !e.fields.is_empty() => {
+                        row.retain(|n, _| !e.fields.contains_key(n));
+                    }
+                    r => {
+                        create = create.max(said(r));
+                        break;
+                    }
+                }
+            }
         }
         let shut = seen.is_empty().then_some(false);
         let (mut update, mut delete) = (shut, shut);
         for r in &seen {
             let id = r["id"].as_str().unwrap_or_default();
-            let same: Row = filled(r).into_iter().take(1).collect();
-            if !same.is_empty() {
+            for one in filled(r) {
                 let mut tx = scope.db.write(visitor.who()).await?;
-                update = update.max(said(visitor.update_in(&mut tx, tn, id, &same, None).await.map(drop)));
+                let r = visitor.update_in(&mut tx, tn, id, &Row::from_iter([one]), None).await.map(drop);
+                let of_field = r.as_ref().is_err_and(|e| !e.fields.is_empty());
+                update = update.max(said(r));
+                if !of_field || update == Some(true) {
+                    break;
+                }
             }
             let mut tx = scope.db.write(visitor.who()).await?;
             // A link that holds the row is met after the rules, and only here.
@@ -211,10 +227,11 @@ pub fn unveils(old: &Schema, new: &Schema) -> Option<String> {
             }
         }
     }
-    // Whoever writes a row learns from a check of one field about another.
-    let asks = |s: &Schema, tn: &str, n: &str| {
-        let fields = &s.tables.get(tn)?.fields;
-        let src = fields.get(n)?.check.clone()?;
+    // Whoever writes a row learns from a check of one field about another. A computed one answers in a trial:
+    // the database stops at the first pair of equal values and quotes it.
+    let asks = |s: &Schema, tn: &str, n: &str, what: &str| {
+        let f = s.tables.get(tn)?.fields.get(n)?;
+        let src = if what == "check" { f.check.clone()? } else { f.computed.clone()? };
         let personal =
             |s: &Schema, x: &String| s.tables.get(tn).and_then(|t| t.fields.get(x)).is_some_and(|f| f.personal);
         let mut reads = expr::parse(&src).ok()?.reads();
@@ -222,17 +239,18 @@ pub fn unveils(old: &Schema, new: &Schema) -> Option<String> {
         (!reads.is_empty()).then_some((src, reads))
     };
     for (tn, t) in &new.tables {
-        for n in t.fields.keys() {
-            let now = asks(new, tn, n);
-            if now.is_some() && now != asks(old, tn, n) {
-                return Some(format!("{tn}.{n}.check"));
+        for (n, what) in t.fields.keys().flat_map(|n| [(n, "check"), (n, "computed")]) {
+            let now = asks(new, tn, n, what);
+            if now.is_some() && now != asks(old, tn, n, what) {
+                return Some(format!("{tn}.{n}.{what}"));
             }
         }
     }
     // What goes and what stays would tell about the values.
     if let Some((tn, _)) = new.tables.iter().find(|(tn, t)| {
         let was = old.tables.get(*tn).and_then(|o| o.options.expire.as_ref());
-        t.options.expire.is_some() && t.options.expire.as_ref() != was && old.is_personal(tn)
+        let now = t.options.expire.as_ref().filter(|f| Some(*f) != was);
+        now.is_some_and(|f| old.is_personal(tn) || crate::sql::expiry(new, tn, f, true).is_err())
     }) {
         return Some(format!("{tn}.options.expire"));
     }

@@ -482,9 +482,13 @@ pub fn sqlite_events(s: &Schema) -> String {
                     .flat_map(|(n, f)| columns(&n, &f))
                     .map(|c| format!("{}, {alias}.{}", quote(&c), ident(&c)))
                     .collect();
-                // A function takes at most 127 arguments.
-                let parts: Vec<String> = pairs.chunks(50).map(|c| format!("json_object({})", c.join(", "))).collect();
-                parts.into_iter().reduce(|a, b| format!("json_patch({a}, {b})")).expect("id is always there")
+                // A function takes at most 1000 arguments, and `json_patch` would lose the nulls.
+                let parts: Vec<String> = pairs.chunks(450).map(|c| format!("json_object({})", c.join(", "))).collect();
+                if let [one] = parts.as_slice() {
+                    return one.clone();
+                }
+                let inner: Vec<String> = parts.iter().map(|p| format!("substr({p}, 2, length({p}) - 2)")).collect();
+                format!("'{{' || {} || '}}'", inner.join(" || ',' || "))
             };
             let body = whole(alias);
             let before = if act == "update" { whole("old") } else { "null".into() };
@@ -635,21 +639,44 @@ declare r record; begin
 end $f$;
 revoke all on function velesdb.keep() from public;
 drop function if exists velesdb.claim_files(text, text, text, text, boolean);
-create or replace function velesdb.claim_files(tab text, rec text, fld text, ids text, everything boolean, closed boolean) returns boolean
+drop function if exists velesdb.claim_files(text, text, text, text, boolean, boolean);
+create or replace function velesdb.claim_files(tab text, rec text, fld text, ids text, previous text, everything boolean, closed boolean) returns boolean
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $f$
 declare list text[] := array(select jsonb_array_elements_text(ids::jsonb)); n int; begin
   if session_user = '{role}' then everything := false; end if;
   select count(*) into n from public._files f where f.id = any (list)
-    and ((f.table_name = tab and f.record_id = rec and f.field = fld)
-      or (f.record_id is null and (closed or f.personal = 0) and (everything or f.owner = velesdb.auth('id'))));
+    and ((f.table_name = tab and f.record_id = rec and f.field = fld and jsonb_exists(previous::jsonb, f.id))
+      or (f.record_id is null and f.created_at > 0 and (closed or f.personal = 0) and (everything or f.owner = velesdb.auth('id'))));
   if n <> cardinality(list) then return false; end if;
   update public._files f set table_name = null, record_id = null, field = null
-    where f.table_name = tab and f.record_id = rec and f.field = fld and not (f.id = any (list));
+    where f.table_name = tab and f.record_id = rec and f.field = fld and jsonb_exists(previous::jsonb, f.id) and not (f.id = any (list));
   update public._files f set table_name = tab, record_id = rec, field = fld, personal = case when closed then 1 else f.personal end
     where f.id = any (list);
   return true;
 end $f$;
-revoke all on function velesdb.claim_files(text, text, text, text, boolean, boolean) from public;
+revoke all on function velesdb.claim_files(text, text, text, text, text, boolean, boolean) from public;
+create or replace function velesdb.whole(v numeric) returns int8 language sql immutable strict parallel safe
+  as $f$ select greatest(least(v, 9223372036854775807), -9223372036854775808)::int8 $f$;
+create or replace function velesdb.money(v numeric, most numeric) returns numeric language sql immutable strict parallel safe
+  as $f$ select greatest(least(v, most), -most) $f$;
+create or replace function velesdb.plus(a float8, b float8) returns float8 language sql immutable strict parallel safe
+  as $f$ select case when abs(a) < 1e290 or abs(b) < 1e290 then a + b
+    when abs(a / 2 + b / 2) > 8.988465674311579e307 then sign(a) * 1.7976931348623157e308 else a + b end $f$;
+create or replace function velesdb.times(a float8, b float8) returns float8 language sql immutable strict parallel safe
+  as $f$ select case when a = 0 or b = 0 then 0
+    when abs(a) >= 1 and abs(b) >= 1 then case when (abs(a) * 7.458340731200207e-155) * (abs(b) * 7.458340731200207e-155) >= 1
+      then sign(a) * sign(b) * 1.7976931348623157e308 else a * b end
+    when abs(a) >= 1 or abs(b) >= 1 then a * b
+    when abs(a) < 1e-162 and abs(b) < 1e-162 then 0
+    when (abs(a) * 1.3407807929942597e154) * (abs(b) * 1.3407807929942597e154) <= 4.440892098500626e-16 then 0 else a * b end $f$;
+create or replace function velesdb.over(a float8, b float8) returns float8 language sql immutable strict parallel safe
+  as $f$ select case when a = 0 then 0
+    when abs(b) >= 1 then case when abs(a) >= 1 then a / b
+      when (abs(a) * 1.3407807929942597e154) / (abs(b) * 7.458340731200207e-155) <= 4.440892098500626e-16 then 0 else a / b end
+    when abs(a) < 4.440892098500626e-16 then a / b
+    when abs(a) * 7.458340731200207e-155 >= abs(b) * 1.3407807929942597e154 * 4 then sign(a) * sign(b) * 1.7976931348623157e308
+    when (abs(a) * 7.458340731200207e-155) / (abs(b) * 1.3407807929942597e154) >= 1 then sign(a) * sign(b) * 1.7976931348623157e308
+    else a / b end $f$;
 create or replace function velesdb.auth(name text) returns text language plpgsql stable set search_path = pg_catalog, pg_temp as $f$
 declare claims text := current_setting('velesdb.auth', true); begin
   if claims is null or claims = '' then return null; end if;
@@ -660,7 +687,7 @@ end $f$;\n"
                 + crate::geo::POSTGRES
                 + &format!(
                     "grant execute on function velesdb.auth(text), \
-                     velesdb.claim_files(text, text, text, text, boolean, boolean), velesdb.distance(float8, float8, float8, float8), \
+                     velesdb.claim_files(text, text, text, text, text, boolean, boolean), velesdb.distance(float8, float8, float8, float8), \
                      velesdb.in_polygon(float8, float8, jsonb) to {};\n",
                     ident(app_role)
                 )

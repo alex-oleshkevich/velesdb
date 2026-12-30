@@ -201,7 +201,7 @@ async fn setup(State(app): St, c: Client, Body2(s): Body2<Setup1>) -> Result<Res
     if let Some(n) = s.name.filter(|n| !n.trim().is_empty()) {
         app.set_settings(Settings { name: n, ..(*app.settings()).clone() }).await?;
     }
-    let e = auth::open_session(&app, &id, &c, "password", false, None).await?;
+    let e = auth::open_session(&app, &id, &c, "password", false, None, &[]).await?;
     Ok(crate::http::entered(&app, e, true))
 }
 
@@ -718,7 +718,7 @@ async fn rules_test(State(app): St, c: Caller, Body2(t): Body2<Toml>) -> Out {
     admin(&c, "developer")?;
     let suite: access::Suite = toml::from_str(&t.toml).map_err(|e| Error::bad(e.to_string()))?;
     let schema = app.schema();
-    let r = access::run_tests(&app.scope(&schema, None), &suite).await?;
+    let r = access::run_tests(&c.scope(&app, &schema), &suite).await?;
     Ok(Json(json!({ "ok": r.iter().all(|t| t["ok"] == true), "tests": r })))
 }
 
@@ -747,6 +747,10 @@ async fn rules_explain(State(app): St, c: Caller, Body2(x): Body2<Explain>) -> O
         return Ok(Json(json!({ "rule": null, "value": false, "parts": [] })));
     };
     let e = crate::expr::parse(rule).map_err(|e| Error::bad(e.to_string()))?;
+    if c.veiled() && x.next.is_some() {
+        // `next.phone == record.phone` answers a guess, and it is a part of its own here.
+        crate::sql::open_rule(&schema, &x.table, rule).map_err(|e| Error::field("next", e))?;
+    }
     let next: Row = old.clone().into_iter().chain(x.next.unwrap_or_default()).collect();
     let next = (x.what == crate::schema::Action::Update).then_some(&next);
     access::explain(&scope, &mut tx, &x.table, &e, &who, &old, next).await.map(Json)
@@ -825,9 +829,12 @@ async fn person_add(State(app): St, c: Caller, Body2(mut r): Body2<Row>) -> Out 
     }
     let mut tx = app.db.read(Who::Admin).await?;
     scope.own_files(&mut tx, USERS, "", &r).await?;
+    scope.ask_keys(&mut tx, USERS, &r, true).await?;
     drop(tx);
-    let id = auth::add_user(&app, r.clone(), password, true).await?;
-    app.audit(&who.user, "people.add", &id, json!({})).await?;
+    let added = auth::add_user(&app, r.clone(), password, true).await;
+    let detail = if added.is_ok() { json!({}) } else { json!({ "refused": true }) };
+    app.audit(&who.user, "people.add", added.as_deref().unwrap_or(""), detail).await?;
+    let id = added?;
     if invite && let Some(email) = r.get("email").and_then(Value::as_str) {
         let email = auth::good_email(email)?;
         let token = auth::put_code(&app, "invite", Some(&id), Some(&email), "", 7 * 86_400_000).await?.0;
@@ -853,26 +860,28 @@ async fn person_change(State(app): St, c: Caller, Path(id): Path<String>, Body2(
     }
     let mut tx = app.db.write(Who::Admin).await?;
     tx.by(&who.user).await?;
-    if let Some(u) = &until {
-        let ms: Val = match u {
-            Value::Null => Val::Null,
-            v => {
-                let t = v
-                    .as_str()
-                    .and_then(|s| crate::value::norm_time(s).ok())
-                    .ok_or_else(|| Error::field("banned_until", "must be a time"))?;
-                t.parse::<jiff::Timestamp>().map_err(Error::internal)?.as_millisecond().into()
-            }
-        };
-        if ms != Val::Null {
-            crate::http::keep_an_owner(&mut tx, &id).await?;
+    let ms: Option<Val> = match &until {
+        None => None,
+        Some(Value::Null) => Some(Val::Null),
+        Some(v) => {
+            let t = v
+                .as_str()
+                .and_then(|s| crate::value::norm_time(s).ok())
+                .ok_or_else(|| Error::field("banned_until", "must be a time"))?;
+            Some(t.parse::<jiff::Timestamp>().map_err(Error::internal)?.as_millisecond().into())
         }
-        tx.query("update _accounts set banned_until = $1 where user_id = $2", &[ms, id.clone().into()]).await?;
-        tx.query("delete from _sessions where user_id = $1", &[id.clone().into()]).await?;
+    };
+    // Everybody locks the owners first, then the person, then the account.
+    if ms.as_ref().is_some_and(|m| *m != Val::Null) {
+        crate::http::keep_an_owner(&mut tx, &id).await?;
     }
     let row = crate::records::Scope { staff: true, ..c.scope(&app, &schema) }
         .update_in(&mut tx, USERS, &id, &r, None)
         .await?;
+    if let Some(ms) = ms {
+        tx.query("update _accounts set banned_until = $1 where user_id = $2", &[ms, id.clone().into()]).await?;
+        tx.query("delete from _sessions where user_id = $1", &[id.clone().into()]).await?;
+    }
     let fields: Vec<&String> = r.keys().collect();
     audit_in(&mut tx, &who.user, "people.change", &id, json!({ "fields": fields, "banned_until": until })).await?;
     tx.commit().await?;
@@ -909,7 +918,7 @@ async fn person_enter(State(app): St, c: Caller, cl: Client, Path(id): Path<Stri
         return Err(Error::forbidden("nobody can enter as a person of the studio"));
     }
     app.audit(&who.user, "people.enter", &id, json!({ "reason": r.reason })).await?;
-    let e = auth::open_session(&app, &id, &cl, "admin", false, Some(who.user.clone())).await?;
+    let e = auth::open_session(&app, &id, &cl, "admin", false, Some(who.user.clone()), &[]).await?;
     Ok(Json(json!(e)))
 }
 
@@ -927,8 +936,7 @@ async fn person_link(State(app): St, c: Caller, Path(id): Path<String>) -> Out {
 async fn person_sign_out(State(app): St, c: Caller, Path(id): Path<String>) -> Result<StatusCode> {
     let who = admin(&c, "developer")?;
     shield(&app, who, &id).await?;
-    app.db.admin("delete from _sessions where user_id = $1", &[id.clone().into()]).await?;
-    app.rights.send_replace(());
+    auth::sign_out_all(&app, &id).await?;
     app.audit(&who.user, "people.sign-out", &id, json!({})).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1934,6 +1942,14 @@ async fn import(State(app): St, c: Caller, Path(t): Path<String>, Body2(i): Body
     let who = if t == USERS { careful(&c, "developer")? } else { admin(&c, "developer")? };
     let schema = app.schema();
     let scope = c.scope(&app, &schema);
+    if let Some(t) = schema.tables.get(&t).filter(|_| c.veiled()) {
+        // Every answer about a taken value confirms a guess, and a trial leaves no trace of them.
+        let shut = |n: &String| t.fields.get(n).is_some_and(|f| f.personal);
+        let given = |n: &String| i.rows.iter().any(|r| r.get(n).is_some_and(|v| !v.is_null()));
+        if let Some(n) = t.unique_sources().flatten().find(|n| shut(n) && given(n)) {
+            return Err(Error::field(&n, crate::records::CLOSED));
+        }
+    }
     let mut errors = Vec::new();
     let mut good = 0;
     let mut tx = app.db.write(Who::Admin).await?;

@@ -232,6 +232,10 @@ fn plain(f: &Field, v: &Json) -> Result<Vec<Val>, String> {
         Kind::Decimal => {
             let s = match v {
                 Json::String(s) => s.clone(),
+                // The number has lost its last digits before it comes here.
+                Json::Number(n) if n.is_f64() && n.to_string().chars().filter(char::is_ascii_digit).count() > 15 => {
+                    return Err("has too many digits for a number, send it as text".into());
+                }
                 Json::Number(n) if !n.to_string().contains(['e', 'E']) => n.to_string(),
                 _ => return Err("must be a decimal number".into()),
             };

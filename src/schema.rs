@@ -1,7 +1,7 @@
 use crate::expr::{self, Expr};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const SYSTEM_FIELDS: [&str; 3] = ["id", "created_at", "updated_at"];
 pub const USERS: &str = "users";
@@ -241,6 +241,11 @@ impl Field {
     pub fn loose(&self) -> Field {
         Field { required: false, min: None, max: None, choices: vec![], pattern: None, ..self.clone() }
     }
+    /// The same for what a database holds already: it may be older than the type of its field.
+    pub fn stored(&self) -> Field {
+        let text = matches!(self.kind, Kind::Email | Kind::Url | Kind::Time | Kind::Uuid);
+        Field { kind: if text { Kind::Text } else { self.kind }, ..self.loose() }
+    }
     pub fn is_text(&self) -> bool {
         matches!(self.kind, Kind::Text | Kind::Email | Kind::Url | Kind::Markdown)
     }
@@ -257,6 +262,27 @@ pub fn system_field(name: &str) -> Option<Field> {
 impl Table {
     pub fn field(&self, name: &str) -> Option<Field> {
         system_field(name).or_else(|| self.fields.get(name).cloned())
+    }
+    /// The fields that decide an expression on the row: a computed one stands for those it is made of.
+    pub fn sources(&self, src: &str) -> BTreeSet<String> {
+        let reads = expr::parse(src).map(|e| e.reads()).unwrap_or_default();
+        reads.iter().flat_map(|n| self.field_sources(n)).collect()
+    }
+    pub fn field_sources(&self, name: &str) -> BTreeSet<String> {
+        match self.fields.get(name).and_then(|f| f.computed.as_deref()) {
+            Some(src) => expr::parse(src).map(|e| e.reads()).unwrap_or_default(),
+            None => [name.to_string()].into(),
+        }
+    }
+    pub fn unique_keys(&self) -> impl Iterator<Item = Vec<&String>> {
+        let single = self.fields.iter().filter(|(_, f)| f.unique).map(|(n, _)| vec![n]);
+        single.chain(self.indexes.iter().filter(|i| i.unique).map(|i| i.fields.iter().collect()))
+    }
+    pub fn key_sources(&self, key: &[&String]) -> BTreeSet<String> {
+        key.iter().flat_map(|n| self.field_sources(n)).collect()
+    }
+    pub fn unique_sources(&self) -> impl Iterator<Item = BTreeSet<String>> {
+        self.unique_keys().map(|k| self.key_sources(&k))
     }
     pub fn all_fields(&self) -> impl Iterator<Item = (String, Field)> + '_ {
         SYSTEM_FIELDS
@@ -449,6 +475,9 @@ impl Schema {
                 if ix.fields.is_empty() {
                     bad(tn.clone(), "an index without fields");
                 }
+            }
+            if !t.options.search.is_empty() && t.fields.contains_key("rowid") {
+                bad(format!("{tn}.options.search"), "does not work next to a field named rowid");
             }
             for n in &t.options.search {
                 let fine = |f: &Field| {

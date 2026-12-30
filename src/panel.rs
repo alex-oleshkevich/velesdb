@@ -263,6 +263,10 @@ pub async fn leave(app: &App) -> Result<()> {
     if own.is_empty() {
         return Err(Error::conflict("last_owner", "add an owner first: velesdb owner <email>"));
     }
+    crate::http::hold_owners(&mut tx).await?;
+    for r in tx.query(&format!("{from} order by user_id"), &[]).await? {
+        auth::stands(&mut tx, &r[0].text(), &[]).await?;
+    }
     tx.query(&format!("delete from _sessions where user_id in ({from})"), &[]).await?;
     tx.query(&format!("delete from _admins where user_id in ({from})"), &[]).await?;
     tx.query("delete from _identities where provider = 'panel'", &[]).await?;
@@ -349,7 +353,7 @@ async fn enter(State(app): St, c: Client, Query(t): Query<Token>) -> Result<Resp
     app.audit(&id, "panel.enter", &email, json!({ "role": o.role, "ip": c.ip })).await?;
     // Only the very first person may go on without proof, to add a passkey. Later a stolen panel must not get past `sudo`.
     let method = if all == 0 { "panel, first" } else { "panel" };
-    match auth::enter(&app, &id, &c, method, false).await? {
+    match auth::enter(&app, &id, &c, method, false, &[auth::Way::Email(&email)]).await? {
         Entry::In { token, .. } => {
             redirect("/studio", Some(set_cookie(&app, &token, app.settings().session_days * 86_400)))
         }
@@ -385,6 +389,8 @@ async fn obey(State(app): St, Body2(t): Body2<Token>) -> Out {
                 )
                 .await?;
             if let Some(id) = r.first().map(|r| r[0].clone()) {
+                crate::http::hold_owners(&mut tx).await?;
+                auth::stands(&mut tx, &id.text(), &[]).await?;
                 tx.query("delete from _sessions where user_id = $1", std::slice::from_ref(&id)).await?;
                 tx.query("delete from _admins where user_id = $1", std::slice::from_ref(&id)).await?;
                 tx.query(

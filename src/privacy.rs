@@ -1,8 +1,12 @@
 use crate::db::Tx;
 use crate::error::Result;
 use crate::jobs;
-use crate::sql::Dialect;
+use crate::schema::{Kind, OnDelete, Schema, USERS};
+use crate::sql::{Dialect, ident};
+use crate::value::Val;
 use serde_json::{Value as Json, json};
+use std::collections::BTreeSet;
+use std::collections::btree_map::{BTreeMap, Entry};
 
 /// A person who is being deleted, as the service tables know them.
 pub struct Leaving {
@@ -21,6 +25,54 @@ fn gone(d: Dialect) -> &'static str {
     }
 }
 
+type Rows = BTreeMap<String, BTreeSet<String>>;
+
+/// Every link of the schema: its table, its name, the table it leads to and what happens to its row.
+fn links(s: &Schema) -> impl Iterator<Item = (&String, &String, &String, OnDelete)> {
+    let fields = s.tables.iter().flat_map(|(tn, t)| t.fields.iter().map(move |(n, f)| (tn, n, f)));
+    fields.filter(|(.., f)| f.kind == Kind::Link).filter_map(|(tn, n, f)| Some((tn, n, f.to.as_ref()?, f.on_delete)))
+}
+
+/// Rows of the trash that would have gone together with these, had they not been deleted before.
+async fn in_trash(tx: &mut Tx, schema: &Schema, gone: Vec<Vec<Val>>) -> Result<Rows> {
+    let (mut found, mut new) = (Rows::new(), Rows::new());
+    for r in gone {
+        new.entry(r[0].text()).or_default().insert(r[1].text());
+    }
+    let mut seen = new.clone();
+    // Read once: rows of a table may hang on each other in a long chain.
+    let mut known: BTreeMap<(&String, &String), BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    let body = if tx.dialect() == Dialect::Postgres { "h.body::jsonb" } else { "h.body" };
+    while !new.is_empty() {
+        let mut next = Rows::new();
+        for (tn, n, to, _) in links(schema).filter(|l| l.3 == OnDelete::Cascade) {
+            let Some(list) = new.get(to) else { continue };
+            if let Entry::Vacant(e) = known.entry((tn, n)) {
+                // As it was deleted last: before that it may have been brought back and given to somebody else.
+                let sql = format!(
+                    "select {body} ->> '{n}', h.record_id from _history h where h.table_name = $1 and h.action = 'delete' and {body} ->> '{n}' is not null
+                     and not exists (select 1 from {} t where t.\"id\" = h.record_id)
+                     and not exists (select 1 from _history l where l.table_name = $1 and l.record_id = h.record_id and l.id > h.id)",
+                    ident(tn)
+                );
+                let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for r in tx.query(&sql, &[tn.into()]).await? {
+                    by.entry(r[0].text()).or_default().push(r[1].text());
+                }
+                e.insert(by);
+            }
+            for id in list.iter().filter_map(|id| known[&(tn, n)].get(id)).flatten() {
+                if seen.entry(tn.clone()).or_default().insert(id.clone()) {
+                    found.entry(tn.clone()).or_default().insert(id.clone());
+                    next.entry(tn.clone()).or_default().insert(id.clone());
+                }
+            }
+        }
+        new = next;
+    }
+    Ok(found)
+}
+
 impl Leaving {
     pub async fn of(tx: &mut Tx, id: &str) -> Result<Leaving> {
         let email = tx.query("select \"email\" from \"users\" where \"id\" = $1", &[id.into()]).await?;
@@ -29,9 +81,30 @@ impl Leaving {
     }
 
     /// The audit keeps who did what to which id, without the details.
-    pub async fn forget(self, tx: &mut Tx) -> Result<()> {
+    pub async fn forget(self, tx: &mut Tx, schema: &Schema) -> Result<()> {
+        let pg = tx.dialect() == Dialect::Postgres;
         let gone = gone(tx.dialect());
         let (id, email, since) = (&self.id, &self.email, self.since);
+        let now = tx.query(gone, &[since.into()]).await?;
+        let ids =
+            if pg { "select jsonb_array_elements_text($2::text::jsonb)" } else { "select value from json_each($2)" };
+        // The last events stay for a minute: listeners must learn that the rows are gone, and that needs the rules.
+        let mut last: Vec<i64> = Vec::new();
+        let trash = in_trash(tx, schema, now).await?;
+        let records: Vec<String> = trash.values().flatten().cloned().collect();
+        for (table, list) in trash {
+            let p = [table.into(), json!(list).to_string().into()];
+            let find =
+                format!("select seq from _events where table_name = $1 and action = 'delete' and record_id in ({ids})");
+            last.extend(tx.query(&find, &p).await?.iter().map(|r| r[0].int()));
+            for act in [
+                "delete from _history where true",
+                "update _events set body = '{}', before = null where action <> 'delete'",
+                "update _files set table_name = null, record_id = null, field = null, created_at = 0 where true",
+            ] {
+                tx.query(&format!("{act} and table_name = $1 and record_id in ({ids})"), &p).await?;
+            }
+        }
         tx.query(
             &format!(
                 "update _events set body = '{{}}', before = null where seq <= $1 and (table_name, record_id) in ({gone})"
@@ -47,6 +120,21 @@ impl Leaving {
         )
         .await?;
         tx.query(&format!("delete from _history where (table_name, record_id) in ({gone})"), &[since.into()]).await?;
+        for (tn, n, ..) in links(schema).filter(|l| l.2 == USERS) {
+            let t = &schema.tables[tn];
+            let copies =
+                t.fields.iter().filter(|(_, f)| f.computed.as_ref().is_some_and(|src| t.sources(src).contains(n)));
+            // Clear the link last, since it identifies the versions that hold a copy.
+            for field in copies.map(|(k, _)| k).chain([n]) {
+                let (set, at) = if pg {
+                    (format!("jsonb_set(body::jsonb, '{{{field}}}', 'null')::text"), "body::jsonb")
+                } else {
+                    (format!("json_set(body, '$.{field}', null)"), "body")
+                };
+                let sql = format!("update _history set body = {set} where table_name = $1 and {at} ->> '{n}' = $2");
+                tx.query(&sql, &[tn.into(), id.into()]).await?;
+            }
+        }
         tx.query(
             &format!(
                 "update _files set table_name = null, record_id = null, field = null where (table_name, record_id) in ({gone})"
@@ -61,26 +149,85 @@ impl Leaving {
         let own = "user_id = $1 or user_id like '% as ' || $1 or user_id like $1 || ' as %'";
         tx.query(&format!("update _logs set user_id = null where {own}"), &[id.into()]).await?;
         tx.query("delete from _idempotency where key like $1 || ':%'", &[id.into()]).await?;
-        // The last events stay for a minute: listeners must learn that the rows are gone, and that needs the rules.
         let now = "select seq from _events where seq > $1 and action = 'delete'";
-        let list: Vec<i64> = tx.query(now, &[since.into()]).await?.iter().map(|r| r[0].int()).collect();
-        jobs::add_in(tx, "forget", &json!({ "events": list }), 60_000, None).await
+        last.extend(tx.query(now, &[since.into()]).await?.iter().map(|r| r[0].int()));
+        jobs::add_in(tx, "forget", &json!({ "events": last, "records": records }), 60_000, None).await
     }
 }
 
 pub async fn forget_events(tx: &mut Tx, p: &Json) -> Result<()> {
-    let pg = tx.dialect() == Dialect::Postgres;
-    let find = if pg { "strpos" } else { "instr" };
+    let mut records: BTreeSet<String> =
+        p["records"].as_array().into_iter().flatten().filter_map(|r| r.as_str().map(str::to_string)).collect();
     for seq in p["events"].as_array().into_iter().flatten().filter_map(Json::as_i64) {
-        tx.query(
-            &format!(
-                "delete from _jobs where kind in ('function', 'webhook') and status in ('done', 'failed')
-                 and exists (select 1 from _events e where e.seq = $1 and {find}(payload, e.record_id) > 0)"
-            ),
-            &[seq.into()],
-        )
-        .await?;
-        tx.query("update _events set body = '{}', before = null where seq = $1", &[seq.into()]).await?;
+        let sql = "update _events set body = '{}', before = null where seq = $1 returning record_id";
+        records.extend(tx.query(sql, &[seq.into()]).await?.iter().map(|r| r[0].text()));
+    }
+    if records.is_empty() {
+        return Ok(());
+    }
+    let mut left: BTreeSet<&String> = BTreeSet::new();
+    // Each table is read once, however many rows went with the person: SQLite has one writer, and this is it.
+    for (table, sql) in [
+        ("_jobs", "select id, payload, status from _jobs where kind in ('function', 'webhook')"),
+        ("_inbox", "select id, body, status from _inbox where channel = 'webhook'"),
+    ] {
+        let mut after = 0i64;
+        loop {
+            let rows = tx.query(&format!("{sql} and id > $1 order by id limit 1000"), &[after.into()]).await?;
+            // After the copies: Postgres shows what others commit in between, and a copy comes together with its job.
+            let sending = "select payload from _jobs where kind = 'send' and status in ('ready', 'running')";
+            let sending = tx.query(sending, &[]).await?;
+            let sending: BTreeSet<i64> = sending
+                .iter()
+                .filter_map(|r| serde_json::from_str::<Json>(&r[0].text()).ok()?["id"].as_i64())
+                .collect();
+            for r in &rows {
+                let id = r[0].int();
+                let found = mentioned(&records, &r[1].text());
+                let over = match table {
+                    "_jobs" => ["done", "failed"].contains(&r[2].text().as_str()),
+                    _ => !sending.contains(&id),
+                };
+                if found.is_empty() {
+                    continue;
+                } else if over {
+                    tx.query(&format!("delete from {table} where id = $1"), &[id.into()]).await?;
+                } else {
+                    left.extend(found);
+                }
+            }
+            match rows.last() {
+                Some(r) if rows.len() == 1000 => after = r[0].int(),
+                _ => break,
+            }
+        }
+    }
+    // A webhook that does not answer is tried for hours.
+    if !left.is_empty() {
+        jobs::add_in(tx, "forget", &json!({ "records": left }), 3_600_000, None).await?;
     }
     Ok(())
+}
+
+fn mentioned<'a>(ids: &'a BTreeSet<String>, text: &str) -> Vec<&'a String> {
+    let usual = text.match_indices('-').filter_map(|(i, _)| ids.get(text.get(i.checked_sub(8)?..i + 28)?));
+    // An id may have come as {..}, urn:uuid:.. or without dashes.
+    usual.chain(ids.iter().filter(|id| id.len() != 36 && text.contains(id.as_str()))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_id_is_found_in_every_form_and_place() {
+        let id = "67e55044-10b1-426f-9247-bb680e5fe0c8";
+        for id in [id.to_string(), format!("{{{id}}}"), format!("urn:uuid:{id}"), id.replace('-', "")] {
+            let ids = BTreeSet::from([id.clone()]);
+            for text in [id.clone(), format!(r#"{{"record":"{id}"}}"#), format!("ab-{id}-я"), format!("я-ab{id}cd")] {
+                assert_eq!(mentioned(&ids, &text), [&id], "{text}");
+            }
+            assert!(mentioned(&ids, "я-67e55044-10b1-426f-9247-bb680e5fe0c9").is_empty());
+        }
+    }
 }

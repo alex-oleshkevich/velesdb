@@ -796,7 +796,7 @@ async fn page_link() -> Response {
 async fn sign_out(State(app): St, c: Caller, Body2(l): Body2<Login>) -> Result<Response> {
     let (_, s) = c.signed_in()?;
     if l.everywhere {
-        app.db.admin("delete from _sessions where user_id = $1", &[s.user.clone().into()]).await?;
+        auth::sign_out_all(&app, &s.user).await?;
     } else {
         app.db.admin("delete from _sessions where id = $1", &[s.id.clone().into()]).await?;
     }
@@ -870,12 +870,18 @@ pub async fn remove_user(app: &App, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// The last owner stays, or nobody could enter the studio.
-pub async fn keep_an_owner(tx: &mut crate::db::Tx, without: &str) -> Result<()> {
-    // Two owners who remove each other would both count the other one. SQLite has one writer.
+/// Owners are locked before any person: `auth::stands`. SQLite has one writer.
+pub async fn hold_owners(tx: &mut crate::db::Tx) -> Result<()> {
     if tx.dialect() == crate::sql::Dialect::Postgres {
         tx.query("select 1 from _admins where role = 'owner' order by user_id for update", &[]).await?;
     }
+    Ok(())
+}
+
+/// The last owner stays, or nobody could enter the studio.
+pub async fn keep_an_owner(tx: &mut crate::db::Tx, without: &str) -> Result<()> {
+    // Two owners who remove each other would both count the other one.
+    hold_owners(tx).await?;
     let r = tx
         .query(
             "select (select count(*) from _admins a join _accounts c on c.user_id = a.user_id
@@ -994,7 +1000,7 @@ async fn oauth_back(
     let who = who.map_err(|e| Error::new(StatusCode::UNAUTHORIZED, "provider", e.to_string()))?;
     let id = auth::use_identity(&app, &p, who).await?;
     let to = data["to"].as_str().unwrap_or("/studio");
-    match auth::enter(&app, &id, &c, &p, false).await? {
+    match auth::enter(&app, &id, &c, &p, false, &[auth::Way::Identity(&p)]).await? {
         Entry::In { token, .. } => redirect(to, Some(set_cookie(&app, &token, app.settings().session_days * 86_400))),
         Entry::More { mfa, .. } => redirect(&format!("/studio#mfa={mfa}"), None),
     }
@@ -1007,7 +1013,7 @@ async fn external(State(app): St, c: Client, Path(p): Path<String>, Body2(l): Bo
     let who =
         idp.verify(&l.token).await.map_err(|e| Error::new(StatusCode::UNAUTHORIZED, "provider", e.to_string()))?;
     let id = auth::use_identity(&app, &p, who).await?;
-    Ok(entered(&app, auth::enter(&app, &id, &c, &p, false).await?, l.cookie))
+    Ok(entered(&app, auth::enter(&app, &id, &c, &p, false, &[auth::Way::Identity(&p)]).await?, l.cookie))
 }
 
 async fn test_provider(State(app): St, Query(q): Query<OAuth>) -> Result<Response> {
@@ -1083,7 +1089,8 @@ async fn download(
             return Err(Error::new(StatusCode::GONE, "expired", "this link does not work any more"));
         }
         let f = crate::files::find(&app, &id).await?;
-        if f.dropped {
+        // The file of a deleted row stays for the trash, but its links end with the row.
+        if f.dropped || f.record.is_some() && !crate::files::named(&app, &f, None).await? {
             return Err(Error::new(StatusCode::GONE, "expired", "this link does not work any more"));
         }
         f

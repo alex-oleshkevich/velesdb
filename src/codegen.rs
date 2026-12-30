@@ -130,9 +130,48 @@ pub fn client(types: &str) -> String {
     format!("// {HEAD}\n{import}{}", include_str!("client.ts"))
 }
 
+/// The same pattern for JavaScript, or `None` when it would mean something else there.
+fn js_pattern(p: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut class = false;
+    let mut it = p.chars().peekable();
+    while let Some(c) = it.next() {
+        match (c, it.peek().copied()) {
+            ('\\', Some('d')) => out += "\\p{Nd}",
+            ('\\', Some(n)) if "^$\\.*+?()[]{}|/ntr".contains(n) => out.extend(['\\', n]),
+            ('\\', Some(n)) if n.is_ascii_punctuation() && n != '<' && n != '>' => {
+                _ = write!(out, "\\x{:02x}", n as u32)
+            }
+            ('\\', _) | ('[', _) if class || c == '\\' => return None,
+            ('&' | '-' | '~', Some(n)) if class && n == c => return None,
+            ('(', Some('?')) if !class && it.clone().nth(1) != Some(':') => return None,
+            ('.', _) if !class => {
+                out += "[^\\n]";
+                continue;
+            }
+            _ => {
+                class = c == '[' || class && c != ']';
+                out.push(c);
+                continue;
+            }
+        }
+        it.next();
+    }
+    Some(out)
+}
+
 pub fn zod(s: &Schema) -> String {
     let mut o = format!(
-        "// {HEAD}\nimport {{ z }} from \"zod\";\n\nconst point = z.object({{ type: z.literal(\"Point\"), coordinates: z.tuple([z.number().min(-180).max(180), z.number().min(-90).max(90)]) }});\n"
+        "// {HEAD}\nimport {{ z }} from \"zod\";\n\nconst point = z.object({{ type: z.literal(\"Point\"), coordinates: z.tuple([z.number().min(-180).max(180), z.number().min(-90).max(90)]) }});
+/** A pattern this JavaScript does not know is left to the server. */
+const fits = (p: string) => {{
+  try {{
+    const r = new RegExp(p, \"u\");
+    return (s: string) => r.test(s);
+  }} catch {{
+    return () => true;
+  }}
+}};\n"
     );
     let quoted = |f: &Field| f.choices.iter().map(|c| json!(c).to_string()).collect::<Vec<_>>().join(", ");
     for (n, t) in &s.tables {
@@ -169,8 +208,8 @@ pub fn zod(s: &Schema) -> String {
             if matches!(d.kind, Kind::Int | Kind::Float | Kind::Text | Kind::Markdown | Kind::Choices | Kind::Files) {
                 limits(&mut z);
             }
-            if let Some(p) = &d.pattern {
-                let _ = write!(z, ".regex(new RegExp({}, \"u\"))", json!(format!("^(?:{p})$")));
+            if let Some(p) = d.pattern.as_deref().and_then(js_pattern) {
+                let _ = write!(z, ".refine(fits({}))", json!(format!("^(?:{p})$")));
             }
             if !d.required {
                 z += ".nullable()";
@@ -572,6 +611,31 @@ name = { type = "text", required = true }
         let ts = &all[0];
         assert!(ts.contains("status?: \"open\" | \"done\";") && ts.contains("price: string | null;"), "{ts}");
         assert!(ts.contains("title: string;"));
+    }
+
+    #[test]
+    fn a_pattern_goes_to_javascript_only_when_it_means_the_same() {
+        for (from, to) in [
+            ("[A-Z]{2}\\d+", Some("[A-Z]{2}\\p{Nd}+")),
+            ("\\\\d", Some("\\\\d")),
+            ("(?:a|b)\\-\\.[(?]", Some("(?:a|b)\\x2d\\.[(?]")),
+            ("a.[.]", Some("a[^\\n][.]")),
+            ("\\<a", None),
+            ("(?i)abc", None),
+            ("(?P<x>a)", None),
+            ("\\w+", None),
+            ("\\pL", None),
+            ("[[:alpha:]]", None),
+            ("[a-z&&b]", None),
+        ] {
+            assert_eq!(js_pattern(from).as_deref(), to, "{from}");
+        }
+        let s = "[tables.t.fields]\na = { type = \"text\", pattern = \"a.\" }\nb = { type = \"text\", pattern = \"(?i)b\" }";
+        let z = zod(&Schema::from_toml(s).unwrap());
+        assert!(
+            z.contains(r#"a: z.string().refine(fits("^(?:a[^\\n])$"))"#) && z.contains("b: z.string().nullable()"),
+            "{z}"
+        );
     }
 
     #[test]

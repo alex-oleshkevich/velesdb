@@ -5,6 +5,7 @@ use crate::sql::{Dialect, columns, ident, quote};
 use crate::value::{Val, decode, encode, now_ms};
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
 
 /// One step of a project from schema to schema. The parts always run in the order of the fields here.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -92,6 +93,9 @@ pub struct AddTable {
 pub struct SetField {
     pub table: String,
     pub name: String,
+    /// The values of the field are given up. Without it a field that holds values cannot become computed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace: bool,
     pub field: Field,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -165,6 +169,7 @@ impl Migration {
     pub fn is_risky(&self) -> bool {
         !(self.drop_field.is_empty() && self.drop_table.is_empty() && self.raw.is_empty() && self.rules.is_empty())
             || self.add_table.iter().any(|t| !t.table.rules.is_empty())
+            || self.change_field.iter().any(|f| f.replace)
             || !self.options.is_empty()
     }
 
@@ -174,7 +179,7 @@ impl Migration {
             || self.renamed(old).is_ok_and(|s| {
                 self.change_field.iter().any(|f| {
                     let was = s.tables.get(&f.table).and_then(|t| t.field(&f.name));
-                    was.is_some_and(|w| w.kind != f.field.kind || w.scale != f.field.scale)
+                    f.replace || was.is_some_and(|w| w.kind != f.field.kind || w.scale != f.field.scale)
                 })
             })
     }
@@ -233,7 +238,7 @@ impl Migration {
             let t = s.tables.get_mut(&f.table).with_context(|| format!("no table {}", f.table))?;
             let was = t.fields.get_mut(&f.name).with_context(|| format!("no field {}.{}", f.table, f.name))?;
             ensure!(
-                f.field.computed.is_none() || was.computed.is_some(),
+                f.field.computed.is_none() || was.computed.is_some() || f.replace,
                 "{}.{} holds values, so it cannot become computed, add a new field",
                 f.table,
                 f.name
@@ -286,7 +291,7 @@ impl Migration {
                 continue;
             };
             for (n, f) in &t.fields {
-                let set = SetField { table: tn.clone(), name: n.clone(), field: f.clone() };
+                let set = SetField { table: tn.clone(), name: n.clone(), field: f.clone(), replace: false };
                 match o.fields.get(n) {
                     None => m.add_field.push(set),
                     Some(was) if was != f => m.change_field.push(set),
@@ -333,6 +338,11 @@ impl Migration {
         for f in back.add_field.iter_mut().filter(|f| f.field.default.is_none()) {
             f.field.required = false;
         }
+        let named = back.renamed(after)?;
+        for f in back.change_field.iter_mut().filter(|f| f.field.computed.is_some()) {
+            let now = named.tables.get(&f.table).and_then(|t| t.fields.get(&f.name));
+            f.replace = now.is_some_and(|f| f.computed.is_none());
+        }
         Ok(back)
     }
 }
@@ -371,13 +381,18 @@ fn cast(from: &Field, to: &Field, col: &str) -> Res<String> {
 
 /// The same for one value on SQLite, which would turn "abc" into 0 without a word.
 pub fn convert(from: &Field, to: &Field, v: &Val) -> Result<Val, String> {
-    use serde_json::Value as Json;
-    if *v == Val::Null {
-        return Ok(Val::Null);
+    turn(to, &decode(from, std::slice::from_ref(v))).map(|mut v| v.swap_remove(0))
+}
+
+/// A value of the API as another kind of field stores it.
+pub fn turn(to: &Field, old: &Json) -> Result<Vec<Val>, String> {
+    if old.is_null() {
+        return encode(&to.loose(), old);
     }
-    let old = decode(from, std::slice::from_ref(v));
-    let text = || match &old {
+    let text = || match old {
         Json::String(s) => s.clone(),
+        // As Postgres writes it: 2 and not 2.0.
+        Json::Number(n) if n.is_f64() => n.as_f64().unwrap_or_default().to_string(),
         other => other.to_string(),
     };
     let bad = |_| format!("cannot turn {} into {:?}", text(), to.kind).to_lowercase();
@@ -399,7 +414,7 @@ pub fn convert(from: &Field, to: &Field, v: &Val) -> Result<Val, String> {
         Kind::Point | Kind::Files => return Err(bad(())),
         _ => text().into(),
     };
-    encode(&to.loose(), &new).map(|mut v| v.swap_remove(0)).map_err(|e| format!("{} {e}", text()))
+    encode(&to.loose(), &new).map_err(|e| format!("{} {e}", text()))
 }
 
 /// SQL of a migration, part by part.
@@ -475,6 +490,10 @@ fn reshape_postgres(mid: &Schema, m: &Migration, new: &Schema, out: &mut Vec<Str
     for f in &m.change_field {
         let was = mid.tables[&f.table].field(&f.name).context("checked by apply_to")?;
         if f.field.computed.is_some() {
+            if was.computed.is_none() {
+                let drop = |c: String| format!("alter table {} drop column {};\n", ident(&f.table), ident(&c));
+                out.extend(columns(&f.name, &was).into_iter().map(drop));
+            }
             continue;
         }
         let (a, b) = (columns(&f.name, &was), columns(&f.name, &f.field));
@@ -647,10 +666,11 @@ async fn after_tables(tx: &mut Tx, db: &Db, s: &Schema) -> Res<()> {
     Ok(tx.batch(&sql).await?)
 }
 
-/// Postgres keeps an address as plain text, so nothing but this looks at the old values.
+/// Postgres keeps these as plain text, so nothing but this looks at the old values and gives them their usual form.
 async fn check_text(tx: &mut Tx, old: &Schema, m: &Migration) -> Res<()> {
     let mid = m.renamed(old)?;
-    for f in m.change_field.iter().filter(|f| matches!(f.field.kind, Kind::Email | Kind::Url)) {
+    let strict = |f: &&SetField| matches!(f.field.kind, Kind::Email | Kind::Url | Kind::Time | Kind::Uuid);
+    for f in m.change_field.iter().filter(strict) {
         let was = mid.tables[&f.table].field(&f.name).context("checked by apply_to")?;
         if was.kind == f.field.kind {
             continue;
@@ -658,8 +678,12 @@ async fn check_text(tx: &mut Tx, old: &Schema, m: &Migration) -> Res<()> {
         let c = ident(&f.name);
         // ponytail: all different values at once; page them when a column has millions.
         for r in tx.query(&format!("select distinct {c} from {} where {c} is not null", ident(&f.table)), &[]).await? {
-            convert(&Field::of(Kind::Text), &f.field, &r[0])
+            let new = convert(&Field::of(Kind::Text), &f.field, &r[0])
                 .map_err(|e| anyhow::anyhow!("{}.{}: {e}", f.table, f.name))?;
+            if new != r[0] {
+                tx.query(&format!("update {} set {c} = $1 where {c} = $2", ident(&f.table)), &[new, r[0].clone()])
+                    .await?;
+            }
         }
     }
     Ok(())
