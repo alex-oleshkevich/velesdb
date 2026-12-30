@@ -737,11 +737,6 @@ async fn rules_explain(State(app): St, c: Caller, Body2(x): Body2<Explain>) -> O
     admin(&c, "viewer")?;
     let schema = app.schema();
     let scope = app.scope(&schema, None);
-    // `next.phone == record.phone` answers a guess, and it is a part of its own here.
-    let personal = |n: &&String| scope.table(&x.table).is_ok_and(|t| t.fields.get(*n).is_some_and(|f| f.personal));
-    if let Some(n) = x.next.iter().flat_map(Row::keys).find(personal).filter(|_| c.veiled()) {
-        return Err(Error::field(n, crate::records::CLOSED));
-    }
     let who = match &x.user {
         Some(u) => app.auth_of(u, 0).await?.ok_or_else(|| Error::field("user", "does not exist"))?,
         None => crate::sql::Auth::default(),
@@ -752,6 +747,10 @@ async fn rules_explain(State(app): St, c: Caller, Body2(x): Body2<Explain>) -> O
         return Ok(Json(json!({ "rule": null, "value": false, "parts": [] })));
     };
     let e = crate::expr::parse(rule).map_err(|e| Error::bad(e.to_string()))?;
+    if c.veiled() && x.next.is_some() {
+        // `next.phone == record.phone` answers a guess, and it is a part of its own here.
+        crate::sql::open_rule(&schema, &x.table, rule).map_err(|e| Error::field("next", e))?;
+    }
     let next: Row = old.clone().into_iter().chain(x.next.unwrap_or_default()).collect();
     let next = (x.what == crate::schema::Action::Update).then_some(&next);
     access::explain(&scope, &mut tx, &x.table, &e, &who, &old, next).await.map(Json)
@@ -830,9 +829,7 @@ async fn person_add(State(app): St, c: Caller, Body2(mut r): Body2<Row>) -> Out 
     }
     let mut tx = app.db.read(Who::Admin).await?;
     scope.own_files(&mut tx, USERS, "", &r).await?;
-    // The address is what a developer adds people by, and every try leaves a trace.
-    let rest = r.iter().filter(|(n, _)| *n != "email").map(|(n, v)| (n.clone(), v.clone())).collect();
-    scope.ask_keys(&mut tx, USERS, &rest).await?;
+    scope.ask_keys(&mut tx, USERS, &r, true).await?;
     drop(tx);
     let added = auth::add_user(&app, r.clone(), password, true).await;
     let detail = if added.is_ok() { json!({}) } else { json!({ "refused": true }) };

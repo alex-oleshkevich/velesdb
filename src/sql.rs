@@ -819,6 +819,15 @@ pub fn rule_problems(s: &Schema) -> Vec<Problem> {
 
 /// Tries a filter that nobody asks. With `veil` it is refused when it looks at personal data.
 pub fn expiry(s: &Schema, table: &str, filter: &str, veil: bool) -> Res<()> {
+    tried(s, table, filter, veil, None)
+}
+
+/// Refuses an update rule that looks at personal data.
+pub fn open_rule(s: &Schema, table: &str, rule: &str) -> Res<()> {
+    tried(s, table, rule, true, Some(Base::Alias("n".into())))
+}
+
+fn tried(s: &Schema, table: &str, src: &str, veil: bool, next: Option<Base>) -> Res<()> {
     let nobody = Auth::default();
     let mut c = Compiler {
         schema: s,
@@ -829,8 +838,8 @@ pub fn expiry(s: &Schema, table: &str, filter: &str, veil: bool) -> Res<()> {
         veil,
         can: None,
     };
-    let env = Env { table: table.into(), record: Some(Base::Alias("t".into())), next: None, filter: true };
-    c.parse_condition(filter, &env).map(drop)
+    let env = Env { table: table.into(), record: Some(Base::Alias("t".into())), next, filter: true };
+    c.parse_condition(src, &env).map(drop)
 }
 
 /// A check or a unique key of these fields answers whoever changes one of them about all the others.

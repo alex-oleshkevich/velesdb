@@ -798,7 +798,8 @@ impl<'a> Scope<'a> {
     }
 
     /// A new row must not tell by "already taken" what the caller may not read.
-    pub async fn ask_keys(&self, tx: &mut Tx, table: &str, row: &Row) -> Result<()> {
+    /// `account`: the address is what a developer adds one person by, and every try leaves a trace.
+    pub async fn ask_keys(&self, tx: &mut Tx, table: &str, row: &Row, account: bool) -> Result<()> {
         if !self.veil && self.person.is_none() {
             return Ok(());
         }
@@ -810,7 +811,9 @@ impl<'a> Scope<'a> {
             t.fields.get(*n).is_some_and(|f| f.computed.is_some() && f.kind == Kind::Bool)
                 || t.field_sources(n).iter().all(|n| whole.get(n).is_some_and(|v| !v.is_null()))
         };
+        let other = |n: &String| n != "email" && t.fields.get(n).is_some_and(|f| f.personal);
         let keys = t.unique_keys().filter(|k| k.iter().all(set)).map(|k| t.key_sources(&k));
+        let keys = keys.filter(|k| !(account && k.contains("email") && !k.iter().any(other)));
         self.may_ask(tx, table, &whole, &whole, keys, true).await
     }
 
@@ -867,7 +870,7 @@ impl<'a> Scope<'a> {
         row.insert("id".into(), id.clone().into());
         row.insert("created_at".into(), now.clone().into());
         row.insert("updated_at".into(), now.clone().into());
-        self.ask_keys(tx, table, &row).await?;
+        self.ask_keys(tx, table, &row, false).await?;
         Self::fill(t, &mut row, true, &now);
         if self.person.is_some() && self.db.dialect() == Dialect::Sqlite {
             let rule = t.rules.create.as_deref().unwrap_or("false");

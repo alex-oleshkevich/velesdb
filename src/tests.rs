@@ -2361,9 +2361,6 @@ both!(personal_fields_need_the_right, s, {
         let (st, v) = call("POST", "/api/batch", b).await;
         assert_eq!(st, 422, "{phone}: {v}");
         assert_eq!(serde_json::from_str::<Value>(&v).unwrap()["error"]["fields"]["phone"], crate::records::CLOSED);
-        let b = json!({ "table": "customers", "id": id, "do": "update", "next": { "phone": phone } });
-        let (st, v) = call("POST", "/admin/rules/explain", b).await;
-        assert!(st == 422 && v.contains(crate::records::CLOSED), "{phone}: {st} {v}");
         let b = json!({ "rows": [{ "name": "guess", "phone": phone }], "check": true });
         let (st, v) = call("POST", "/admin/import/customers", b).await;
         assert!(st == 422 && v.contains("phone") && !v.contains("taken"), "{phone}: {st} {v}");
@@ -2380,6 +2377,18 @@ both!(personal_fields_need_the_right, s, {
         assert!(st >= 400 && !v.contains("taken"), "{st} {v}");
         assert_eq!((st, v), call("POST", "/admin/rules/test", given(t, new)).await);
     }
+    let mut rule = (*s.app.schema()).clone();
+    rule.tables.get_mut("customers").unwrap().rules.update =
+        Some("auth.role == 'boss' && (next.phone == record.phone || next.name == record.phone)".into());
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": rule, "reason": "test" }))).await;
+    let mut b = json!({ "table": "customers", "id": id, "do": "update" });
+    assert_eq!(call("POST", "/admin/rules/explain", b.clone()).await.0, 200);
+    for next in [json!({ "phone": "123" }), json!({ "phone": "456" }), json!({ "name": "123" })] {
+        b["next"] = next;
+        let (st, v) = call("POST", "/admin/rules/explain", b.clone()).await;
+        assert!(st == 422 && v.contains(crate::records::CLOSED), "{b}: {st} {v}");
+    }
+    s.undo().await;
     for email in ["zoe@x.de", "g@x.de"] {
         let b = json!([{ "do": "create", "table": "users", "row": { "email": email } },
             { "do": "delete", "table": "customers" }]);
