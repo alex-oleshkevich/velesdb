@@ -145,6 +145,11 @@ impl Leaving {
         tx.query("delete from _inbox where recipient = $1", &[email.into()]).await?;
         tx.query("delete from _codes where user_id = $1 or email = $2", &[id.into(), email.into()]).await?;
         tx.query("delete from _track where person = $1", &[id.into()]).await?;
+        // The own history went with the account, this is what others asked about the person.
+        for v in [id, email] {
+            let sql = "delete from _sql_history where replace(lower(sql), lower($1), '') <> lower(sql)";
+            tx.query(sql, &[v.into()]).await?;
+        }
         tx.query("update _audit set detail = '{}' where target = $1", &[id.into()]).await?;
         let own = "user_id = $1 or user_id like '% as ' || $1 or user_id like $1 || ' as %'";
         tx.query(&format!("update _logs set user_id = null where {own}"), &[id.into()]).await?;

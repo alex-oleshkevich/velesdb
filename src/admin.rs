@@ -8,10 +8,11 @@ use crate::http::{Body2, Caller, St};
 use crate::migrate::{self, Migration, Rename, RenameField};
 use crate::schema::{Schema, USERS};
 use crate::value::{Row, Val, iso, now_ms};
-use crate::{backup, crypto, track};
+use crate::{backup, crypto, saved, track};
 use anyhow::Context;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use axum::http::header::CONTENT_TYPE;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -78,6 +79,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/admin/backups/{name}/check", post(backup_check))
         .route("/admin/backups/{name}", delete(backup_drop))
         .route("/admin/sql", post(sql))
+        .route("/admin/sql/history", get(sql_history))
         .route("/admin/queries", get(queries))
         .route("/admin/queries/{name}", put(query_set).delete(query_drop))
         .route("/admin/boards", get(boards))
@@ -1616,6 +1618,9 @@ struct Sql {
     sql: String,
     #[serde(default)]
     write: bool,
+    /// Only the plan, always with the rights of reading.
+    #[serde(default)]
+    plan: bool,
 }
 
 /// The audit is kept for long, so it holds the shape of a statement and none of the values in it.
@@ -1662,14 +1667,24 @@ fn without_values(sql: &str) -> String {
 
 /// Raw SQL goes past all rules, so it is only for owners and developers, and changes need a fresh proof.
 async fn sql(State(app): St, c: Caller, Body2(q): Body2<Sql>) -> Out {
+    let write = q.write && !q.plan;
     // Written SQL can make anybody an owner.
-    let who = if q.write { careful(&c, "owner")? } else { admin(&c, "developer")? };
+    let who = if write { careful(&c, "owner")? } else { admin(&c, "developer")? };
     personal(who)?;
     let start = std::time::Instant::now();
+    let took = || start.elapsed().as_secs_f64() * 1000.0;
     let fail = |e: crate::db::DbError| Error::new(StatusCode::UNPROCESSABLE_ENTITY, "sql", e.to_string());
-    let mut tx = if q.write { app.db.write(Who::Admin).await? } else { app.db.read(Who::Reader).await? };
-    let a = tx.answer(q.sql.trim().trim_end_matches(';'), &[], 1001).await.map_err(fail)?;
-    if q.write {
+    let text = q.sql.trim().trim_end_matches(';');
+    if q.plan {
+        let plan = app.db.read(Who::Reader).await?.plan(text).await.map_err(fail)?;
+        return Ok(Json(json!({ "plan": plan, "ms": took() })));
+    }
+    if let Err(e) = remember(&app, &who.user, text, write).await {
+        tracing::error!("the history of SQL: {e}");
+    }
+    let mut tx = if write { app.db.write(Who::Admin).await? } else { app.db.read(Who::Reader).await? };
+    let a = tx.answer(text, &[], 1001).await.map_err(fail)?;
+    if write {
         tx.commit().await.map_err(fail)?;
         app.written.notify_waiters();
         app.audit(&who.user, "sql.write", "", json!({ "sql": without_values(&q.sql) })).await?;
@@ -1677,26 +1692,58 @@ async fn sql(State(app): St, c: Caller, Body2(q): Body2<Sql>) -> Out {
     let more = a.rows.len() > 1000;
     let list: Vec<Vec<Value>> =
         a.rows.into_iter().take(1000).map(|r| r.into_iter().map(crate::db::json_of).collect()).collect();
-    Ok(Json(json!({ "columns": a.columns, "rows": list, "more": more, "ms": start.elapsed().as_secs_f64() * 1000.0 })))
+    Ok(Json(json!({ "columns": a.columns, "rows": list, "more": more, "ms": took() })))
+}
+
+/// The last 100 different texts of a person. They hold values, so nobody else reads them.
+async fn remember(app: &App, user: &str, sql: &str, write: bool) -> Result<()> {
+    if sql.is_empty() || sql.len() > 64 * 1024 {
+        return Ok(());
+    }
+    let mut tx = app.db.write(Who::Admin).await?;
+    tx.query("delete from _sql_history where user_id = $1 and sql = $2", &[user.into(), sql.into()]).await?;
+    tx.query(
+        "insert into _sql_history (at, user_id, sql, wrote) values ($1, $2, $3, $4)",
+        &[now_ms().into(), user.into(), sql.into(), i64::from(write).into()],
+    )
+    .await?;
+    tx.query(
+        "delete from _sql_history where user_id = $1 and id not in
+         (select id from _sql_history where user_id = $1 order by id desc limit 100)",
+        &[user.into()],
+    )
+    .await?;
+    Ok(tx.commit().await?)
+}
+
+async fn sql_history(State(app): St, c: Caller) -> Out {
+    let who = admin(&c, "developer")?;
+    personal(who)?;
+    let sql = "select at, sql, wrote from _sql_history where user_id = $1 order by id desc";
+    let r = app.db.admin_read(sql, &[who.user.clone().into()]).await?;
+    Ok(Json(json!({ "data": rows(r, &["at", "sql", "wrote"]) })))
 }
 
 /// Saved queries: SQL of a developer behind an address, with checked parameters.
 async fn queries(State(app): St, c: Caller) -> Out {
     admin(&c, "viewer")?;
-    let r =
-        app.db.admin_read("select name, sql, params, who, note, updated_at from _queries order by name", &[]).await?;
-    Ok(Json(json!({ "data": rows(r, &["name", "sql", "params", "who", "note", "updated_at"]) })))
+    let sql = "select name, sql, params, who, note, updated_at, cache from _queries order by name";
+    let r = app.db.admin_read(sql, &[]).await?;
+    Ok(Json(json!({ "data": rows(r, &["name", "sql", "params", "who", "note", "updated_at", "cache"]) })))
 }
 
 #[derive(Deserialize)]
 struct NewQuery {
     sql: String,
-    /// Names in the order of `$1`, `$2`…; `auth.id` is filled by the server.
+    /// Names in the order of `$1`, `$2`…, each with a type like `day:date`; `auth.id` is filled by the server.
     #[serde(default)]
     params: Vec<String>,
     who: String,
     #[serde(default)]
     note: String,
+    /// Seconds an answer is kept.
+    #[serde(default)]
+    cache: i64,
 }
 
 async fn query_set(State(app): St, c: Caller, Path(n): Path<String>, Body2(q): Body2<NewQuery>) -> Result<StatusCode> {
@@ -1709,16 +1756,32 @@ async fn query_set(State(app): St, c: Caller, Path(n): Path<String>, Body2(q): B
     if !crate::schema::valid_name(&n) {
         return Err(Error::field("name", "is up to 28 lowercase letters, digits and _"));
     }
+    if !(0..=saved::LONGEST).contains(&q.cache) {
+        return Err(Error::field("cache", format!("is 0 to {} seconds", saved::LONGEST)));
+    }
+    let types =
+        q.params.iter().map(|p| saved::param(p).map(|(_, k)| k.pg())).collect::<std::result::Result<Vec<_>, _>>();
+    let types = types.map_err(|e| Error::field("params", e))?;
     let mut tx = app.db.read(Who::Reader).await?;
-    tx.check(&q.sql, q.params.len()).await.map_err(|e| Error::field("sql", e.to_string()))?;
+    tx.check(&q.sql, &types).await.map_err(|e| Error::field("sql", e.to_string()))?;
     drop(tx);
     app.db
         .admin(
-            "insert into _queries (name, sql, params, who, note, updated_at) values ($1, $2, $3, $4, $5, $6)
-             on conflict (name) do update set sql = excluded.sql, params = excluded.params, who = excluded.who, note = excluded.note, updated_at = excluded.updated_at",
-            &[n.clone().into(), q.sql.into(), json!(q.params).to_string().into(), q.who.clone().into(), q.note.into(), now_ms().into()],
+            "insert into _queries (name, sql, params, who, note, updated_at, cache) values ($1, $2, $3, $4, $5, $6, $7)
+             on conflict (name) do update set sql = excluded.sql, params = excluded.params, who = excluded.who, note = excluded.note,
+             updated_at = excluded.updated_at, cache = excluded.cache",
+            &[
+                n.clone().into(),
+                q.sql.into(),
+                json!(q.params).to_string().into(),
+                q.who.clone().into(),
+                q.note.into(),
+                now_ms().into(),
+                q.cache.into(),
+            ],
         )
         .await?;
+    app.answers.clear();
     app.audit(&who.user, "query.set", &n, json!({ "who": q.who })).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1726,6 +1789,7 @@ async fn query_set(State(app): St, c: Caller, Path(n): Path<String>, Body2(q): B
 async fn query_drop(State(app): St, c: Caller, Path(n): Path<String>) -> Result<StatusCode> {
     let who = admin(&c, "developer")?;
     app.db.admin("delete from _queries where name = $1", &[n.clone().into()]).await?;
+    app.answers.clear();
     app.audit(&who.user, "query.drop", &n, json!({})).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1735,9 +1799,9 @@ pub async fn run_saved(
     c: Caller,
     Path(n): Path<String>,
     Query(given): Query<std::collections::HashMap<String, String>>,
-) -> Out {
-    let r =
-        app.db.admin_read("select sql, params, who from _queries where name = $1", &[n.clone().into()]).await?.pop();
+) -> Result<Response> {
+    let sql = "select sql, params, who, cache from _queries where name = $1";
+    let r = app.db.admin_read(sql, &[n.clone().into()]).await?.pop();
     let r = r.ok_or_else(Error::not_found)?;
     let who = r[2].text();
     let ok = match &c {
@@ -1752,18 +1816,38 @@ pub async fn run_saved(
         personal(session)?;
     }
     let names: Vec<String> = serde_json::from_str(&r[1].text()).unwrap_or_default();
-    let mut params = Vec::new();
+    let mut params: Vec<Val> = Vec::new();
+    let mut types = Vec::new();
     for p in &names {
-        params.push(match p.as_str() {
+        let (name, kind) = saved::stored(p);
+        types.push(kind.pg());
+        params.push(match name {
             "auth.id" => c.person().and_then(|a| a.id.clone()).into(),
             "auth.role" => c.person().map(|a| a.role.clone()).into(),
-            p => given.get(p).ok_or_else(|| Error::field(p, "is required"))?.clone().into(),
+            name => {
+                let v = given.get(name).ok_or_else(|| Error::field(name, "is required"))?;
+                kind.read(v).map_err(|e| Error::field(name, e))?
+            }
         });
     }
+    let send = |body: Arc<str>| ([(CONTENT_TYPE, "application/json")], body.to_string()).into_response();
+    // The rights were checked above, on every request. The key keeps callers apart even when their parameters are the same.
+    let (start, round, keep) = (now_ms(), app.answers.round(), r[3].int());
+    let given: Vec<Value> = params.iter().cloned().map(crate::db::json_of).collect();
+    let key = json!([n, r[0].text(), names, c.name(), given]).to_string();
+    if keep > 0
+        && let Some(body) = app.answers.get(&key)
+    {
+        return Ok(send(body));
+    }
     let mut tx = app.db.read(Who::Reader).await?;
-    let a = tx.answer(&r[0].text(), &params, 1000).await?;
+    let a = tx.answer_as(&r[0].text(), &params, &types, 1000).await?;
     let list: Vec<Row> = a.rows.into_iter().map(|r| crate::db::row_of(&a.columns, r)).collect();
-    Ok(Json(json!({ "data": list })))
+    let body: Arc<str> = json!({ "data": list }).to_string().into();
+    if keep > 0 {
+        app.answers.put(round, key, body.clone(), start + keep * 1000);
+    }
+    Ok(send(body))
 }
 
 async fn boards(State(app): St, c: Caller) -> Out {

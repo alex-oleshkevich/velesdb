@@ -1596,7 +1596,18 @@ both!(written_sql_reads_everything_and_runs_nothing, s, {
     assert_eq!(r["columns"].as_array().unwrap().len(), r["rows"][0].as_array().unwrap().len());
     let (_, r) = q("select title, id, title from visits").await;
     assert_eq!((&r["rows"][0][0], &r["rows"][0][2]), (&json!("v"), &json!("v")));
-    for t in ["_accounts", "_sessions", "_codes", "_keys", "_state", "_webhooks", "_inbox", "_jobs", "_admins"] {
+    for t in [
+        "_accounts",
+        "_sessions",
+        "_codes",
+        "_keys",
+        "_state",
+        "_webhooks",
+        "_inbox",
+        "_jobs",
+        "_admins",
+        "_sql_history",
+    ] {
         let (st, r) = q(&format!("select * from {t}")).await;
         assert_eq!(st, 422, "{t}: {r}");
         assert_eq!(q(&format!("select count(*) from visits where exists (select 1 from {t})")).await.0, 422, "{t}");
@@ -1861,6 +1872,7 @@ both!(a_deleted_person_leaves_nothing_behind, s, {
         ("_idempotency", "key || body"),
         ("_jobs", "payload"),
         ("_history", "coalesce(body, '') || record_id || who"),
+        ("_sql_history", "sql || user_id"),
     ] {
         let sql = format!(
             "select count(*) from {table} where lower({cols}) like '%zebra%' or {cols} like '%zoe@x.de%' or {cols} like '%{id}%'"
@@ -2552,9 +2564,11 @@ both!(an_old_project_gets_the_new_column, s, {
         s.app.db.admin(&format!("alter table {t} drop column personal"), &[]).await.unwrap();
     }
     s.app.db.admin("alter table _keys drop column nets", &[]).await.unwrap();
+    s.app.db.admin("alter table _queries drop column cache", &[]).await.unwrap();
     crate::migrate::prepare(&s.app.db).await.unwrap();
     assert_eq!(s.count("select personal from _admins").await, 0);
     s.app.db.admin_read("select nets from _keys", &[]).await.unwrap();
+    s.app.db.admin_read("select cache from _queries", &[]).await.unwrap();
     assert_eq!(s.count("select personal from _files where id = 'a'").await, 0);
     assert_eq!(s.count("select personal from _files where id = 'b'").await, 1, "its field is gone, so it stays shut");
     assert_eq!(s.ok("GET", "/auth/me", As::Admin, None).await["personal"], true, "an owner needs no mark");
@@ -3608,3 +3622,188 @@ async fn a_wide_row_keeps_its_nulls() {
     let now = s.ok("POST", &format!("/admin/history/{}/restore", l["data"][0]["id"]), As::Admin, None).await;
     assert_eq!((&now["f0"], &now["f499"]), (&json!("a"), &Value::Null), "an empty field comes back empty");
 }
+
+both!(a_parameter_of_a_wrong_type_is_refused, s, {
+    let b =
+        json!({ "title": "v", "day": "2026-12-28", "starts_at": "2026-12-28T10:00:00Z", "hours": 1.5, "done": true });
+    s.ok("POST", "/api/visits", As::Admin, Some(b)).await;
+    let q = json!({
+        "sql": "select title from visits where day = $1 and starts_at >= $2 and hours < $3 and done = $4 and title <> $5 and length(title) = $6",
+        "params": ["day:date", "since:datetime", "most:float", "done:bool", "not", "long:int"], "who": "anyone",
+    });
+    s.ok("PUT", "/admin/queries/typed", As::Admin, Some(q)).await;
+    let good = [
+        ("day", "2026-12-28"),
+        ("since", "2026-12-28T12:00:00%2B02:00"),
+        ("most", "2"),
+        ("done", "true"),
+        ("not", "7"),
+        ("long", "1"),
+    ];
+    let ask = async |name: &str, v: &str| {
+        let l = good.iter().map(|(k, g)| format!("{k}={}", if *k == name { v } else { g })).collect::<Vec<_>>();
+        s.send("GET", &format!("/q/typed?{}", l.join("&")), As::Visitor, None).await
+    };
+    let r = ask("", "").await;
+    assert_eq!((r.0, &r.1["data"]), (200, &json!([{ "title": "v" }])), "{}", r.1);
+    assert_eq!(ask("day", "2026-12-27").await.1["data"], json!([]));
+    assert_eq!(ask("done", "false").await.1["data"], json!([]));
+    for (name, bad) in [
+        ("day", "today"),
+        ("day", ""),
+        ("since", "1"),
+        ("most", "NaN"),
+        ("done", "1"),
+        ("long", "1.5"),
+        ("long", "1%20or%201=1"),
+    ] {
+        let r = ask(name, bad).await;
+        assert_eq!((r.0, r.1["error"]["fields"][name].is_string()), (422, true), "{name}={bad}: {}", r.1);
+    }
+    for bad in ["day:month", "day:", ":int", "auth.company", "auth.id:int"] {
+        let b = json!({ "sql": "select $1 as x", "params": [bad], "who": "anyone" });
+        let r = s.send("PUT", "/admin/queries/other", As::Admin, Some(b)).await;
+        assert_eq!((r.0, r.1["error"]["fields"]["params"].is_string()), (422, true), "{bad}: {}", r.1);
+    }
+});
+
+both!(a_kept_answer_stays_with_who_asked, s, {
+    let (ann, a) = s.person("ann", "dispatcher", "red").await;
+    let (bob, b) = s.person("bob", "dispatcher", "red").await;
+    let save = async |name: &str, sql: &str, params: Value, who: &str, cache: i64| {
+        let b = json!({ "sql": sql, "params": params, "who": who, "cache": cache });
+        s.send("PUT", &format!("/admin/queries/{name}"), As::Admin, Some(b)).await.0
+    };
+    let mine = "select $1 as me, count(*) as n from visits where title <> $2";
+    assert_eq!(save("mine", mine, json!(["auth.id", "not"]), "dispatcher", 60).await, 204);
+    assert_eq!(save("mine", mine, json!(["auth.id", "not"]), "dispatcher", 86_401).await, 422);
+    assert_eq!(save("mine", mine, json!(["auth.id", "not"]), "dispatcher", -1).await, 422);
+    let ask = async |at: &str, t: &str| s.send("GET", at, As::Token(t), None).await;
+    let visit = async || s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v" }))).await;
+    let row = |me: &str, n: i64| (200, json!({ "data": [{ "me": me, "n": n }] }));
+    assert_eq!(ask("/q/mine?not=x", &a).await, row(&ann, 0));
+    visit().await;
+    assert_eq!(ask("/q/mine?not=x", &a).await, row(&ann, 0), "kept");
+    assert_eq!(ask("/q/mine?not=x", &b).await, row(&bob, 1), "another person gets the own answer");
+    assert_eq!(ask("/q/mine?not=y", &a).await, row(&ann, 1), "another value gets another answer");
+
+    let key = async |can: &str| {
+        let v = s.ok("POST", "/admin/keys", As::Admin, Some(json!({ "name": "k", "can": [can] }))).await;
+        v["key"].as_str().unwrap().to_string()
+    };
+    assert_eq!(ask("/q/mine?not=x", &key("mine:query").await).await.1["data"][0]["me"], Value::Null);
+    assert_eq!(ask("/q/mine?not=x", &key("other:query").await).await.0, 404);
+    assert_eq!(s.send("GET", "/q/mine?not=x", As::Visitor, None).await.0, 404);
+    s.ok("PATCH", &format!("/admin/people/{ann}"), As::Admin, Some(json!({ "role": "user" }))).await;
+    assert_eq!(ask("/q/mine?not=x", &a).await.0, 404, "the rule is asked before a kept answer");
+
+    assert_eq!(save("mine", mine, json!(["auth.id", "not"]), "user", 60).await, 204);
+    assert_eq!(ask("/q/mine?not=x", &a).await, row(&ann, 1), "a changed query starts anew");
+    visit().await;
+    assert_eq!(save("mine", mine, json!(["auth.id", "not"]), "user", 0).await, 204);
+    assert_eq!(ask("/q/mine?not=x", &a).await, row(&ann, 2));
+    visit().await;
+    assert_eq!(ask("/q/mine?not=x", &a).await, row(&ann, 3), "without a time nothing is kept");
+
+    let count = "select count(*) as n from visits";
+    assert_eq!(save("short", count, json!([]), "anyone", 1).await, 204);
+    let n = async || s.ok("GET", "/q/short", As::Visitor, None).await["data"][0]["n"].clone();
+    assert_eq!(n().await, 3);
+    visit().await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_eq!(n().await, 4, "its time is over");
+
+    let names = "select name from users where name = 'bob'";
+    assert_eq!(save("names", names, json!([]), "anyone", 3600).await, 204);
+    let bobs = async || s.ok("GET", "/q/names", As::Visitor, None).await["data"].as_array().unwrap().len();
+    assert_eq!(bobs().await, 1);
+    s.ok("DELETE", &format!("/admin/people/{bob}"), As::Admin, None).await;
+    for _ in 0..100 {
+        if bobs().await == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("a deleted person stays in a kept answer");
+});
+
+both!(a_plan_runs_nothing, s, {
+    s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v" }))).await;
+    let plan = async |sql: &str| {
+        s.send("POST", "/admin/sql", As::Admin, Some(json!({ "sql": sql, "plan": true, "write": true }))).await
+    };
+    let (st, r) = plan("select * from visits order by title;").await;
+    assert!(st == 200 && r["plan"].as_array().unwrap().len() > 1 && r["plan"].to_string().contains("visits"), "{r}");
+    assert!(r.get("rows").is_none());
+    for sql in [
+        "delete from visits",
+        "analyze delete from visits",
+        "(analyze) delete from visits",
+        "insert into visits (id, title) values ('a', 'a')",
+        "with x as (select 1) update visits set title = 'x'",
+        "select * from _sessions",
+        "delete from _sessions",
+        "select * from _sql_history",
+        "select 1; delete from visits",
+        "",
+    ] {
+        let (st, r) = plan(sql).await;
+        // SQLite reads the first statement and leaves the rest.
+        let first = sql.starts_with("select 1;") && s.app.db.dialect() == crate::sql::Dialect::Sqlite;
+        assert_eq!(st, if first { 200 } else { 422 }, "{sql}: {r}");
+    }
+    assert_eq!(s.count("select count(*) from visits where title = 'v'").await, 1);
+    assert_eq!(s.count("select count(*) from visits").await, 1);
+    assert!(s.count("select count(*) from _sessions").await > 0);
+});
+
+both!(the_history_of_sql_is_ones_own, s, {
+    let (dev, t) = s.person("dev", "user", "red").await;
+    let (zoe, _) = s.person("zoe", "user", "red").await;
+    let team = async |personal: bool| {
+        let b = json!({ "role": "developer", "personal": personal });
+        s.ok("PUT", &format!("/admin/team/{dev}"), As::Admin, Some(b)).await;
+    };
+    team(true).await;
+    let as_dev = async |m: &str, path: &str, b: Value| {
+        let r = s.http.request(m.parse().unwrap(), format!("{}{path}", s.url)).bearer_auth(&t);
+        let r = r.header("x-velesdb-admin", "1").json(&b).send().await.unwrap();
+        (r.status().as_u16(), r.json::<Value>().await.unwrap())
+    };
+    let texts = |v: &Value| -> Vec<String> {
+        v["data"].as_array().unwrap().iter().map(|r| r["sql"].as_str().unwrap().to_string()).collect()
+    };
+    let run = async |sql: &str, write: bool| {
+        s.send("POST", "/admin/sql", As::Admin, Some(json!({ "sql": sql, "write": write }))).await.0
+    };
+    assert_eq!(run("select 1 as a", false).await, 200);
+    assert_eq!(run("update visits set title = 'x'", true).await, 200);
+    assert_eq!(run("selec 1", false).await, 422);
+    assert_eq!(run("select 1 as a;", false).await, 200);
+    let own = s.ok("GET", "/admin/sql/history", As::Admin, None).await;
+    assert_eq!(texts(&own), ["select 1 as a", "selec 1", "update visits set title = 'x'"], "newest first, each once");
+    assert_eq!(own["data"][2]["wrote"], 1);
+
+    assert_eq!(texts(&as_dev("GET", "/admin/sql/history", json!({})).await.1), [""; 0], "nothing of the owner");
+    let about = format!("select 1 from users where email = 'ZOE@x.de' or id = '{zoe}'");
+    assert_eq!(as_dev("POST", "/admin/sql", json!({ "sql": about })).await.0, 200);
+    assert_eq!(as_dev("POST", "/admin/sql", json!({ "sql": "select 2 as b" })).await.0, 200);
+    assert_eq!(texts(&as_dev("GET", "/admin/sql/history", json!({})).await.1), ["select 2 as b", about.as_str()]);
+    assert_eq!(texts(&s.ok("GET", "/admin/sql/history", As::Admin, None).await).len(), 3);
+    assert_eq!(s.send("GET", "/admin/sql/history", As::Token(&t), None).await.0, 403);
+    assert_eq!(s.send("GET", "/admin/sql/history", As::Visitor, None).await.0, 401);
+    team(false).await;
+    assert_eq!(as_dev("GET", "/admin/sql/history", json!({})).await.0, 403, "the texts hold personal data");
+    assert_eq!(as_dev("POST", "/admin/sql", json!({ "sql": "select 1", "plan": true })).await.0, 403);
+    team(true).await;
+
+    s.ok("DELETE", &format!("/admin/people/{zoe}"), As::Admin, None).await;
+    assert_eq!(texts(&as_dev("GET", "/admin/sql/history", json!({})).await.1), ["select 2 as b"], "zoe is forgotten");
+    for k in 0..101 {
+        assert_eq!(run(&format!("select {k} as k"), false).await, 200);
+    }
+    assert_eq!(texts(&s.ok("GET", "/admin/sql/history", As::Admin, None).await).len(), 100);
+    s.ok("DELETE", &format!("/admin/team/{dev}"), As::Admin, None).await;
+    s.ok("DELETE", &format!("/admin/people/{dev}"), As::Admin, None).await;
+    assert_eq!(s.count("select count(*) from _sql_history where sql = 'select 2 as b'").await, 0);
+});

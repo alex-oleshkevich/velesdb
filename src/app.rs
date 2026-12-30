@@ -122,6 +122,7 @@ pub struct App {
     pub present: Mutex<HashMap<String, HashMap<String, Json>>>,
     buckets: Mutex<HashMap<String, (f64, i64)>>,
     pub logs: mpsc::Sender<LogLine>,
+    pub answers: crate::saved::Answers,
     pub started: i64,
     pub panel: Option<crate::panel::Panel>,
 }
@@ -228,6 +229,7 @@ impl App {
             present: Mutex::default(),
             buckets: Mutex::default(),
             logs,
+            answers: Default::default(),
             started: now_ms(),
             panel: config.panel.clone().map(|s| crate::panel::Panel::new(s, &config.data)).transpose()?,
             config,

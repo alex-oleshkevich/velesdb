@@ -116,6 +116,9 @@ async fn pass(app: &Arc<App>, mark: &mut (i64, i64)) -> Result<bool> {
     let Some(last) = list.last().map(|e| e.at) else { return Ok(false) };
     for e in &list {
         if e.action == "delete" {
+            if e.table == crate::schema::USERS {
+                app.answers.clear();
+            }
             // Files of a row in the trash go when its days are over.
             if app.schema().tables.get(&e.table).is_none_or(|t| t.options.trash.or(t.options.history).is_none()) {
                 let sql = "update _files set table_name = null, record_id = null, field = null, created_at = 0 where table_name = $1 and record_id = $2";

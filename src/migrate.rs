@@ -607,6 +607,7 @@ pub async fn prepare(db: &Db) -> Res<Schema> {
             ("_admins", "personal", "bigint not null default 0"),
             ("_files", "personal", "bigint not null default 0"),
             ("_keys", "nets", "text not null default '[]'"),
+            ("_queries", "cache", "bigint not null default 0"),
         ] {
             let has = match db.dialect() {
                 Dialect::Sqlite => format!("select 1 from pragma_table_info('{t}') where name = '{c}'"),
