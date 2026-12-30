@@ -1381,7 +1381,8 @@ async fn instances_share_a_postgres_server_and_not_their_data() {
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     let left = "select count(*) from pg_database where datname = $1";
     assert_eq!(c.query_one(left, &[&second]).await.unwrap().get::<_, i64>(0), 1);
-    c.batch_execute(&format!("drop role {login}")).await.unwrap();
+    // It owns what it made in the databases, which stay like those of the other cases.
+    c.batch_execute(&format!("alter role {login} nologin")).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
