@@ -1934,6 +1934,7 @@ async fn import(State(app): St, c: Caller, Path(t): Path<String>, Body2(i): Body
     let who = if t == USERS { careful(&c, "developer")? } else { admin(&c, "developer")? };
     let schema = app.schema();
     let scope = c.scope(&app, &schema);
+    let mut shut = std::collections::BTreeSet::new();
     if let Some(t) = schema.tables.get(&t).filter(|_| c.veiled()) {
         // Every answer about a taken value confirms a guess, and a trial leaves no trace of them.
         let one = |n: &String, f: &Field| f.unique || t.indexes.iter().any(|i| i.unique && i.fields.contains(n));
@@ -1941,11 +1942,9 @@ async fn import(State(app): St, c: Caller, Path(t): Path<String>, Body2(i): Body
             Some(src) => crate::expr::parse(src).map(|e| e.reads()).unwrap_or_default(),
             None => [n.clone()].into(),
         };
-        let mut shut: std::collections::BTreeSet<String> =
-            t.fields.iter().filter(|(n, f)| one(n, f)).flat_map(|(n, f)| from(n, f)).collect();
+        shut = t.fields.iter().filter(|(n, f)| one(n, f)).flat_map(|(n, f)| from(n, f)).collect();
         shut.retain(|n| t.fields.get(n).is_some_and(|f| f.personal));
-        let holds = |r: &Row, n: &String| r.get(n).or(t.fields[n].default.as_ref()).is_some_and(|v| !v.is_null());
-        if let Some(n) = shut.iter().find(|n| i.rows.iter().any(|r| holds(r, n))) {
+        if let Some(n) = shut.iter().find(|n| i.rows.iter().any(|r| r.get(*n).is_some_and(|v| !v.is_null()))) {
             return Err(Error::field(n, crate::records::CLOSED));
         }
     }
@@ -1982,7 +1981,15 @@ async fn import(State(app): St, c: Caller, Path(t): Path<String>, Body2(i): Body
                 r.retain(|k, _| !crate::schema::SYSTEM_FIELDS.contains(&k.as_str()));
                 scope.update_in(&mut tx, &t, &id, &r, None).await
             }
-            _ => scope.create_in(&mut tx, &t, &r).await,
+            _ => {
+                let filled = |n: &&String| {
+                    !r.contains_key(*n) && schema.tables[&t].fields[*n].default.as_ref().is_some_and(|v| !v.is_null())
+                };
+                match shut.iter().find(filled) {
+                    Some(n) => Err(Error::field(n, crate::records::CLOSED)),
+                    None => scope.create_in(&mut tx, &t, &r).await,
+                }
+            }
         };
         match done {
             Ok(_) => {

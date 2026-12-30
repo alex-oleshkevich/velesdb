@@ -276,6 +276,8 @@ class Exact {
     }
 }
 const written = (_, v, c) => (typeof v === 'number' && c?.source && c.source !== String(v) ? new Exact(c.source) : v);
+// Told by the digits: `Number` makes a whole number of 9007199254740991.1.
+const whole = (s) => /^[+-]?\d+(\.0*)?(e\+?\d+)?$/i.test(s) && Number.isSafeInteger(Number(s));
 const typedCell = (f, s, comma, sheet) => {
     if (s === '') return null;
     s = s.replace(/(^|[;\t\r\n])("*)'(?='*[=+@-])/g, '$1$2');
@@ -288,8 +290,8 @@ const typedCell = (f, s, comma, sheet) => {
     if (sheet && t === 'decimal' && Math.abs(Number(s) - Number(Number(s).toFixed(f.scale ?? 2))) < 1e-9) return Number(s).toFixed(f.scale ?? 2);
     if (RIGHT.includes(t)) {
         const n = comma && /^-?[\d. ]*,\d+$/.test(s) ? s.replace(/[. ]/g, '').replace(',', '.') : s;
-        if (t === 'int' && /^-?(0|[1-9]\d*)$/.test(n) && !Number.isSafeInteger(Number(n))) return new Exact(n);
-        return t !== 'decimal' && n.trim() && !Number.isNaN(Number(n)) && (t === 'float' || Number.isSafeInteger(Number(n)) || !Number.isInteger(Number(n))) ? Number(n) : n;
+        if (t === 'int') return whole(n.trim()) ? Number(n) : /^-?[1-9]\d*$/.test(n) ? new Exact(n) : n;
+        return t === 'float' && n.trim() && !Number.isNaN(Number(n)) ? Number(n) : n;
     }
     if (t === 'bool') return { true: true, false: false }[s.toLowerCase()] ?? s;
     if (t === 'point' && /^\s*-?[\d.]+\s*,\s*-?[\d.]+\s*$/.test(s)) return s.split(',').map(Number).reverse();
@@ -381,7 +383,7 @@ async function readTable(file) {
     if (l?.type === 'FeatureCollection') l = (l.features || []).map((f) => ({ ...(f.id === undefined ? {} : { id: f.id }), ...f.properties, geometry: f.geometry }));
     if (!Array.isArray(l) || l.some((r) => !r || typeof r !== 'object' || Array.isArray(r))) throw bad('must hold a list of objects or GeoJSON features');
     const names = [...new Set(l.flatMap(Object.keys))];
-    return { names, rows: l.map((r) => names.map((n) => r[n])), cell: (f, v) => (!(v instanceof Exact) ? v : f?.type === 'decimal' && !/e/i.test(v.s) ? v.s : f?.type === 'int' && Number.isSafeInteger(Number(v.s)) ? Number(v.s) : v) };
+    return { names, rows: l.map((r) => names.map((n) => r[n])), cell: (f, v) => (!(v instanceof Exact) ? v : f?.type === 'decimal' && !/e/i.test(v.s) ? v.s : f?.type === 'int' && whole(v.s) ? Number(v.s) : v) };
 }
 const from = (t, id) => {
     const back = Object.entries(project.schema.tables).flatMap(([n, d]) => Object.entries(d.fields).filter(([, f]) => f.to === t).map(([f]) => [n, f]));

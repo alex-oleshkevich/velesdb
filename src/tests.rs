@@ -2156,8 +2156,11 @@ both!(personal_fields_need_the_right, s, {
     let mut usual = (*s.app.schema()).clone();
     usual.tables.get_mut("customers").unwrap().fields["phone"].default = Some("123".into());
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": usual }))).await;
-    let b = json!({ "rows": [{ "name": "guess" }], "check": true });
-    assert_eq!(call("POST", "/admin/import/customers", b).await.0, 422, "a default is a guess too");
+    let b = json!({ "rows": [{ "name": "guess" }, { "id": id, "name": "C" }], "check": true });
+    let (st, v) = call("POST", "/admin/import/customers", b).await;
+    let v: Value = serde_json::from_str(&v).unwrap();
+    assert!(st == 200 && v["errors"][0]["fields"]["phone"].is_string(), "a default is a guess too: {v}");
+    assert_eq!((v["errors"].as_array().unwrap().len(), &v["errors"][0]["row"]), (1, &json!(1)), "{v}");
     s.undo().await;
     let b = json!({ "rows": [{ "name": "fine", "phone": null }], "check": true });
     assert_eq!(call("POST", "/admin/import/customers", b).await.0, 200);
