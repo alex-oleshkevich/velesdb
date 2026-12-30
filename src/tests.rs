@@ -3276,11 +3276,7 @@ both!(numbers_that_do_not_fit_stop_nothing, s, {
     let b = json!({ "title": "big", "n": i64::MAX, "x": 1e308, "price": "9999999999999999.99" });
     let v = s.ok("POST", "/api/visits", As::Admin, Some(b)).await;
     let at = format!("/api/visits/{}", v["id"].as_str().unwrap());
-    assert_eq!(
-        (&v["more"], &v["twice"], &v["square"]),
-        (&json!(i64::MAX), &json!(1.797e308), &json!(1.797e308)),
-        "{v}"
-    );
+    assert_eq!((&v["more"], &v["twice"], &v["square"]), (&json!(i64::MAX), &json!(f64::MAX), &json!(f64::MAX)), "{v}");
     assert_eq!(v["sum"], "9999999999999999.99");
     assert_eq!(s.send("PATCH", &at, As::Admin, Some(json!({ "part": 1 }))).await.0, 422, "it does not wrap around");
     let r = s.send("PATCH", &at, As::Admin, Some(json!({ "left": 1 }))).await;

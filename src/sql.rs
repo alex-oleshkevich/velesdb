@@ -285,7 +285,7 @@ impl<'a> Compiler<'a, '_> {
             let (x, y) = (self.as_float(&sa, ta)?, self.as_float(&sb, tb)?);
             let y = if op == Op::Div { format!("nullif({y}, 0)") } else { y };
             let sql = match (self.dialect, op) {
-                (Dialect::Sqlite, _) => format!("max(min({x} {op} {y}, 1.797e308), -1.797e308)"),
+                (Dialect::Sqlite, _) => format!("max(min({x} {op} {y}, {max:e}), -{max:e})", max = f64::MAX),
                 (_, Op::Add) => format!("velesdb.plus({x}, {y})"),
                 (_, Op::Sub) => format!("velesdb.plus({x}, -({y}))"),
                 (_, Op::Mul) => format!("velesdb.times({x}, {y})"),
