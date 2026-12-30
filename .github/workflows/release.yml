@@ -31,9 +31,7 @@ jobs:
         with:
           persist-credentials: false
       - name: The tag matches Cargo.toml
-        run: |
-          version=${GITHUB_REF_NAME#v}
-          grep -qxF "version = \"${version%%-*}\"" Cargo.toml
+        run: grep -qxF "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - run: cargo build --release --locked
       - name: Pack

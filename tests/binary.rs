@@ -125,7 +125,8 @@ async fn a_project_from_the_command_line() {
     p.ok(&["status"], "");
 
     std::fs::write(p.path("work/v.csv"), "title,hours\n\"a, b\",2\nc,3\n").unwrap();
-    p.ok(&["db", "import", "visits", "v.csv"], "");
+    let done: Value = serde_json::from_str(&p.ok(&["--json", "db", "import", "visits", "v.csv"], "")).unwrap();
+    assert_eq!(done, json!({ "table": "visits", "saved": 2, "bad": 0 }));
     p.ok(&["db", "seed", "--rows", "5"], "");
     let rows: Value =
         serde_json::from_str(&p.ok(&["--json", "db", "query", "select title, hours from visits where hours = 2"], ""))

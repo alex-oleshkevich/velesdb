@@ -1088,10 +1088,11 @@ async fn database(c: DbCmd, out: &Output) -> Result<()> {
             for (t, r) in codegen::seed(&schema, rows) {
                 by.entry(t).or_default().push(r.into());
             }
+            let mut done = Vec::new();
             for (t, r) in by {
-                import(&s, &t, r, false, None).await?;
+                done.push(import(&s, &t, r, false, None).await?);
             }
-            Ok(())
+            out.show(&done.into(), String::new)
         }
         DbCmd::Import { table: t, file, skip_bad, key } => {
             let src = std::fs::read_to_string(&file).with_context(|| format!("cannot read {}", file.display()))?;
@@ -1115,12 +1116,13 @@ async fn database(c: DbCmd, out: &Output) -> Result<()> {
                 })
                 .collect()
             };
-            import(&s, &t, rows, skip_bad, key.as_deref()).await
+            let done = import(&s, &t, rows, skip_bad, key.as_deref()).await?;
+            out.show(&done, String::new)
         }
     }
 }
 
-async fn import(s: &Server, t: &str, rows: Vec<Value>, skip_bad: bool, key: Option<&str>) -> Result<()> {
+async fn import(s: &Server, t: &str, rows: Vec<Value>, skip_bad: bool, key: Option<&str>) -> Result<Value> {
     let (mut saved, mut bad) = (0, 0);
     // All rows are tried before the first is saved: a file is not left half in the table.
     for check in [true, false] {
@@ -1137,7 +1139,7 @@ async fn import(s: &Server, t: &str, rows: Vec<Value>, skip_bad: bool, key: Opti
         ensure!(skip_bad || bad == 0, "{t}: nothing is saved, {bad} bad rows");
     }
     eprintln!("{t}: {saved} rows");
-    Ok(())
+    Ok(json!({ "table": t, "saved": saved, "bad": bad }))
 }
 
 fn generate(what: &str, out: Option<PathBuf>, check: bool, schema: &Path) -> Result<()> {
