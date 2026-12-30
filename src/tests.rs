@@ -3748,9 +3748,7 @@ both!(a_plan_runs_nothing, s, {
         "",
     ] {
         let (st, r) = plan(sql).await;
-        // SQLite reads the first statement and leaves the rest.
-        let first = sql.starts_with("select 1;") && s.app.db.dialect() == crate::sql::Dialect::Sqlite;
-        assert_eq!(st, if first { 200 } else { 422 }, "{sql}: {r}");
+        assert_eq!(st, 422, "{sql}: {r}");
     }
     assert_eq!(s.count("select count(*) from visits where title = 'v'").await, 1);
     assert_eq!(s.count("select count(*) from visits").await, 1);
