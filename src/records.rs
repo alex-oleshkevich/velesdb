@@ -797,6 +797,25 @@ impl<'a> Scope<'a> {
         }
     }
 
+    /// A new row must not tell by "already taken" what the caller may not read.
+    pub async fn ask_keys(&self, tx: &mut Tx, table: &str, row: &Row) -> Result<()> {
+        if !self.veil && self.person.is_none() {
+            return Ok(());
+        }
+        let t = self.table(table)?;
+        let value = |n: &String, f: Field| row.get(n).cloned().or(f.default).unwrap_or_default();
+        let whole: Row = t.all_fields().map(|(n, f)| (n.clone(), value(&n, f))).collect();
+        // Nothing equals an empty value, and only a computed `bool` has one while its sources are empty.
+        let set = |n: &&String| {
+            t.fields.get(*n).is_some_and(|f| f.computed.is_some() && f.kind == Kind::Bool)
+                || t.field_sources(n).iter().all(|n| whole.get(n).is_some_and(|v| !v.is_null()))
+        };
+        // The address of a new account is what a developer adds people by.
+        let asked = |k: &Vec<&String>| k.iter().all(set) && !(table == USERS && *k == ["email"]);
+        let keys = t.unique_keys().filter(asked).map(|k| t.key_sources(&k));
+        self.may_ask(tx, table, &whole, &whole, keys, true).await
+    }
+
     /// For a person it is called after the change is written: a caller the rules refuse learns nothing from a check.
     async fn hold_checks(&self, tx: &mut Tx, table: &str, row: &Row, old: Option<&Row>) -> Result<()> {
         let t = self.table(table)?;
@@ -850,19 +869,7 @@ impl<'a> Scope<'a> {
         row.insert("id".into(), id.clone().into());
         row.insert("created_at".into(), now.clone().into());
         row.insert("updated_at".into(), now.clone().into());
-        if self.veil || self.person.is_some() {
-            let whole: Row =
-                t.all_fields().map(|(n, _)| (n.clone(), row.get(&n).cloned().unwrap_or_default())).collect();
-            // Nothing equals an empty value, and only a computed `bool` has one while its sources are empty.
-            let set = |n: &&String| {
-                t.fields.get(*n).is_some_and(|f| f.computed.is_some() && f.kind == Kind::Bool)
-                    || t.field_sources(n).iter().all(|n| whole.get(n).is_some_and(|v| !v.is_null()))
-            };
-            // The address of a new account is what a developer adds people by.
-            let asked = |k: &Vec<&String>| k.iter().all(set) && !(table == USERS && *k == ["email"]);
-            let keys = t.unique_keys().filter(asked).map(|k| t.key_sources(&k));
-            self.may_ask(tx, table, &whole, &whole, keys, true).await?;
-        }
+        self.ask_keys(tx, table, &row).await?;
         Self::fill(t, &mut row, true, &now);
         if self.person.is_some() && self.db.dialect() == Dialect::Sqlite {
             let rule = t.rules.create.as_deref().unwrap_or("false");

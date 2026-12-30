@@ -791,7 +791,8 @@ pub fn rule_problems(s: &Schema) -> Vec<Problem> {
                 }
             }
         }
-        for problem in t.unique_sources().filter_map(|reads| mixed(t, &reads).err()) {
+        let written = tn == USERS || t.rules.create.is_some() || t.rules.update.is_some();
+        for problem in t.unique_sources().filter(|_| written).filter_map(|reads| mixed(t, &reads).err()) {
             out.push(Problem { at: format!("{tn}.unique"), problem });
         }
         let Some(f) = &t.options.expire else { continue };

@@ -718,7 +718,7 @@ async fn rules_test(State(app): St, c: Caller, Body2(t): Body2<Toml>) -> Out {
     admin(&c, "developer")?;
     let suite: access::Suite = toml::from_str(&t.toml).map_err(|e| Error::bad(e.to_string()))?;
     let schema = app.schema();
-    let r = access::run_tests(&app.scope(&schema, None), &suite).await?;
+    let r = access::run_tests(&c.scope(&app, &schema), &suite).await?;
     Ok(Json(json!({ "ok": r.iter().all(|t| t["ok"] == true), "tests": r })))
 }
 
@@ -825,6 +825,7 @@ async fn person_add(State(app): St, c: Caller, Body2(mut r): Body2<Row>) -> Out 
     }
     let mut tx = app.db.read(Who::Admin).await?;
     scope.own_files(&mut tx, USERS, "", &r).await?;
+    scope.ask_keys(&mut tx, USERS, &r).await?;
     drop(tx);
     let id = auth::add_user(&app, r.clone(), password, true).await?;
     app.audit(&who.user, "people.add", &id, json!({})).await?;

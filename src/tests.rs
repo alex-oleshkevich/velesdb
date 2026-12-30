@@ -2281,8 +2281,10 @@ both!(personal_fields_need_the_right, s, {
     (f["phone"].personal, f["phone"].unique) = (true, true);
     f.insert("credit".into(), Field { personal: true, ..Field::of(Kind::Int) });
     f.insert("owes".into(), Field { check: Some("record.owes <= record.credit".into()), ..Field::of(Kind::Int) });
-    n.tables.get_mut("users").unwrap().rules.read = Some("record.id == auth.id".into());
-    n.tables.get_mut("users").unwrap().options.search = vec!["name".into()];
+    let users = n.tables.get_mut("users").unwrap();
+    users.rules.read = Some("record.id == auth.id".into());
+    users.options.search = vec!["name".into()];
+    users.fields.insert("phone".into(), Field { personal: true, unique: true, ..Field::of(Kind::Text) });
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n.clone() }))).await;
     let (zoe, _) = s.person("zoe", "dispatcher", "red").await;
     let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "assignee": zoe }))).await;
@@ -2346,6 +2348,7 @@ both!(personal_fields_need_the_right, s, {
     };
     let id = &customer;
     s.ok("PATCH", &format!("/api/customers/{id}"), As::Admin, Some(json!({ "credit": 50, "phone": "123" }))).await;
+    s.ok("PATCH", &one, As::Admin, Some(json!({ "phone": "123" }))).await;
     for owes in [10, 90] {
         let (st, v) = call("PATCH", &format!("/api/customers/{id}"), json!({ "owes": owes })).await;
         assert!(st == 422 && v.contains("against personal data"), "{owes}: {st} {v}");
@@ -2359,6 +2362,18 @@ both!(personal_fields_need_the_right, s, {
         let b = json!({ "rows": [{ "name": "guess", "phone": phone }], "check": true });
         let (st, v) = call("POST", "/admin/import/customers", b).await;
         assert!(st == 422 && v.contains("phone") && !v.contains("taken"), "{phone}: {st} {v}");
+        let (st, v) = call("POST", "/admin/people", json!({ "email": "guess@x.de", "phone": phone })).await;
+        assert!(st == 422 && v.contains(crate::records::CLOSED), "{phone}: {st} {v}");
+    }
+    let given =
+        |t: &str, row: &str| json!({ "toml": format!("test = []\n[[given]]\ntable = '{t}'\nrow = {{ {row} }}") });
+    for (t, known, new) in [
+        ("customers", "name = 'g', phone = '123'", "name = 'g', phone = '456'"),
+        ("users", "email = 'zoe@x.de'", "email = 'g@x.de'"),
+    ] {
+        let (st, v) = call("POST", "/admin/rules/test", given(t, known)).await;
+        assert!(st >= 400 && !v.contains("taken"), "{st} {v}");
+        assert_eq!((st, v), call("POST", "/admin/rules/test", given(t, new)).await);
     }
     for phone in ["123", "456"] {
         let mut usual = (*s.app.schema()).clone();
