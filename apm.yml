@@ -10,6 +10,7 @@ dependencies:
     - alex-oleshkevich/skills/spec-precision#c39c467babfd8a6555f38a8d538396c759506dd5
     - alex-oleshkevich/skills/adversarial-review#c39c467babfd8a6555f38a8d538396c759506dd5
     - alex-oleshkevich/skills/accept-work#c39c467babfd8a6555f38a8d538396c759506dd5
+    - alex-oleshkevich/skills/epic-orchestrator#c39c467babfd8a6555f38a8d538396c759506dd5
     - vercel-labs/agent-browser/skill-data/dogfood#e461e8e92fc8b90d1952259f52b0351045ee6594
 
     # Rust

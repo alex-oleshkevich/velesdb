@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "denrei": {
+      "type": "http",
+      "url": "https://denrei.dev/mcp/VEL"
+    }
+  }
+}
