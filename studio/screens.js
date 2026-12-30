@@ -1,4 +1,4 @@
-import { addPasskey, api, ask, av, bare, bars, btn, can, closed, code, copy, day, draw, redrawWith, edit, exact, forget, form, get, go, grid, html, ib, icon, input, kv, label, loadSchema, many, me, mono, none, num, pane, passkey, pin, pins, post, project, query, read, save, schema, sec, setChange, show, size, st, start, sure, sw, tag, titleOf, toast, turnTo, when } from '/studio/app.js';
+import { addPasskey, api, ask, av, bare, bars, btn, can, closed, code, copy, day, draw, redrawWith, edit, forget, form, get, go, grid, html, ib, icon, input, kv, label, loadSchema, many, me, mono, none, num, pane, passkey, pin, pins, post, project, query, read, save, schema, sec, setChange, show, size, st, start, sure, sw, tag, titleOf, toast, turnTo, when } from '/studio/app.js';
 
 export const screens = {};
 const enc = encodeURIComponent;
@@ -263,6 +263,19 @@ const separator = (src) => {
     const head = src.split('\n', 1)[0].replace(/"[^"]*"/g, '');
     return [',', ';', '\t'].map((s) => [head.split(s).length, s]).sort((a, b) => b[0] - a[0])[0][1];
 };
+/** A number of a file as it was written: `Number` would round a long one. */
+class Exact {
+    constructor(s) {
+        this.s = s;
+    }
+    toString() {
+        return this.s;
+    }
+    toJSON() {
+        return JSON.rawJSON ? JSON.rawJSON(this.s) : this.s;
+    }
+}
+const written = (_, v, c) => (typeof v === 'number' && c?.source && c.source !== String(v) ? new Exact(c.source) : v);
 const typedCell = (f, s, comma, sheet) => {
     if (s === '') return null;
     s = s.replace(/(^|[;\t\r\n])("*)'(?='*[=+@-])/g, '$1$2');
@@ -275,6 +288,7 @@ const typedCell = (f, s, comma, sheet) => {
     if (sheet && t === 'decimal' && Math.abs(Number(s) - Number(Number(s).toFixed(f.scale ?? 2))) < 1e-9) return Number(s).toFixed(f.scale ?? 2);
     if (RIGHT.includes(t)) {
         const n = comma && /^-?[\d. ]*,\d+$/.test(s) ? s.replace(/[. ]/g, '').replace(',', '.') : s;
+        if (t === 'int' && /^-?\d+$/.test(n) && !Number.isSafeInteger(Number(n))) return new Exact(n);
         return t !== 'decimal' && n.trim() && !Number.isNaN(Number(n)) && (t === 'float' || Number.isSafeInteger(Number(n)) || !Number.isInteger(Number(n))) ? Number(n) : n;
     }
     if (t === 'bool') return { true: true, false: false }[s.toLowerCase()] ?? s;
@@ -360,14 +374,14 @@ async function readTable(file) {
     }
     let l;
     try {
-        l = JSON.parse(text, exact);
+        l = JSON.parse(text, written);
     } catch {
         throw bad('is not JSON');
     }
     if (l?.type === 'FeatureCollection') l = (l.features || []).map((f) => ({ ...(f.id === undefined ? {} : { id: f.id }), ...f.properties, geometry: f.geometry }));
     if (!Array.isArray(l) || l.some((r) => !r || typeof r !== 'object' || Array.isArray(r))) throw bad('must hold a list of objects or GeoJSON features');
     const names = [...new Set(l.flatMap(Object.keys))];
-    return { names, rows: l.map((r) => names.map((n) => r[n])), cell: (f, v) => (f?.type === 'float' && /^-?\d+$/.test(v) ? Number(v) : v) };
+    return { names, rows: l.map((r) => names.map((n) => r[n])), cell: (f, v) => (!(v instanceof Exact) ? v : f?.type === 'decimal' && !/e/i.test(v.s) ? v.s : f?.type === 'int' && Number.isSafeInteger(Number(v.s)) ? Number(v.s) : v) };
 }
 const from = (t, id) => {
     const back = Object.entries(project.schema.tables).flatMap(([n, d]) => Object.entries(d.fields).filter(([, f]) => f.to === t).map(([f]) => [n, f]));

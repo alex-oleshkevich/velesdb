@@ -39,23 +39,31 @@ async fn in_trash(tx: &mut Tx, schema: &Schema, gone: Vec<Vec<Val>>) -> Result<R
         new.entry(r[0].text()).or_default().insert(r[1].text());
     }
     let mut seen = new.clone();
-    let (body, ids) = match tx.dialect() {
-        Dialect::Sqlite => ("h.body", "select value from json_each($2)"),
-        Dialect::Postgres => ("h.body::jsonb", "select jsonb_array_elements_text($2::text::jsonb)"),
-    };
+    // Read once: rows of a table may hang on each other in a long chain.
+    let mut known: BTreeMap<(&String, &String), BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    let body = if tx.dialect() == Dialect::Postgres { "h.body::jsonb" } else { "h.body" };
     while !new.is_empty() {
         let mut next = Rows::new();
         for (tn, n, to, _) in links(schema).filter(|l| l.3 == OnDelete::Cascade) {
             let Some(list) = new.get(to) else { continue };
-            let sql = format!(
-                "select h.record_id from _history h where h.table_name = $1 and h.action = 'delete' and {body} ->> '{n}' in ({ids})
-                 and not exists (select 1 from {} t where t.\"id\" = h.record_id)",
-                ident(tn)
-            );
-            for r in tx.query(&sql, &[tn.into(), json!(list).to_string().into()]).await? {
-                if seen.entry(tn.clone()).or_default().insert(r[0].text()) {
-                    found.entry(tn.clone()).or_default().insert(r[0].text());
-                    next.entry(tn.clone()).or_default().insert(r[0].text());
+            if !known.contains_key(&(tn, n)) {
+                // As it was deleted last: before that it may have been brought back and given to somebody else.
+                let sql = format!(
+                    "select {body} ->> '{n}', h.record_id from _history h where h.table_name = $1 and h.action = 'delete' and {body} ->> '{n}' is not null
+                     and not exists (select 1 from {} t where t.\"id\" = h.record_id)
+                     and not exists (select 1 from _history l where l.table_name = $1 and l.record_id = h.record_id and l.id > h.id)",
+                    ident(tn)
+                );
+                let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for r in tx.query(&sql, &[tn.into()]).await? {
+                    by.entry(r[0].text()).or_default().push(r[1].text());
+                }
+                known.insert((tn, n), by);
+            }
+            for id in list.iter().filter_map(|id| known[&(tn, n)].get(id)).flatten() {
+                if seen.entry(tn.clone()).or_default().insert(id.clone()) {
+                    found.entry(tn.clone()).or_default().insert(id.clone());
+                    next.entry(tn.clone()).or_default().insert(id.clone());
                 }
             }
         }
@@ -79,14 +87,19 @@ impl Leaving {
         let now = tx.query(gone, &[since.into()]).await?;
         let ids =
             if pg { "select jsonb_array_elements_text($2::text::jsonb)" } else { "select value from json_each($2)" };
+        // The last events stay for a minute: listeners must learn that the rows are gone, and that needs the rules.
+        let mut last: Vec<i64> = Vec::new();
         for (table, list) in in_trash(tx, schema, now).await? {
+            let p = [table.into(), json!(list).to_string().into()];
+            let find =
+                format!("select seq from _events where table_name = $1 and action = 'delete' and record_id in ({ids})");
+            last.extend(tx.query(&find, &p).await?.iter().map(|r| r[0].int()));
             for act in [
-                "delete from _history",
-                "update _events set body = '{}', before = null",
-                "update _files set table_name = null, record_id = null, field = null, created_at = 0",
+                "delete from _history where true",
+                "update _events set body = '{}', before = null where action <> 'delete'",
+                "update _files set table_name = null, record_id = null, field = null, created_at = 0 where true",
             ] {
-                let sql = format!("{act} where table_name = $1 and record_id in ({ids})");
-                tx.query(&sql, &[table.clone().into(), json!(list).to_string().into()]).await?;
+                tx.query(&format!("{act} and table_name = $1 and record_id in ({ids})"), &p).await?;
             }
         }
         tx.query(
@@ -127,10 +140,9 @@ impl Leaving {
         let own = "user_id = $1 or user_id like '% as ' || $1 or user_id like $1 || ' as %'";
         tx.query(&format!("update _logs set user_id = null where {own}"), &[id.into()]).await?;
         tx.query("delete from _idempotency where key like $1 || ':%'", &[id.into()]).await?;
-        // The last events stay for a minute: listeners must learn that the rows are gone, and that needs the rules.
         let now = "select seq from _events where seq > $1 and action = 'delete'";
-        let list: Vec<i64> = tx.query(now, &[since.into()]).await?.iter().map(|r| r[0].int()).collect();
-        jobs::add_in(tx, "forget", &json!({ "events": list }), 60_000, None).await
+        last.extend(tx.query(now, &[since.into()]).await?.iter().map(|r| r[0].int()));
+        jobs::add_in(tx, "forget", &json!({ "events": last }), 60_000, None).await
     }
 }
 

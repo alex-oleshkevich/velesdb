@@ -338,8 +338,10 @@ impl Migration {
         for f in back.add_field.iter_mut().filter(|f| f.field.default.is_none()) {
             f.field.required = false;
         }
+        let named = back.renamed(after)?;
         for f in back.change_field.iter_mut().filter(|f| f.field.computed.is_some()) {
-            f.replace = after.tables[&f.table].fields[&f.name].computed.is_none();
+            let now = named.tables.get(&f.table).and_then(|t| t.fields.get(&f.name));
+            f.replace = now.is_some_and(|f| f.computed.is_none());
         }
         Ok(back)
     }
@@ -489,7 +491,8 @@ fn reshape_postgres(mid: &Schema, m: &Migration, new: &Schema, out: &mut Vec<Str
         let was = mid.tables[&f.table].field(&f.name).context("checked by apply_to")?;
         if f.field.computed.is_some() {
             if was.computed.is_none() {
-                out.push(format!("alter table {} drop column {};\n", ident(&f.table), ident(&f.name)));
+                let drop = |c: String| format!("alter table {} drop column {};\n", ident(&f.table), ident(&c));
+                out.extend(columns(&f.name, &was).into_iter().map(drop));
             }
             continue;
         }

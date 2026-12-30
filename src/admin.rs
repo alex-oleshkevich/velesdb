@@ -1944,7 +1944,8 @@ async fn import(State(app): St, c: Caller, Path(t): Path<String>, Body2(i): Body
         let mut shut: std::collections::BTreeSet<String> =
             t.fields.iter().filter(|(n, f)| one(n, f)).flat_map(|(n, f)| from(n, f)).collect();
         shut.retain(|n| t.fields.get(n).is_some_and(|f| f.personal));
-        if let Some((n, _)) = i.rows.iter().flatten().find(|(n, v)| !v.is_null() && shut.contains(*n)) {
+        let holds = |r: &Row, n: &String| r.get(n).or(t.fields[n].default.as_ref()).is_some_and(|v| !v.is_null());
+        if let Some(n) = shut.iter().find(|n| i.rows.iter().any(|r| holds(r, n))) {
             return Err(Error::field(n, crate::records::CLOSED));
         }
     }

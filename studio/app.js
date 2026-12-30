@@ -14,7 +14,7 @@ export class Refused extends Error {
     }
 }
 /** A number of JavaScript holds 53 bits, the server 64: what does not fit stays a string. */
-export const exact = (_, v, c) => (Number.isInteger(v) && !Number.isSafeInteger(v) && /^-?\d+$/.test(c?.source) ? c.source : v);
+const exact = (_, v, c) => (Number.isInteger(v) && !Number.isSafeInteger(v) && /^-?\d+$/.test(c?.source) ? c.source : v);
 export async function api(method, path, body, headers = {}) {
     const form = body instanceof FormData;
     let res;

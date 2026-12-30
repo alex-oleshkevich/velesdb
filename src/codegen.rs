@@ -139,10 +139,16 @@ fn js_pattern(p: &str) -> Option<String> {
         match (c, it.peek().copied()) {
             ('\\', Some('d')) => out += "\\p{Nd}",
             ('\\', Some(n)) if "^$\\.*+?()[]{}|/ntr".contains(n) => out.extend(['\\', n]),
-            ('\\', Some(n)) if n.is_ascii_punctuation() => _ = write!(out, "\\x{:02x}", n as u32),
+            ('\\', Some(n)) if n.is_ascii_punctuation() && n != '<' && n != '>' => {
+                _ = write!(out, "\\x{:02x}", n as u32)
+            }
             ('\\', _) | ('[', _) if class || c == '\\' => return None,
             ('&' | '-' | '~', Some(n)) if class && n == c => return None,
             ('(', Some('?')) if !class && it.clone().nth(1) != Some(':') => return None,
+            ('.', _) if !class => {
+                out += "[^\\n]";
+                continue;
+            }
             _ => {
                 class = c == '[' || class && c != ']';
                 out.push(c);
@@ -160,7 +166,7 @@ pub fn zod(s: &Schema) -> String {
 /** A pattern this JavaScript does not know is left to the server. */
 const fits = (p: string) => {{
   try {{
-    const r = new RegExp(p, \"us\");
+    const r = new RegExp(p, \"u\");
     return (s: string) => r.test(s);
   }} catch {{
     return () => true;
@@ -613,6 +619,8 @@ name = { type = "text", required = true }
             ("[A-Z]{2}\\d+", Some("[A-Z]{2}\\p{Nd}+")),
             ("\\\\d", Some("\\\\d")),
             ("(?:a|b)\\-\\.[(?]", Some("(?:a|b)\\x2d\\.[(?]")),
+            ("a.[.]", Some("a[^\\n][.]")),
+            ("\\<a", None),
             ("(?i)abc", None),
             ("(?P<x>a)", None),
             ("\\w+", None),
@@ -622,6 +630,12 @@ name = { type = "text", required = true }
         ] {
             assert_eq!(js_pattern(from).as_deref(), to, "{from}");
         }
+        let s = "[tables.t.fields]\na = { type = \"text\", pattern = \"a.\" }\nb = { type = \"text\", pattern = \"(?i)b\" }";
+        let z = zod(&Schema::from_toml(s).unwrap());
+        assert!(
+            z.contains(r#"a: z.string().refine(fits("^(?:a[^\\n])$"))"#) && z.contains("b: z.string().nullable()"),
+            "{z}"
+        );
     }
 
     #[test]

@@ -263,6 +263,15 @@ impl Table {
     pub fn field(&self, name: &str) -> Option<Field> {
         system_field(name).or_else(|| self.fields.get(name).cloned())
     }
+    /// The fields that decide an expression on the row: a computed one stands for those it is made of.
+    pub fn sources(&self, src: &str) -> std::collections::BTreeSet<String> {
+        let reads = |src: &str| expr::parse(src).map(|e| e.reads()).unwrap_or_default();
+        let deep = |n: String| match self.fields.get(&n).and_then(|f| f.computed.as_deref()) {
+            Some(src) => reads(src),
+            None => [n].into(),
+        };
+        reads(src).into_iter().flat_map(deep).collect()
+    }
     pub fn all_fields(&self) -> impl Iterator<Item = (String, Field)> + '_ {
         SYSTEM_FIELDS
             .iter()

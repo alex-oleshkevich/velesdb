@@ -276,11 +276,20 @@ async fn load(
                     "unknown table {}",
                     table.0
                 );
+                if let Some(Json::String(body)) = v.get("body").filter(|_| table.0 == HISTORY) {
+                    // Copies made before 0.1.0 hold the columns of their database. Only SQLite writes times with a `Z`.
+                    let body = crate::events::parse(body).unwrap_or_default();
+                    let lite = body.get("created_at").is_some_and(|t| t.get().ends_with("Z\""));
+                    let from = if lite { Dialect::Sqlite } else { Dialect::Postgres };
+                    let of = v.get("table_name").and_then(Json::as_str).unwrap_or_default();
+                    let was = crate::events::plain(&schema, of, &body, from);
+                    v.insert("was".into(), Json::Object(was));
+                }
                 if let Some(Json::Object(was)) = v.remove("was") {
                     let t = v.get("table_name").and_then(|t| schema.tables.get(t.as_str()?));
                     let of = |(n, x): (&String, &Json)| Some(crate::events::columns_in(n, &t?.field(n)?, x, d));
-                    let body: crate::value::Row = was.iter().filter_map(of).flatten().collect();
-                    v.insert("body".into(), Json::Object(body).to_string().into());
+                    let body: crate::events::Body = was.iter().filter_map(of).flatten().collect();
+                    v.insert("body".into(), serde_json::to_string(&body)?.into());
                 }
                 for (k, v) in &v {
                     cols.push(ident(k));

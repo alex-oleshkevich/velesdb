@@ -3,7 +3,7 @@ use crate::crypto;
 use crate::db::Who;
 use crate::error::{Error, Result};
 use crate::records::Scope;
-use crate::schema::USERS;
+use crate::schema::{Schema, USERS};
 use crate::services::Identity;
 use crate::sql::Auth;
 use crate::value::{Row, Val, iso, now_ms};
@@ -157,13 +157,18 @@ pub async fn add_user(app: &App, fields: Row, password: Option<String>, trusted:
     new_user(app, fields, password, trusted, true).await
 }
 
+fn unchecked(mut schema: Schema) -> Schema {
+    schema.tables.get_mut(USERS).expect("always there").fields.values_mut().for_each(|f| f.check = None);
+    schema
+}
+
 async fn new_user(app: &App, mut fields: Row, password: Option<String>, trusted: bool, keep: bool) -> Result<String> {
     let mut schema = (*app.schema()).clone();
     if !keep {
         // This one has a made-up address. The checks have passed with the real one and may look at it.
-        let fields = &mut schema.tables.get_mut(USERS).expect("always there").fields;
-        fields.values_mut().for_each(|f| f.check = None);
-        fields["email"] = fields["email"].loose();
+        schema = unchecked(schema);
+        let email = &mut schema.tables.get_mut(USERS).expect("always there").fields["email"];
+        *email = email.stored();
     }
     let hidden = |n: &String| schema.tables[USERS].field(n).is_none_or(|f| f.hidden);
     if !trusted {
@@ -578,7 +583,8 @@ pub async fn prove_email(app: &App, id: &str) -> Result<()> {
 }
 
 async fn verified(app: &App, tx: &mut crate::db::Tx, id: &str) -> Result<()> {
-    let schema = app.schema();
+    // A row older than its checks must not shut its owner out.
+    let schema = unchecked((*app.schema()).clone());
     let scope = Scope { staff: true, ..app.scope(&schema, None) };
     scope.update_in(tx, USERS, id, &Row::from_iter([("verified".to_string(), true.into())]), None).await.map(drop)
 }
@@ -645,8 +651,10 @@ pub async fn use_verify(app: &App, p: Proof<'_>, me: Option<&str>, password: Str
     let code = take(app, "verify", p, c).await?;
     let (Some(id), Some(email)) = (code.user, code.email) else { return Err(wrong()) };
     let mut tx = app.db.write(Who::Admin).await?;
-    let same = "select 1 from \"users\" where \"id\" = $1 and \"email\" = $2";
-    if !tx.query(same, &[id.clone().into(), email.into()]).await?.is_empty() {
+    // The row is held, or another address could slip under the proof.
+    let lock = if tx.dialect() == crate::sql::Dialect::Postgres { " for update" } else { "" };
+    let same = format!("select 1 from \"users\" where \"id\" = $1 and \"email\" = $2{lock}");
+    if !tx.query(&same, &[id.clone().into(), email.into()]).await?.is_empty() {
         verified(app, &mut tx, &id).await?;
         tx.commit().await?;
         app.written.notify_waiters();

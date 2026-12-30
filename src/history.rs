@@ -1,13 +1,13 @@
 use crate::app::{App, audit_in};
 use crate::db::{Tx, Who};
 use crate::error::{Error, Result};
-use crate::events::{columns_in, field_in, parse, plain};
+use crate::events::{Body, columns_in, field_in, parse, plain};
 use crate::http::Caller;
 use crate::migrate::{Migration, turn};
 use crate::records::ListQuery;
 use crate::schema::{Field, Kind, SYSTEM_FIELDS, Schema};
 use crate::sql::{Dialect, columns, ident};
-use crate::value::{Row, Val, decode, iso, now_ms};
+use crate::value::{Val, decode, iso, now_ms};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
@@ -22,7 +22,7 @@ pub struct Ask {
     pub limit: Option<i64>,
 }
 
-fn parsed(body: &Val) -> Row {
+fn parsed(body: &Val) -> Body {
     body.opt().and_then(|b| parse(&b)).unwrap_or_default()
 }
 
@@ -194,7 +194,7 @@ async fn convert(
                 body.shift_remove(&c);
             }
             body.extend(columns_in(name, now, &new, d));
-            let p = [Json::Object(body).to_string().into(), r[0].clone()];
+            let p = [serde_json::to_string(&body).unwrap_or_default().into(), r[0].clone()];
             tx.query("update _history set body = $1 where id = $2", &p).await?;
         }
     }
@@ -248,11 +248,8 @@ pub async fn expire(app: &App) -> Result<()> {
                 let Some(id) = r["id"].as_str() else { continue };
                 let mut tx = app.db.write(Who::Admin).await?;
                 tx.by("expiry").await?;
-                // Another row the filter reads may have changed since the page was read.
-                if scope.ids(&mut tx, tn, &format!("({f}) && id == {}", Json::from(id))).await?.is_empty() {
-                    continue;
-                }
-                match scope.delete_in(&mut tx, tn, id, r["updated_at"].as_str()).await {
+                // The filter is asked once more: another row it reads may have changed since the page was read.
+                match scope.delete_where(&mut tx, tn, id, r["updated_at"].as_str(), Some(f)).await {
                     Ok(()) => {
                         tx.commit().await?;
                         gone += 1;

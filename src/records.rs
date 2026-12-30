@@ -754,7 +754,7 @@ impl<'a> Scope<'a> {
         let mut errors = IndexMap::new();
         let mut personal = false;
         for (n, src) in checks {
-            let reads = expr::parse(src).map(|e| e.reads()).unwrap_or_default();
+            let reads = t.sources(src);
             for f in reads.iter().filter(|r| !row.contains_key(*r)).filter_map(|r| t.fields.get(r)) {
                 let veiled = self.veil && f.personal;
                 let shut = match f.read.as_deref().filter(|_| self.person.is_some()) {
@@ -783,9 +783,8 @@ impl<'a> Scope<'a> {
     async fn hold_checks(&self, tx: &mut Tx, table: &str, row: &Row, old: Option<&Row>) -> Result<()> {
         let t = self.table(table)?;
         let whole: Row = old.cloned().into_iter().flatten().chain(row.clone()).collect();
-        let touched = |n: &String| row.contains_key(n) || t.fields.get(n).is_some_and(|f| f.computed.is_some());
         // What the caller did not touch may be older than the check.
-        let asks = |src: &str| old.is_none() || expr::parse(src).is_ok_and(|e| e.reads().iter().any(touched));
+        let asks = |src: &str| old.is_none() || t.sources(src).iter().any(|n| row.contains_key(n));
         let list: Vec<(&String, &str)> =
             t.fields.iter().filter_map(|(n, f)| Some((n, f.check.as_deref()?))).filter(|c| asks(c.1)).collect();
         if list.is_empty() {
@@ -1000,6 +999,18 @@ impl<'a> Scope<'a> {
     }
 
     pub async fn delete_in(&self, tx: &mut Tx, table: &str, id: &str, unless_changed: Option<&str>) -> Result<()> {
+        self.delete_where(tx, table, id, unless_changed, None).await
+    }
+
+    /// Deletes the row if this filter finds it.
+    pub async fn delete_where(
+        &self,
+        tx: &mut Tx,
+        table: &str,
+        id: &str,
+        unless_changed: Option<&str>,
+        filter: Option<&str>,
+    ) -> Result<()> {
         let t = self.table(table)?;
         if self.person.is_some() {
             if table == USERS {
@@ -1020,7 +1031,11 @@ impl<'a> Scope<'a> {
             None
         };
         let mut params = Vec::new();
-        let rule = self.rls(table, Action::Delete, &mut params)?.map(|r| format!(" and {r}")).unwrap_or_default();
+        let mut rule = self.rls(table, Action::Delete, &mut params)?.map(|r| format!(" and {r}")).unwrap_or_default();
+        if let Some(f) = filter {
+            let env = Self::env(table, Base::Alias("t".into()), true);
+            rule += &format!(" and {}", self.compiler(&mut params).parse_condition(f, &env).map_err(Error::bad)?);
+        }
         params.push(id.into());
         let mut same = String::new();
         if let Some(seen) = unless_changed {

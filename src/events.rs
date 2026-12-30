@@ -8,7 +8,7 @@ use crate::sql::{Auth, AuthSrc, Base, Compiler, Dialect, Env, Params, columns};
 use crate::value::{Row, Val, decode, encode, norm_time, scaled, unscaled};
 use indexmap::IndexMap;
 use serde::Serialize;
-use serde_json::value::RawValue;
+use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Value as Json, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,10 +22,10 @@ pub struct Event {
     pub id: String,
     pub action: String,
     #[serde(skip)]
-    pub body: Row,
+    pub body: Body,
     /// The row before an update: a person who loses it has to learn that.
     #[serde(skip)]
-    pub before: Option<Row>,
+    pub before: Option<Body>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -229,41 +229,40 @@ fn text(s: &str) -> String {
     Json::from(s).to_string()
 }
 
-/// A body as a trigger wrote it. Numbers that `f64` would change stay text.
-pub fn parse(body: &str) -> Option<Row> {
-    let all: IndexMap<String, Box<RawValue>> = serde_json::from_str(body).ok()?;
-    let value = |raw: &str| {
-        let v: Json = serde_json::from_str(raw).ok()?;
-        let long = raw.bytes().filter(u8::is_ascii_digit).count() > 15;
-        Some(if long && v.is_f64() && v.to_string().as_str() != raw { raw.into() } else { v })
-    };
-    all.into_iter().map(|(k, v)| Some((k, value(v.get())?))).collect()
+/// A body as a trigger wrote it. Its numbers stay text until the kind of the field is known: `f64` rounds long decimals.
+pub type Body = IndexMap<String, Box<RawValue>>;
+
+pub fn parse(body: &str) -> Option<Body> {
+    serde_json::from_str(body).ok()
 }
 
 /// One field of a body, or `None` when the table did not have it then.
-pub fn field_in(n: &str, f: &Field, body: &Row, d: Dialect) -> Option<Json> {
-    let val = |v: &Json| match v {
+pub fn field_in(n: &str, f: &Field, body: &Body, d: Dialect) -> Option<Json> {
+    let val = |v: &RawValue| match serde_json::from_str(v.get()).unwrap_or_default() {
         Json::Null => Val::Null,
-        Json::Bool(b) => (*b).into(),
-        Json::Number(n) => n.as_i64().map_or_else(|| Val::Float(n.as_f64().unwrap_or(0.0)), Val::Int),
-        Json::String(s) if matches!(f.kind, Kind::Float | Kind::Point) => s.parse().map_or(Val::Null, Val::Float),
+        Json::Bool(b) => b.into(),
+        Json::Number(n) => match n.as_i64() {
+            Some(n) => n.into(),
+            None if f.kind == Kind::Decimal => v.get().into(),
+            None => Val::Float(n.as_f64().unwrap_or(0.0)),
+        },
         Json::String(s) => s.into(),
         other => other.to_string().into(),
     };
-    let cols = columns(n, f).iter().map(|c| body.get(c).map(val)).collect::<Option<Vec<Val>>>()?;
+    let cols = columns(n, f).iter().map(|c| body.get(c).map(|v| val(v))).collect::<Option<Vec<Val>>>()?;
     Some(match (d, f.kind, &cols[0]) {
         (_, _, Val::Null) => Json::Null,
         (Dialect::Postgres, Kind::Decimal, v) => {
             scaled(&v.text(), f.scale()).map_or(Json::Null, |n| unscaled(n, f.scale()).into())
         }
-        (Dialect::Postgres, Kind::Json, _) => body.get(n).cloned().unwrap_or_default(),
+        (Dialect::Postgres, Kind::Json, _) => serde_json::from_str(body[n].get()).unwrap_or_default(),
         (Dialect::Postgres, Kind::Datetime, v) => norm_time(&v.text()).map_or(Json::Null, Json::String),
         _ => decode(f, &cols),
     })
 }
 
 /// The opposite of `field_in`: the columns of a value as the triggers of this database write them.
-pub fn columns_in(n: &str, f: &Field, v: &Json, d: Dialect) -> Vec<(String, Json)> {
+pub fn columns_in(n: &str, f: &Field, v: &Json, d: Dialect) -> Vec<(String, Box<RawValue>)> {
     let cols = columns(n, f);
     let vals = encode(&f.stored(), v).unwrap_or_else(|_| vec![Val::Null; cols.len()]);
     let json = |val: Val| match (d, f.kind, val) {
@@ -276,18 +275,19 @@ pub fn columns_in(n: &str, f: &Field, v: &Json, d: Dialect) -> Vec<(String, Json
         (_, _, Val::Float(n)) => n.into(),
         (_, _, Val::Text(s)) => s.into(),
     };
-    cols.into_iter().zip(vals.into_iter().map(json)).collect()
+    let raw = vals.into_iter().map(|v| to_raw_value(&json(v)).expect("plain data"));
+    cols.into_iter().zip(raw).collect()
 }
 
 /// A body as the API would show it, without the fields the table did not have then.
-pub fn plain(schema: &Schema, table: &str, body: &Row, d: Dialect) -> Row {
+pub fn plain(schema: &Schema, table: &str, body: &Body, d: Dialect) -> Row {
     let fields = schema.tables.get(table).into_iter().flat_map(|t| t.all_fields());
     fields.filter_map(|(n, f)| field_in(&n, &f, body, d).map(|v| (n, v))).collect()
 }
 
 impl<'a> Scope<'a> {
     /// What a webhook or a function gets: the whole row without hidden fields.
-    pub fn open_part(&self, table: &str, body: &Row) -> Row {
+    pub fn open_part(&self, table: &str, body: &Body) -> Row {
         let mut r = plain(self.schema, table, body, self.db.dialect());
         if let Some(t) = self.schema.tables.get(table) {
             r.retain(|k, _| t.field(k).is_some_and(|f| !f.hidden));

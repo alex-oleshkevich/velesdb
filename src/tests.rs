@@ -1483,6 +1483,23 @@ both!(renames_undo_and_index_names, s, {
     assert!(!s.app.schema().tables["visits"].fields["title"].required);
 
     let mut n = (*s.app.schema()).clone();
+    let f = &mut n.tables.get_mut("pictures").unwrap().fields;
+    f.insert("small".into(), toml::from_str("type = 'text'\ncomputed = 'lower(record.caption)'").unwrap());
+    f.insert("spot".into(), toml::from_str("type = 'text'\ncomputed = 'lower(record.caption)'").unwrap());
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    let mut to = n.clone();
+    let mut t = to.tables.remove("pictures").unwrap();
+    t.fields.shift_remove("small");
+    t.fields.insert("tiny".into(), toml::from_str("type = 'text'").unwrap());
+    t.fields["spot"] = toml::from_str("type = 'text'").unwrap();
+    to.tables.insert("shots".into(), t);
+    let b = json!({ "schema": to, "rename_table": [{ "from": "pictures", "to": "shots" }], "rename_field": [{ "table": "shots", "from": "small", "to": "tiny" }] });
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(b)).await;
+    s.undo().await;
+    let f = &s.app.schema().tables["pictures"].fields;
+    assert!(f["small"].computed.is_some() && f["spot"].computed.is_some());
+
+    let mut n = (*s.app.schema()).clone();
     let add = Schema::from_toml("[tables.club.fields]\nteam_email = { type = \"text\", unique = true }\n[tables.club_team.fields]\nemail = { type = \"text\", unique = true }").unwrap();
     for t in ["club", "club_team"] {
         n.tables.insert(t.into(), add.tables[t].clone());
@@ -2032,8 +2049,18 @@ both!(sign_up_hides_an_address_that_the_schema_looks_at, s, {
     assert_eq!((known.0, &known.1["error"]["fields"]["nick"]), (409, &json!("is already taken")));
     assert_eq!(known, s.send("POST", "/auth/sign-up", As::Visitor, up("ann2@x.de")).await, "a check on the address");
 
+    let long = format!("@{}com", format!("{}.", "a".repeat(60)).repeat(4));
+    s.ok("PATCH", &format!("/admin/people/{ann}"), As::Admin, Some(json!({ "email": format!("a{long}") }))).await;
+    for name in ["a", "b"] {
+        let b = json!({ "email": format!("{name}{long}"), "password": "long enough" });
+        assert_eq!(s.send("POST", "/auth/sign-up", As::Visitor, Some(b)).await.0, 202, "{name}");
+    }
+
     let one = format!("/admin/people/{ann}");
     s.ok("PATCH", &one, As::Admin, Some(json!({ "verified": false }))).await;
+    let mut n = (*s.app.schema()).clone();
+    n.tables.get_mut("users").unwrap().fields["handle"].check = Some("record.verified == false".into());
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
     let set = "update \"users\" set \"seen\" = null";
     s.app.db.admin(set, &[]).await.unwrap();
     crate::auth::prove_email(&s.app, &ann).await.unwrap();
@@ -2124,6 +2151,12 @@ both!(personal_fields_need_the_right, s, {
         let (st, v) = call("POST", "/admin/import/customers", b).await;
         assert!(st == 422 && v.contains("phone") && !v.contains("taken"), "{phone}: {st} {v}");
     }
+    let mut usual = (*s.app.schema()).clone();
+    usual.tables.get_mut("customers").unwrap().fields["phone"].default = Some("123".into());
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": usual }))).await;
+    let b = json!({ "rows": [{ "name": "guess" }], "check": true });
+    assert_eq!(call("POST", "/admin/import/customers", b).await.0, 422, "a default is a guess too");
+    s.undo().await;
     let b = json!({ "rows": [{ "name": "fine", "phone": null }], "check": true });
     assert_eq!(call("POST", "/admin/import/customers", b).await.0, 200);
 
@@ -2718,6 +2751,11 @@ both!(old_versions_and_deleted_rows_come_back, s, {
     assert!(s.count("select count(*) from _history where table_name = 'visits'").await > 0);
     assert_eq!(s.count("select count(*) from _history where table_name = 'customers'").await, 0, "its week is over");
     s.ok("DELETE", &at, As::Admin, None).await;
+    s.app.db.admin("update _history set at = at - 864000000", &[]).await.unwrap();
+    assert!(list("trash=true").await.as_array().unwrap().is_empty());
+    crate::history::sweep(&s.app).await.unwrap();
+    assert_eq!(s.count("select count(*) from _history").await, 0, "a deleted row lives as long as the trash says");
+    s.ok("POST", "/api/visits", As::Admin, Some(json!({ "name": "last" }))).await;
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(with_options(&s, "visits", json!({})))).await;
     crate::history::sweep(&s.app).await.unwrap();
     assert_eq!(s.count("select count(*) from _history").await, 0, "no option, no memory");
@@ -2762,11 +2800,20 @@ both!(a_person_leaves_no_versions_and_old_rows_expire, s, {
     s.ok("PATCH", &format!("/api/customers/{}", c["id"].as_str().unwrap()), As::Admin, Some(json!({ "agent": null })))
         .await;
     s.ok("PATCH", &format!("/admin/people/{anna}"), As::Admin, Some(json!({ "name": "Annabel" }))).await;
+    let (bob, _) = s.person("bob", "user", "red").await;
+    let given = add("given", "open").await;
+    let at = format!("/api/visits/{}", given.as_str().unwrap());
+    s.ok("DELETE", &at, As::Admin, None).await;
+    let l = s.ok("GET", "/admin/history?table=visits&trash=true", As::Admin, None).await;
+    s.ok("POST", &format!("/admin/history/{}/restore", l["data"][0]["id"]), As::Admin, None).await;
+    s.ok("PATCH", &at, As::Admin, Some(json!({ "assignee": bob }))).await;
+    s.ok("DELETE", &at, As::Admin, None).await;
     assert!(s.count("select count(*) from _history where body like '%anna@x.de%'").await > 0);
     s.ok("DELETE", &format!("/admin/people/{anna}"), As::Admin, None).await;
     assert_eq!(s.count("select count(*) from _history where body like '%anna@x.de%'").await, 0);
     let l = s.ok("GET", "/admin/history?table=visits&trash=true", As::Admin, None).await;
-    assert_eq!(l["data"], json!([]), "what went with the person or would have gone is not in the trash");
+    let left: Vec<_> = l["data"].as_array().unwrap().iter().map(|h| &h["was"]["title"]).collect();
+    assert_eq!(left, ["given"], "what would have gone with the person is not in the trash, what belongs to Bob is");
     assert_eq!(s.count("select count(*) from _history where table_name = 'photos'").await, 0, "nor what hung on it");
     assert_eq!(s.count(&format!("select count(*) from _history where body like '%{anna}%'")).await, 0);
     assert_eq!(s.count("select count(*) from _history where table_name = 'customers'").await, 2, "the rest stays");
@@ -2948,7 +2995,7 @@ both!(old_versions_keep_their_values, s, {
     });
     assert_eq!(r.await.0, 200);
     let b = json!({ "title": "one", "price": "1234567890123456.78", "hours": 0.1, "done": true, "place": [13.4, 52.5],
-        "tags": ["a"], "meta": { "a": [1.5, "x"] }, "starts_at": "2026-12-28T10:00:00Z", "day": "2026-12-28" });
+        "tags": ["a"], "meta": 1e-20, "starts_at": "2026-12-28T10:00:00Z", "day": "2026-12-28" });
     let first = s.ok("POST", "/api/visits", As::Admin, Some(b)).await;
     let id = first["id"].as_str().unwrap();
     let at = format!("/api/visits/{id}");
@@ -3015,6 +3062,41 @@ both!(old_versions_keep_their_values, s, {
     }
     assert!(seen[0].len() > 4 && seen[0][0]["meta"] == first["meta"]);
     assert_eq!(seen[0], seen[1], "the other database reads the same versions");
+
+    // A copy as 0.1.0-rc.3 made it: bodies are the text of the triggers.
+    let (store, key) = (s.app.backups.as_ref(), backup::key(&s.app));
+    let sql = "select body from _history where body is not null order by id";
+    let mut raw = s.app.db.admin_read(sql, &[]).await.unwrap().into_iter().map(|r| r[0].text());
+    let (part, manifest) = (format!("{name}/part-00000"), format!("{name}/manifest"));
+    let lines = crate::crypto::open(&key, &store.get(&part).await.unwrap().unwrap()).unwrap();
+    let lines = String::from_utf8(zstd::decode_all(&lines[..]).unwrap()).unwrap();
+    let old = |line: &str| {
+        let mut v: Value = serde_json::from_str(line).unwrap();
+        if v.as_object_mut().unwrap().remove("was").is_some() {
+            v["body"] = raw.next().unwrap().into();
+        }
+        format!("{v}\n")
+    };
+    let lines: String = lines.lines().map(old).collect();
+    let sealed = crate::crypto::seal(&key, &zstd::encode_all(lines.as_bytes(), 3).unwrap());
+    let m = crate::crypto::open(&key, &store.get(&manifest).await.unwrap().unwrap()).unwrap();
+    let mut m: Value = serde_json::from_slice(&m).unwrap();
+    m["parts"] = json!([crate::crypto::sha(&sealed)]);
+    store.put(&part, sealed).await.unwrap();
+    store.put(&manifest, crate::crypto::seal(&key, m.to_string().as_bytes())).await.unwrap();
+    let (to, data) = match std::env::var("VELESDB_TEST_PG") {
+        Ok(u) if s.app.db.dialect() == crate::sql::Dialect::Sqlite => {
+            (fresh_database(&u).await, dir.path().join("old"))
+        }
+        _ => (dir.path().join("old.db").to_str().unwrap().to_string(), dir.path().join("old")),
+    };
+    backup::restore(store, &name, &key, &to, &data).await.unwrap();
+    let copy = App::open(Config { database: to, data, ..s.app.config.clone() }).await.unwrap();
+    let rows = copy.db.admin_read(sql, &[]).await.unwrap();
+    let of = |b: String| {
+        crate::events::plain(&copy.schema(), "visits", &crate::events::parse(&b).unwrap(), copy.db.dialect())
+    };
+    assert_eq!(rows.iter().map(|r| Value::Object(of(r[0].text()))).collect::<Vec<_>>(), seen[0], "an old copy too");
 });
 
 both!(numbers_that_do_not_fit_stop_nothing, s, {
@@ -3028,6 +3110,7 @@ both!(numbers_that_do_not_fit_stop_nothing, s, {
         ("square", json!({ "type": "float", "computed": "record.x * record.x" })),
         ("sum", json!({ "type": "decimal", "computed": "record.price + record.price" })),
         ("part", json!({ "type": "int", "check": "record.part + record.n <= 100" })),
+        ("left", json!({ "type": "float", "check": "record.left - record.x * record.x >= 0" })),
     ] {
         f.insert(k.into(), serde_json::from_value(v).unwrap());
     }
@@ -3042,7 +3125,19 @@ both!(numbers_that_do_not_fit_stop_nothing, s, {
     );
     assert_eq!(v["sum"], "9999999999999999.99");
     assert_eq!(s.send("PATCH", &at, As::Admin, Some(json!({ "part": 1 }))).await.0, 422, "it does not wrap around");
-    for f in ["n * 3 > 5", "0 - n - n < 0", "x * x * x > 1", "price + price > 5", "x / 0 == null"] {
+    let r = s.send("PATCH", &at, As::Admin, Some(json!({ "left": 1 }))).await;
+    assert_eq!(r.0, 422, "the sign is the sign of the sum: {}", r.1);
+    for f in [
+        "n * 3 > 5",
+        "0 - n - n < 0",
+        "x * x * x > 1",
+        "price + price > 5",
+        "x / 0 == null",
+        "1 - x * x < 0",
+        "x * x - 1 > 0",
+        "0 - x * x - x * x < 0",
+        "x / (1 / x) > 1",
+    ] {
         assert_eq!(s.titles(f, As::Admin).await, ["big"], "{f}");
     }
     let v = s.ok("PATCH", &at, As::Admin, Some(json!({ "x": -1e-200, "n": 2, "price": null }))).await;
@@ -3073,16 +3168,19 @@ both!(a_check_tells_nothing_about_closed_fields, s, {
         f.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         ("twice", f)
     };
-    let sum = json!({ "type": "int", "hidden": true, "check": "record.odd == false", "computed": "record.top + record.hours" });
-    let sum = ("sum", sum);
+    let sum = ("sum", json!({ "type": "int", "hidden": true, "computed": "record.top + 1" }));
+    let guess = ("part", json!({ "type": "int", "check": "record.part <= record.sum" }));
+    let key = ("key", json!({ "type": "uuid", "hidden": true, "auto": "create" }));
+    let word = ("word", json!({ "type": "text", "check": "starts_with(record.key, record.word)" }));
     for (list, good) in [
-        ([limit(json!({ "hidden": true })), part.clone()], false),
-        ([limit(json!({ "hidden": true })), twice(json!({ "read": boss }))], false),
-        ([limit(json!({ "hidden": true })), sum.clone()], false),
-        ([limit(json!({ "read": boss })), twice(json!({ "read": "true" }))], false),
-        ([limit(json!({ "read": boss })), twice(json!({ "read": boss }))], true),
-        ([limit(json!({ "read": boss })), twice(json!({ "hidden": true }))], true),
-        ([limit(json!({ "read": boss })), part.clone()], true),
+        (vec![limit(json!({ "hidden": true })), part.clone()], false),
+        (vec![limit(json!({ "hidden": true })), twice(json!({ "read": boss }))], false),
+        (vec![limit(json!({ "hidden": true })), sum, guess], false),
+        (vec![key, word], false),
+        (vec![limit(json!({ "read": boss })), twice(json!({ "read": "true" }))], false),
+        (vec![limit(json!({ "read": boss })), twice(json!({ "read": boss }))], true),
+        (vec![limit(json!({ "read": boss })), twice(json!({ "hidden": true }))], true),
+        (vec![limit(json!({ "read": boss })), part.clone()], true),
     ] {
         let b = of(&list);
         let r = s.ok("POST", "/admin/schema/diff", As::Admin, Some(b)).await;
@@ -3092,6 +3190,9 @@ both!(a_check_tells_nothing_about_closed_fields, s, {
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(of(&[limit(json!({ "read": boss })), part, ("own", own)])))
         .await;
     s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "Known" }))).await;
+    let through = ("share", json!({ "type": "int", "check": "record.share <= record.twice" }));
+    let b = of(&[limit(json!({ "read": boss })), twice(json!({ "hidden": true })), through]);
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(b)).await;
     let b = json!({ "title": "v", "assignee": anna, "top": 50 });
     let v = s.ok("POST", "/api/visits", As::Admin, Some(b)).await;
     let at = format!("/api/visits/{}", v["id"].as_str().unwrap());
@@ -3099,6 +3200,11 @@ both!(a_check_tells_nothing_about_closed_fields, s, {
     assert!(low.0 == 403 && low.1["error"]["fields"]["part"].is_string(), "{}", low.1);
     assert_eq!(low, s.send("PATCH", &at, As::Token(&token), Some(json!({ "part": 90 }))).await);
     assert_eq!(s.send("PATCH", &at, As::Admin, Some(json!({ "part": 90 }))).await.0, 422);
+    s.ok("PATCH", &at, As::Token(&token), Some(json!({ "title": "w" }))).await;
+    for share in [10, 900] {
+        let r = s.send("PATCH", &at, As::Token(&token), Some(json!({ "share": share }))).await;
+        assert_eq!(r.0, 403, "a hidden computed field does not lead around the rule of its source: {}", r.1);
+    }
     let (st, v) = s.send("PATCH", &at, As::Token(&token), Some(json!({ "title": "known" }))).await;
     assert!(st == 409 && !v.to_string().contains("own"), "a hidden field has no name: {v}");
 });
