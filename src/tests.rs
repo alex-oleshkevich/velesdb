@@ -2865,6 +2865,7 @@ both!(old_versions_and_deleted_rows_come_back, s, {
     crate::history::sweep(&s.app).await.unwrap();
     assert!(s.count("select count(*) from _history where table_name = 'visits'").await > 0);
     assert_eq!(s.count("select count(*) from _history where table_name = 'customers'").await, 0, "its week is over");
+    s.ok("PATCH", &at, As::Admin, Some(json!({ "name": "last change" }))).await;
     s.ok("DELETE", &at, As::Admin, None).await;
     let versions = list(&format!("record={id}")).await;
     assert_eq!(versions[0]["action"], "delete");

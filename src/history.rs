@@ -31,20 +31,33 @@ fn ago(days: Option<i64>) -> Val {
     days.map_or(i64::MAX, |d| now_ms() - d * 86_400_000).into()
 }
 
+// Match the sweep even between its two deletes, when only the old versions may be left.
+fn retained(table: &str) -> String {
+    format!(
+        "(h.action = 'delete' and h.at >= $2 or h.action <> 'delete' and h.at >= $3 and (
+          exists (select 1 from {} t where t.\"id\" = h.record_id) or
+          exists (select 1 from _history d where d.table_name = h.table_name and d.record_id = h.record_id
+                  and d.action = 'delete' and d.at >= $2)))",
+        ident(table)
+    )
+}
+
 pub async fn list(app: &App, c: &Caller, a: &Ask) -> Result<Json> {
     let schema = app.schema();
     let t = schema.tables.get(&a.table).ok_or_else(Error::not_found)?;
-    let mut params: Vec<Val> = vec![a.table.clone().into(), a.before.unwrap_or(i64::MAX).into()];
-    let mut sql =
-        "select h.id, h.at, h.record_id, h.action, h.who, h.body from _history h where h.table_name = $1 and h.id < $2"
-            .to_string();
+    let o = &t.options;
+    let mut params =
+        vec![a.table.clone().into(), ago(o.trash.or(o.history)), ago(o.history), a.before.unwrap_or(i64::MAX).into()];
+    let mut sql = format!(
+        "select h.id, h.at, h.record_id, h.action, h.who, h.body from _history h
+        where h.table_name = $1 and {} and h.id < $4",
+        retained(&a.table)
+    );
     if let Some(r) = &a.record {
         params.push(r.clone().into());
-        sql += " and h.record_id = $3";
+        sql += " and h.record_id = $5";
     }
     if a.trash {
-        params.push(ago(t.options.trash.or(t.options.history)));
-        sql += &format!(" and h.at >= ${}", params.len());
         // The last time it was deleted: it may have been brought back and deleted again.
         sql += &format!(
             " and h.action = 'delete' and not exists (select 1 from {} t where t.\"id\" = h.record_id)
@@ -82,6 +95,11 @@ pub async fn restore(app: &App, c: &Caller, who: &str, id: i64) -> Result<Json> 
     let r = tx.query(&sql, &[id.into()]).await?.pop().ok_or_else(Error::not_found)?;
     let (table, record, action) = (r[0].text(), r[1].text(), r[2].text());
     let t = schema.tables.get(&table).ok_or_else(Error::not_found)?;
+    let o = &t.options;
+    let sql = format!("select 1 from _history h where h.id = $1 and {}", retained(&table));
+    if tx.query(&sql, &[id.into(), ago(o.trash.or(o.history)), ago(o.history)]).await?.is_empty() {
+        return Err(Error::not_found());
+    }
     if c.veiled() && schema.is_personal(&table) {
         return Err(Error::forbidden(format!("{table} holds personal data, and your account may not see it")));
     }
