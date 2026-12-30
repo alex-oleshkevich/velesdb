@@ -1123,23 +1123,27 @@ async fn database(c: DbCmd, out: &Output) -> Result<()> {
 }
 
 async fn import(s: &Server, t: &str, rows: Vec<Value>, skip_bad: bool, key: Option<&str>) -> Result<Value> {
-    let (mut saved, mut bad) = (0, 0);
+    let mut saved = 0;
     // All rows are tried before the first is saved: a file is not left half in the table.
-    for check in [true, false] {
+    let passes: &[bool] = if skip_bad { &[false] } else { &[true, false] };
+    for &check in passes {
+        let mut good = true;
         for (k, part) in rows.chunks(500).enumerate() {
             let b = json!({ "rows": part, "skip_bad": skip_bad, "check": check, "key": key });
             let v = s.call("POST", &format!("/admin/import/{t}"), Some(b)).await?;
             saved += v["saved"].as_i64().unwrap_or(0);
-            for e in v["errors"].as_array().into_iter().flatten().filter(|_| check) {
-                bad += 1;
+            for e in v["errors"].as_array().into_iter().flatten() {
+                good = false;
                 let row = k as i64 * 500 + e["row"].as_i64().unwrap_or(0);
                 eprintln!("row {row}: {} {}", e["message"].as_str().unwrap_or(""), e["fields"]);
             }
+            // The try does not see a value that repeats in another part of the file.
+            ensure!(check || skip_bad || good, "{t}: only the first {saved} of {} rows are saved", rows.len());
         }
-        ensure!(skip_bad || bad == 0, "{t}: nothing is saved, {bad} bad rows");
+        ensure!(!check || good, "{t}: nothing is saved");
     }
     eprintln!("{t}: {saved} rows");
-    Ok(json!({ "table": t, "saved": saved, "bad": bad }))
+    Ok(json!({ "table": t, "saved": saved, "bad": rows.len() as i64 - saved }))
 }
 
 fn generate(what: &str, out: Option<PathBuf>, check: bool, schema: &Path) -> Result<()> {

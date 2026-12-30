@@ -475,6 +475,7 @@ screens.data = async ([t, id], q) => {
                         const r = await post(`/admin/import/${enc(t)}`, { rows: rows.slice(k, k + 500), key: v.key, ...o });
                         saved += r.saved;
                         errors.push(...r.errors.map((e) => [k + e.row, why(e)]));
+                        if (errors.length && !o.check && !o.skip_bad) break;
                     }
                     return { saved, errors };
                 };
@@ -484,7 +485,7 @@ screens.data = async ([t, id], q) => {
                     if (errors.length) throw { message: 'Nothing is saved', fields: Object.fromEntries(errors.slice(0, 5).map(([k, w]) => [`Row ${k}:`, w])) };
                 }
                 const { saved, errors } = await run({ skip_bad: v.skip });
-                if (errors.length) show(`${num(saved)} saved, ${num(errors.length)} skipped`, grid([{ h: 'Row', m: 's', v: (e) => num(e[0]) }, { h: 'Error', m: 't', v: (e) => e[1] }], errors.slice(0, 100)));
+                if (errors.length) show(`${num(saved)} saved, ${num(rows.length - saved)} not`, grid([{ h: 'Row', m: 's', v: (e) => num(e[0]) }, { h: 'Error', m: 't', v: (e) => e[1] }], errors.slice(0, 100)));
                 else toast(`${num(saved)} saved`);
                 return true;
             });
