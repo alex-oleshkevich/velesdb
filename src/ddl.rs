@@ -669,7 +669,7 @@ create or replace function velesdb.times(a float8, b float8) returns float8 lang
     when abs(b) * 1e160 <= 2.4703282292062327e-164 / abs(a) then 0 else a * b end $f$;
 create or replace function velesdb.over(a float8, b float8) returns float8 language sql immutable strict parallel safe
   as $f$ select case when a = 0 then 0
-    when abs(b) < 1 then case when abs(a) >= 1.7976931348623157e308 * abs(b) then sign(a) * sign(b) * 1.7976931348623157e308 else a / b end
+    when abs(b) < 1 then case when abs(a) > 1.7976931348623157e308 * abs(b) then sign(a) * sign(b) * 1.7976931348623157e308 else a / b end
     when abs(a) >= 1 then a / b
     when abs(a) * 1e160 <= 2.4703282292062327e-164 * abs(b) then 0 else a / b end $f$;
 create or replace function velesdb.auth(name text) returns text language plpgsql stable set search_path = pg_catalog, pg_temp as $f$

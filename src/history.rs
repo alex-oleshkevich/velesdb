@@ -238,26 +238,18 @@ pub async fn sweep(app: &App) -> Result<()> {
         );
         app.db.admin(&rest, &[tn.clone().into()]).await?;
         // A row made again with the id of a deleted one does not name the files of that one.
-        let names: Vec<String> = t
-            .fields
-            .iter()
-            .filter(|(_, f)| f.kind == Kind::Files)
-            .map(|(n, _)| match app.db.dialect() {
-                Dialect::Postgres => format!("_files.field = '{n}' and jsonb_exists(t.{}, _files.id)", ident(n)),
-                Dialect::Sqlite => {
-                    format!("_files.field = '{n}' and _files.id in (select value from json_each(t.{}))", ident(n))
-                }
-            })
-            .collect();
-        if !names.is_empty() {
+        for (n, _) in t.fields.iter().filter(|(_, f)| f.kind == Kind::Files) {
+            let named = match app.db.dialect() {
+                Dialect::Postgres => format!("jsonb_exists(t.{}, _files.id)", ident(n)),
+                Dialect::Sqlite => format!("_files.id in (select value from json_each(t.{}))", ident(n)),
+            };
             let sql = format!(
-                "update _files set table_name = null, record_id = null, field = null, created_at = 0 where table_name = $1
-                 and not exists (select 1 from {} t where t.\"id\" = _files.record_id and ({}))
+                "update _files set table_name = null, record_id = null, field = null, created_at = 0 where table_name = $1 and field = $2
+                 and not exists (select 1 from {} t where t.\"id\" = _files.record_id and {named})
                  and not exists (select 1 from _history h where h.table_name = $1 and h.record_id = _files.record_id and h.action = 'delete')",
-                ident(tn),
-                names.join(" or ")
+                ident(tn)
             );
-            app.db.admin(&sql, &[tn.clone().into()]).await?;
+            app.db.admin(&sql, &[tn.clone().into(), n.clone().into()]).await?;
         }
     }
     Ok(())
