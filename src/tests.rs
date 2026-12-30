@@ -2285,6 +2285,8 @@ both!(personal_fields_need_the_right, s, {
     users.rules.read = Some("record.id == auth.id".into());
     users.options.search = vec!["name".into()];
     users.fields.insert("phone".into(), Field { personal: true, unique: true, ..Field::of(Kind::Text) });
+    let login = json!({ "type": "text", "computed": "lower(record.email)", "unique": true, "personal": true });
+    users.fields.insert("login".into(), serde_json::from_value(login).unwrap());
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n.clone() }))).await;
     let (zoe, _) = s.person("zoe", "dispatcher", "red").await;
     let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "assignee": zoe }))).await;
@@ -2359,6 +2361,9 @@ both!(personal_fields_need_the_right, s, {
         let (st, v) = call("POST", "/api/batch", b).await;
         assert_eq!(st, 422, "{phone}: {v}");
         assert_eq!(serde_json::from_str::<Value>(&v).unwrap()["error"]["fields"]["phone"], crate::records::CLOSED);
+        let b = json!({ "table": "customers", "id": id, "do": "update", "next": { "phone": phone } });
+        let (st, v) = call("POST", "/admin/rules/explain", b).await;
+        assert!(st == 422 && v.contains(crate::records::CLOSED), "{phone}: {st} {v}");
         let b = json!({ "rows": [{ "name": "guess", "phone": phone }], "check": true });
         let (st, v) = call("POST", "/admin/import/customers", b).await;
         assert!(st == 422 && v.contains("phone") && !v.contains("taken"), "{phone}: {st} {v}");
@@ -2374,6 +2379,12 @@ both!(personal_fields_need_the_right, s, {
         let (st, v) = call("POST", "/admin/rules/test", given(t, known)).await;
         assert!(st >= 400 && !v.contains("taken"), "{st} {v}");
         assert_eq!((st, v), call("POST", "/admin/rules/test", given(t, new)).await);
+    }
+    for email in ["zoe@x.de", "g@x.de"] {
+        let b = json!([{ "do": "create", "table": "users", "row": { "email": email } },
+            { "do": "delete", "table": "customers" }]);
+        let (st, v) = call("POST", "/api/batch", b).await;
+        assert!(st == 422 && v.contains(crate::records::CLOSED), "{email}: {st} {v}");
     }
     for phone in ["123", "456"] {
         let mut usual = (*s.app.schema()).clone();
