@@ -288,7 +288,7 @@ const typedCell = (f, s, comma, sheet) => {
     if (sheet && t === 'decimal' && Math.abs(Number(s) - Number(Number(s).toFixed(f.scale ?? 2))) < 1e-9) return Number(s).toFixed(f.scale ?? 2);
     if (RIGHT.includes(t)) {
         const n = comma && /^-?[\d. ]*,\d+$/.test(s) ? s.replace(/[. ]/g, '').replace(',', '.') : s;
-        if (t === 'int' && /^-?\d+$/.test(n) && !Number.isSafeInteger(Number(n))) return new Exact(n);
+        if (t === 'int' && /^-?(0|[1-9]\d*)$/.test(n) && !Number.isSafeInteger(Number(n))) return new Exact(n);
         return t !== 'decimal' && n.trim() && !Number.isNaN(Number(n)) && (t === 'float' || Number.isSafeInteger(Number(n)) || !Number.isInteger(Number(n))) ? Number(n) : n;
     }
     if (t === 'bool') return { true: true, false: false }[s.toLowerCase()] ?? s;

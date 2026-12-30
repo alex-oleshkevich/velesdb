@@ -560,26 +560,40 @@ pub async fn use_link(app: &App, p: Proof<'_>, c: &Client) -> Result<Entry> {
             add_user(app, Row::from_iter([("email".to_string(), email.clone().into())]), None, false).await?
         }
     };
-    prove_email(app, &id).await?;
+    prove_email(app, &id, &email).await?;
     enter(app, &id, c, "link", false).await
 }
 
 /// The first proof of an address drops every way in made before it: somebody else could have signed up with it.
 /// A second factor needs a proven address, see `may_harden`, and goes when the address changes. So whoever has one is the
 /// real person already.
-pub async fn prove_email(app: &App, id: &str) -> Result<()> {
+pub async fn prove_email(app: &App, id: &str, email: &str) -> Result<()> {
     if is_verified(app, id).await? {
         return Ok(());
     }
     let acc = account(app, id).await?.ok_or_else(wrong)?;
-    if factors(app, id, &acc).await?.is_empty() {
-        return drop_ways_in(app, id).await;
-    }
+    let bare = factors(app, id, &acc).await?.is_empty();
     let mut tx = app.db.write(Who::Admin).await?;
+    if !hold(&mut tx, id, email).await? {
+        return Err(expired());
+    }
     verified(app, &mut tx, id).await?;
+    if bare {
+        drop_ways_in_tx(&mut tx, id).await?;
+    }
     tx.commit().await?;
     app.written.notify_waiters();
+    if bare {
+        app.rights.send_replace(());
+    }
     Ok(())
+}
+
+/// Whether the address is still theirs. The row stays locked, or another address could slip under the proof.
+async fn hold(tx: &mut crate::db::Tx, id: &str, email: &str) -> Result<bool> {
+    let lock = if tx.dialect() == crate::sql::Dialect::Postgres { " for update" } else { "" };
+    let sql = format!("select 1 from \"users\" where \"id\" = $1 and \"email\" = $2{lock}");
+    Ok(!tx.query(&sql, &[id.into(), email.into()]).await?.is_empty())
 }
 
 async fn verified(app: &App, tx: &mut crate::db::Tx, id: &str) -> Result<()> {
@@ -651,10 +665,7 @@ pub async fn use_verify(app: &App, p: Proof<'_>, me: Option<&str>, password: Str
     let code = take(app, "verify", p, c).await?;
     let (Some(id), Some(email)) = (code.user, code.email) else { return Err(wrong()) };
     let mut tx = app.db.write(Who::Admin).await?;
-    // The row is held, or another address could slip under the proof.
-    let lock = if tx.dialect() == crate::sql::Dialect::Postgres { " for update" } else { "" };
-    let same = format!("select 1 from \"users\" where \"id\" = $1 and \"email\" = $2{lock}");
-    if !tx.query(&same, &[id.clone().into(), email.into()]).await?.is_empty() {
+    if hold(&mut tx, &id, &email).await? {
         verified(app, &mut tx, &id).await?;
         tx.commit().await?;
         app.written.notify_waiters();
@@ -683,10 +694,11 @@ pub async fn reset(app: &App, p: Proof<'_>, password: String, c: &Client) -> Res
     let code = take(app, "reset", p, c).await?;
     let id = code.user.ok_or_else(wrong)?;
     // The letter proves the address it went to, and the account may have another one since.
-    if code.email.is_none() || user_by_email(app, code.email.as_deref().unwrap_or("")).await?.as_ref() != Some(&id) {
+    let email = code.email.ok_or_else(expired)?;
+    if user_by_email(app, &email).await?.as_ref() != Some(&id) {
         return Err(expired());
     }
-    prove_email(app, &id).await?;
+    prove_email(app, &id, &email).await?;
     set_password(app, &id, password, None).await?;
     enter(app, &id, c, "reset", false).await
 }
@@ -818,7 +830,7 @@ pub async fn use_identity(app: &App, provider: &str, who: Identity) -> Result<St
     };
     let id = match known {
         Some(id) => {
-            prove_email(app, &id).await?;
+            prove_email(app, &id, email.as_deref().unwrap_or("")).await?;
             id
         }
         None => {

@@ -90,7 +90,9 @@ impl Leaving {
             if pg { "select jsonb_array_elements_text($2::text::jsonb)" } else { "select value from json_each($2)" };
         // The last events stay for a minute: listeners must learn that the rows are gone, and that needs the rules.
         let mut last: Vec<i64> = Vec::new();
-        for (table, list) in in_trash(tx, schema, now).await? {
+        let trash = in_trash(tx, schema, now).await?;
+        let records: Vec<String> = trash.values().flatten().cloned().collect();
+        for (table, list) in trash {
             let p = [table.into(), json!(list).to_string().into()];
             let find =
                 format!("select seq from _events where table_name = $1 and action = 'delete' and record_id in ({ids})");
@@ -143,23 +145,31 @@ impl Leaving {
         tx.query("delete from _idempotency where key like $1 || ':%'", &[id.into()]).await?;
         let now = "select seq from _events where seq > $1 and action = 'delete'";
         last.extend(tx.query(now, &[since.into()]).await?.iter().map(|r| r[0].int()));
-        jobs::add_in(tx, "forget", &json!({ "events": last }), 60_000, None).await
+        jobs::add_in(tx, "forget", &json!({ "events": last, "records": records }), 60_000, None).await
     }
 }
 
 pub async fn forget_events(tx: &mut Tx, p: &Json) -> Result<()> {
     let pg = tx.dialect() == Dialect::Postgres;
     let find = if pg { "strpos" } else { "instr" };
+    let mut records: BTreeSet<String> =
+        p["records"].as_array().into_iter().flatten().filter_map(|r| r.as_str().map(str::to_string)).collect();
     for seq in p["events"].as_array().into_iter().flatten().filter_map(Json::as_i64) {
-        tx.query(
-            &format!(
-                "delete from _jobs where kind in ('function', 'webhook') and status in ('done', 'failed')
-                 and exists (select 1 from _events e where e.seq = $1 and {find}(payload, e.record_id) > 0)"
-            ),
-            &[seq.into()],
-        )
-        .await?;
-        tx.query("update _events set body = '{}', before = null where seq = $1", &[seq.into()]).await?;
+        let sql = "update _events set body = '{}', before = null where seq = $1 returning record_id";
+        records.extend(tx.query(sql, &[seq.into()]).await?.iter().map(|r| r[0].text()));
+    }
+    let mut left = Vec::new();
+    for id in records {
+        let about = format!("kind in ('function', 'webhook') and {find}(payload, $1) > 0");
+        let done = format!("delete from _jobs where {about} and status in ('done', 'failed')");
+        tx.query(&done, &[id.clone().into()]).await?;
+        if !tx.query(&format!("select 1 from _jobs where {about} limit 1"), &[id.clone().into()]).await?.is_empty() {
+            left.push(id);
+        }
+    }
+    // A webhook that does not answer is tried for hours.
+    if !left.is_empty() {
+        jobs::add_in(tx, "forget", &json!({ "records": left }), 3_600_000, None).await?;
     }
     Ok(())
 }

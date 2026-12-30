@@ -2063,7 +2063,9 @@ both!(sign_up_hides_an_address_that_the_schema_looks_at, s, {
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
     let set = "update \"users\" set \"seen\" = null";
     s.app.db.admin(set, &[]).await.unwrap();
-    crate::auth::prove_email(&s.app, &ann).await.unwrap();
+    assert!(crate::auth::prove_email(&s.app, &ann, "ann@x.de").await.is_err(), "the address has changed since");
+    assert_eq!(s.ok("GET", &format!("/api/users/{ann}"), As::Admin, None).await["verified"], false);
+    crate::auth::prove_email(&s.app, &ann, &format!("a{long}")).await.unwrap();
     let v = s.ok("GET", &format!("/api/users/{ann}"), As::Admin, None).await;
     assert!(v["verified"] == true && v["seen"].is_string(), "{v}");
 });
@@ -2625,7 +2627,8 @@ both!(search_by_words_keeps_to_the_rules, s, {
     assert_eq!(s.get("visits", &[("search", &many)], As::Admin).await.0, 400, "no word is left out in silence");
     let mut n = (*s.app.schema()).clone();
     n.tables.get_mut("visits").unwrap().fields.insert("rowid".into(), toml::from_str("type = 'text'").unwrap());
-    assert_eq!(s.send("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await.0, 422);
+    let (st, v) = s.send("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    assert!(st == 422 && v.to_string().contains("named rowid"), "{st} {v}");
     s.ok("PATCH", &format!("/api/visits/{hers}"), As::Admin, Some(json!({ "title": "Filter" }))).await;
     assert_eq!((found("масла", As::Admin).await, found("filt", As::Admin).await), (0, 1), "the index follows");
     s.ok("DELETE", &format!("/api/visits/{hers}"), As::Admin, None).await;
@@ -2791,6 +2794,17 @@ both!(a_person_leaves_no_versions_and_old_rows_expire, s, {
     assert_eq!(s.titles("id != null", As::Admin).await, ["held", "open"], "what is in use stays");
     let l = s.ok("GET", "/admin/history?table=visits&trash=true", As::Admin, None).await;
     assert_eq!((&l["data"][0]["was"]["title"], &l["data"][0]["who"]), (&json!("old"), &json!("expiry")));
+    let old = l["data"][0]["record"].as_str().unwrap().to_string();
+    let far = 9_000_000_000_000i64;
+    for sql in [
+        format!("delete from _events where record_id = '{old}'"),
+        format!(
+            "insert into _jobs (kind, payload, run_at, status, created_at)
+             values ('webhook', '{old}', {far}, 'failed', {far}), ('webhook', '{old}', {far}, 'ready', {far})"
+        ),
+    ] {
+        s.app.db.admin(&sql, &[]).await.unwrap();
+    }
 
     s.ok("DELETE", &format!("/api/photos/{}", photo["id"].as_str().unwrap()), As::Admin, None).await;
     let mut n = (*s.app.schema()).clone();
@@ -2817,6 +2831,18 @@ both!(a_person_leaves_no_versions_and_old_rows_expire, s, {
     assert_eq!(s.count("select count(*) from _history where table_name = 'photos'").await, 0, "nor what hung on it");
     assert_eq!(s.count(&format!("select count(*) from _history where body like '%{anna}%'")).await, 0);
     assert_eq!(s.count("select count(*) from _history where table_name = 'customers'").await, 2, "the rest stays");
+
+    let forget = async || {
+        let sql = "select payload from _jobs where kind = 'forget' order by id desc limit 1";
+        let p = s.app.db.admin_read(sql, &[]).await.unwrap()[0][0].text();
+        let mut tx = s.app.db.write(crate::db::Who::Admin).await.unwrap();
+        crate::privacy::forget_events(&mut tx, &serde_json::from_str(&p).unwrap()).await.unwrap();
+        tx.commit().await.unwrap();
+        s.count(&format!("select count(*) from _jobs where payload = '{old}'")).await
+    };
+    assert_eq!(forget().await, 1, "a failed job goes without its event, one that is still tried stays");
+    s.app.db.admin(&format!("update _jobs set status = 'failed' where payload = '{old}'"), &[]).await.unwrap();
+    assert_eq!(forget().await, 0);
 });
 
 both!(fields_check_and_fill_themselves, s, {

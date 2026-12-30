@@ -65,6 +65,7 @@ for (const [name, file, type, want] of [
     ['a text of digits', json('"12"'), 'text', '["12"]'],
     ['a long whole number in CSV', csv('v\n9007199254740993'), 'int', '[9007199254740993]'],
     ['an ordinary one in CSV', csv('v\n12'), 'int', '[12]'],
+    ['a long one with zeros in front', csv('v\n0009007199254740993'), 'int', '["0009007199254740993"]'],
     ['a date of 1900', xlsx('', num(45000)), 'date', '["2023-03-15"]'],
     ['a date of 1904', xlsx(d1904, num(43538)), 'date', '["2023-03-15"]'],
     ['a time of 1904', xlsx(d1904, num(0.75)), 'time', '["18:00:00"]'],
