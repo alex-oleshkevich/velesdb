@@ -851,12 +851,17 @@ impl<'a> Scope<'a> {
         row.insert("created_at".into(), now.clone().into());
         row.insert("updated_at".into(), now.clone().into());
         if self.veil || self.person.is_some() {
-            // Nothing equals an empty value. The address of a new account is what a developer adds people by.
-            let asked = |k: &BTreeSet<String>| {
-                k.iter().all(|n| row.get(n).is_some_and(|v| !v.is_null()))
-                    && !(table == USERS && k.iter().eq(["email"]))
+            let whole: Row =
+                t.all_fields().map(|(n, _)| (n.clone(), row.get(&n).cloned().unwrap_or_default())).collect();
+            // Nothing equals an empty value, and only a computed `bool` has one while its sources are empty.
+            let set = |n: &&String| {
+                t.fields.get(*n).is_some_and(|f| f.computed.is_some() && f.kind == Kind::Bool)
+                    || t.field_sources(n).iter().all(|n| whole.get(n).is_some_and(|v| !v.is_null()))
             };
-            self.may_ask(tx, table, &row, &row, t.unique_sources().filter(asked), true).await?;
+            // The address of a new account is what a developer adds people by.
+            let asked = |k: &Vec<&String>| k.iter().all(set) && !(table == USERS && *k == ["email"]);
+            let keys = t.unique_keys().filter(asked).map(|k| t.key_sources(&k));
+            self.may_ask(tx, table, &whole, &whole, keys, true).await?;
         }
         Self::fill(t, &mut row, true, &now);
         if self.person.is_some() && self.db.dialect() == Dialect::Sqlite {

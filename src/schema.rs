@@ -274,10 +274,15 @@ impl Table {
             None => [name.to_string()].into(),
         }
     }
+    pub fn unique_keys(&self) -> impl Iterator<Item = Vec<&String>> {
+        let single = self.fields.iter().filter(|(_, f)| f.unique).map(|(n, _)| vec![n]);
+        single.chain(self.indexes.iter().filter(|i| i.unique).map(|i| i.fields.iter().collect()))
+    }
+    pub fn key_sources(&self, key: &[&String]) -> BTreeSet<String> {
+        key.iter().flat_map(|n| self.field_sources(n)).collect()
+    }
     pub fn unique_sources(&self) -> impl Iterator<Item = BTreeSet<String>> {
-        let single = self.fields.iter().filter(|(_, f)| f.unique).map(|(n, _)| self.field_sources(n));
-        let indexes = self.indexes.iter().filter(|i| i.unique);
-        single.chain(indexes.map(|i| i.fields.iter().flat_map(|n| self.field_sources(n)).collect()))
+        self.unique_keys().map(|k| self.key_sources(&k))
     }
     pub fn all_fields(&self) -> impl Iterator<Item = (String, Field)> + '_ {
         SYSTEM_FIELDS

@@ -2212,6 +2212,15 @@ both!(unique_keys_respect_field_access, s, {
     s.ok("PATCH", &at, user, Some(json!({"hours": 3}))).await;
     let (_, dispatcher) = s.person("boss", "dispatcher", "red").await;
     s.ok("PATCH", &at, As::Token(&dispatcher), Some(json!({"title": "free"}))).await;
+    let mut empty = (*s.app.schema()).clone();
+    let t = empty.tables.get_mut("visits").unwrap();
+    t.fields["done"].default = None;
+    t.indexes.clear();
+    let none = json!({ "type": "bool", "computed": "record.done == null", "read": "auth.role == 'dispatcher'" });
+    t.fields.insert("none".into(), serde_json::from_value(none).unwrap());
+    t.indexes.push(crate::schema::Index { fields: vec!["title".into(), "none".into()], unique: true });
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": empty }))).await;
+    assert_eq!(s.send("POST", "/api/visits", user, add("empty")).await.0, 403, "an empty value can be a part of a key");
     // An existing project may predate the schema check.
     s.app.set_schema(n);
     let r = s.send("PATCH", &at, user, Some(json!({"title": "taken"}))).await;
