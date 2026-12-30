@@ -283,6 +283,7 @@ export function ask(title, fields, ok, send, o = {}) {
                 d.close();
             } catch (x) {
                 complain(e.target, x);
+                if (!d.isConnected) toast(x.message || 'Not saved', true);
             }
             b.disabled = false;
         });
