@@ -208,7 +208,14 @@ async fn new_user(
     let mut tx = app.db.write(Who::Admin).await?;
     let scope = Scope { schema: &schema, db: &app.db, person: None, staff: false, me: None, veil: false, can: None };
     let row = scope.create_in(&mut tx, USERS, &fields).await.map_err(|mut e| {
-        e.fields.retain(|n, _| trusted || !hidden(n));
+        if !keep
+            && e.code == "taken"
+            && e.fields.keys().any(|n| schema.tables[USERS].field_sources(n).contains("email"))
+        {
+            e.fields.clear();
+        } else {
+            e.fields.retain(|n, _| trusted || !hidden(n));
+        }
         e
     })?;
     let id = row["id"].as_str().unwrap_or_default().to_string();
@@ -238,15 +245,16 @@ pub async fn sign_up(app: &Arc<App>, mut fields: Row, c: &Client) -> Result<Entr
         // The database names one taken field of several, and a computed one may stand for the address.
         Err(e) if quiet && e.code == "taken" => {
             let known = user_by_email(app, &email).await?;
-            if known.is_none() {
-                return Err(e);
-            }
-            // Whatever else is taken is said as it would be to a new address.
+            // Even a new address may collide on a computed key such as length(record.email).
             // The address is a new one at random: one that can be guessed could be taken before.
             let host = email.split_once('@').map_or("", |(_, h)| h);
             like.insert("email".into(), format!("{}@{host}", uuid::Uuid::new_v4().simple()).into());
-            new_user(app, like, None, false, false).await?;
-            if app.limit(format!("letter {email}"), 15.0, 3_600_000.0).is_ok() {
+            if let Err(e) = new_user(app, like, None, false, false).await
+                && (e.code != "taken" || !e.fields.is_empty())
+            {
+                return Err(e);
+            }
+            if known.is_some() && app.limit(format!("letter {email}"), 15.0, 3_600_000.0).is_ok() {
                 later(app, "reset", known, email, 30 * MINUTE);
             }
             return Err(sent());
