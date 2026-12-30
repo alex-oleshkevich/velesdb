@@ -1,7 +1,7 @@
 use crate::db::{Tx, Who};
 use crate::error::{Error, Result};
 use crate::expr::{self, Expr, Op};
-use crate::records::{CLOSED, ListQuery, Scope};
+use crate::records::{ListQuery, Scope};
 use crate::schema::{Action, Field, Schema, USERS};
 use crate::sql::{Auth, AuthSrc, Base, Compiler, Dialect, Env, Params};
 use crate::value::Row;
@@ -360,10 +360,6 @@ pub async fn run_tests(scope: &Scope<'_>, suite: &Suite) -> Result<Vec<Json>> {
     let mut tx = scope.db.write(Who::Admin).await?;
     let admin = Scope { person: None, ..*scope };
     for g in &suite.given {
-        // It leaves no trace, so here an address would be a free guess.
-        if scope.veil && g.table == USERS && g.row.get("email").is_some_and(|v| !v.is_null()) {
-            return Err(Error::field("email", CLOSED));
-        }
         admin.create_in(&mut tx, &g.table, &g.row).await.map_err(|e| Error::bad(format!("given {}: {e}", g.table)))?;
     }
     let mut out = Vec::new();

@@ -810,9 +810,7 @@ impl<'a> Scope<'a> {
             t.fields.get(*n).is_some_and(|f| f.computed.is_some() && f.kind == Kind::Bool)
                 || t.field_sources(n).iter().all(|n| whole.get(n).is_some_and(|v| !v.is_null()))
         };
-        // The address of a new account is what a developer adds people by.
-        let asked = |k: &Vec<&String>| k.iter().all(set) && !(table == USERS && *k == ["email"]);
-        let keys = t.unique_keys().filter(asked).map(|k| t.key_sources(&k));
+        let keys = t.unique_keys().filter(|k| k.iter().all(set)).map(|k| t.key_sources(&k));
         self.may_ask(tx, table, &whole, &whole, keys, true).await
     }
 
