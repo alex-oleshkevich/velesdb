@@ -392,7 +392,7 @@ impl<'a> Compiler<'a, '_> {
     /// Finds the field a path leads to: its columns, its definition and what is left of the path.
     fn resolve<'q>(&mut self, p: &'q [String], env: &Env<'a>) -> Res<(Vec<String>, Field, &'q [String])> {
         let (mut base, mut rest) = match p[0].as_str() {
-            "auth" => return self.auth_path(p, env.filter && !self.bypass),
+            "auth" => return self.auth_path(p, env.filter),
             "record" if env.record.is_some() => (env.record.clone().expect("checked"), &p[1..]),
             "next" if env.next.is_some() => (env.next.clone().expect("checked"), &p[1..]),
             "next" if !env.filter => return Err("next exists only in the update rule".into()),
@@ -495,8 +495,11 @@ impl<'a> Compiler<'a, '_> {
             .tables
             .get(USERS)
             .and_then(|t| t.field(name))
-            .filter(|f| !(asked && (f.hidden || f.read.is_some() || self.veil && f.personal)));
+            .filter(|f| !(asked && !self.bypass && (f.hidden || f.read.is_some() || self.veil && f.personal)));
         let f = f.ok_or_else(|| format!("no field users.{name}"))?;
+        if asked && self.veil && f.personal {
+            return Err(format!("auth.{name} {}", crate::records::CLOSED));
+        }
         let t = ty(&f);
         if t == Ty::Point {
             return Err("a point of the person cannot be used in rules".into());

@@ -2380,7 +2380,13 @@ both!(personal_fields_need_the_right, s, {
     let mut rule = (*s.app.schema()).clone();
     rule.tables.get_mut("customers").unwrap().rules.update =
         Some("auth.role == 'boss' && (next.phone == record.phone || next.name == record.phone)".into());
+    rule.tables.get_mut("visits").unwrap().rules.update = Some("next.title == auth.email".into());
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": rule, "reason": "test" }))).await;
+    for title in ["zoe@x.de", "g@x.de"] {
+        let b = json!({ "table": "visits", "id": visit, "do": "update", "user": zoe, "next": { "title": title } });
+        let (st, v) = call("POST", "/admin/rules/explain", b).await;
+        assert!(st == 422 && v.contains(crate::records::CLOSED), "{title}: {st} {v}");
+    }
     let mut b = json!({ "table": "customers", "id": id, "do": "update" });
     assert_eq!(call("POST", "/admin/rules/explain", b.clone()).await.0, 200);
     for next in [json!({ "phone": "123" }), json!({ "phone": "456" }), json!({ "name": "123" })] {
