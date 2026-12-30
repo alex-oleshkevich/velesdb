@@ -235,7 +235,7 @@ pub fn parse(body: &str) -> Option<Row> {
     let value = |raw: &str| {
         let v: Json = serde_json::from_str(raw).ok()?;
         let long = raw.bytes().filter(u8::is_ascii_digit).count() > 15;
-        Some(if long && v.is_f64() && v.to_string() != raw { raw.into() } else { v })
+        Some(if long && v.is_f64() && v.to_string().as_str() != raw { raw.into() } else { v })
     };
     all.into_iter().map(|(k, v)| Some((k, value(v.get())?))).collect()
 }

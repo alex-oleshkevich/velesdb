@@ -389,6 +389,8 @@ pub fn turn(to: &Field, old: &Json) -> Result<Vec<Val>, String> {
     }
     let text = || match old {
         Json::String(s) => s.clone(),
+        // As Postgres writes it: 2 and not 2.0.
+        Json::Number(n) if n.is_f64() => n.as_f64().unwrap_or_default().to_string(),
         other => other.to_string(),
     };
     let bad = |_| format!("cannot turn {} into {:?}", text(), to.kind).to_lowercase();

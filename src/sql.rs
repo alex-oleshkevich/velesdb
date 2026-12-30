@@ -863,11 +863,14 @@ fn of_its_row(s: &Schema, table: &str, name: &str, field: &Field, src: &str) -> 
     if let Some(bad) = bad {
         return Err(bad);
     }
-    let reads = e.reads();
-    let find = |hidden: bool| {
-        let own = &s.tables[table].fields;
-        reads.iter().find(|n| own.get(*n).is_some_and(|f| f.auto.is_none() && f.hidden == hidden))
+    let own = &s.tables[table].fields;
+    let source = |n: String| match own.get(&n).and_then(|f| f.computed.as_deref()) {
+        Some(src) => expr::parse(src).map(|e| e.reads()).unwrap_or_default(),
+        None => [n].into(),
     };
+    let reads: std::collections::BTreeSet<String> = e.reads().into_iter().flat_map(source).collect();
+    let find =
+        |hidden: bool| reads.iter().find(|n| own.get(*n).is_some_and(|f| f.auto.is_none() && f.hidden == hidden));
     if let (false, Some(shut), Some(open)) = (computed, find(true), find(false)) {
         return Err(format!("{shut} is hidden, and whoever changes {open} would learn it from the answers"));
     }

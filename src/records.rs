@@ -14,7 +14,6 @@ type Columns = Vec<(String, Field)>;
 
 pub const CLOSED: &str = "is personal data, and your account in the studio may not see it";
 pub const GRANTS: &str = "opens data in the app, and your account in the studio may not see personal data";
-pub const FAILED: &str = "does not pass its check";
 pub const MAX_LIMIT: usize = 1000;
 const MAX_CHILDREN: usize = 100;
 
@@ -800,7 +799,8 @@ impl<'a> Scope<'a> {
         let said = tx.query(&sql.map_err(Error::internal)?, &params).await?.swap_remove(0);
         // The text of the check may name fields the caller does not know.
         let failed = list.iter().zip(said).filter(|(_, ok)| !ok.truthy());
-        let errors: IndexMap<String, String> = failed.map(|((n, _), _)| ((*n).clone(), FAILED.into())).collect();
+        let errors: IndexMap<String, String> =
+            failed.map(|((n, _), _)| ((*n).clone(), "does not pass its check".into())).collect();
         if errors.is_empty() { Ok(()) } else { Err(self.known(t, Error::invalid(errors))) }
     }
 

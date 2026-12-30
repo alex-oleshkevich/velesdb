@@ -158,7 +158,13 @@ pub async fn add_user(app: &App, fields: Row, password: Option<String>, trusted:
 }
 
 async fn new_user(app: &App, mut fields: Row, password: Option<String>, trusted: bool, keep: bool) -> Result<String> {
-    let schema = app.schema();
+    let mut schema = (*app.schema()).clone();
+    if !keep {
+        // This one has a made-up address. The checks have passed with the real one and may look at it.
+        let fields = &mut schema.tables.get_mut(USERS).expect("always there").fields;
+        fields.values_mut().for_each(|f| f.check = None);
+        fields["email"] = fields["email"].loose();
+    }
     let hidden = |n: &String| schema.tables[USERS].field(n).is_none_or(|f| f.hidden);
     if !trusted {
         for f in schema.trusted_user_fields().iter().filter(|f| *f != "email") {
@@ -222,16 +228,11 @@ pub async fn sign_up(app: &Arc<App>, mut fields: Row, c: &Client) -> Result<Entr
             if known.is_none() {
                 return Err(e);
             }
-            // Whatever else is taken is said as it would be to a new address. The checks have passed already, with
-            // the real address, and may look at it.
+            // Whatever else is taken is said as it would be to a new address.
             // The address is a new one at random: one that can be guessed could be taken before.
             let host = email.split_once('@').map_or("", |(_, h)| h);
             like.insert("email".into(), format!("{}@{host}", uuid::Uuid::new_v4().simple()).into());
-            if let Err(e) = new_user(app, like, None, false, false).await
-                && !(e.code == "invalid" && e.fields.iter().all(|(n, p)| n == "email" || p == crate::records::FAILED))
-            {
-                return Err(e);
-            }
+            new_user(app, like, None, false, false).await?;
             if app.limit(format!("letter {email}"), 15.0, 3_600_000.0).is_ok() {
                 later(app, "reset", known, email, 30 * MINUTE);
             }

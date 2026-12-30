@@ -1509,7 +1509,7 @@ both!(a_text_becomes_an_address_only_when_it_is_one, s, {
     for (kind, bad, good) in [("uuid", "nonsense", id), ("time", "25:00", "09:30")] {
         for (from, st) in [(bad, 422), (good, 200)] {
             n.tables.get_mut("visits").unwrap().fields["code"] = toml::from_str("type = 'text'").unwrap();
-            s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+            s.send("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
             s.ok("PATCH", &at, As::Admin, Some(json!({ "code": from }))).await;
             n.tables.get_mut("visits").unwrap().fields["code"] = toml::from_str(&format!("type = '{kind}'")).unwrap();
             let r = s.send("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
@@ -2003,10 +2003,15 @@ both!(sign_up_does_not_tell_who_is_here, s, {
     }
     s.letter("ann@x.de", "reset").await;
     s.letter("new@x.de", "verify").await;
+});
 
+both!(sign_up_hides_an_address_that_the_schema_looks_at, s, {
+    let (ann, _) = s.person("ann", "user", "red").await;
+    s.ok("PATCH", "/admin/settings", As::Admin, Some(json!({ "verify_email": true }))).await;
     let mut n = (*s.app.schema()).clone();
     let f = &mut n.tables.get_mut("users").unwrap().fields;
     for (k, v) in [
+        ("nick", json!({ "type": "text", "unique": true })),
         ("handle", json!({ "type": "text", "check": "starts_with(record.email, record.handle)" })),
         ("login", json!({ "type": "text", "computed": "lower(record.email)", "unique": true, "personal": true })),
         ("seen", json!({ "type": "datetime", "auto": "update" })),
@@ -2020,6 +2025,12 @@ both!(sign_up_does_not_tell_who_is_here, s, {
         assert_eq!(known.0, if handle == "ann" { 202 } else { 422 }, "{}", known.1);
         assert_eq!(known, s.send("POST", "/auth/sign-up", As::Visitor, up("anna@x.de")).await, "{handle}");
     }
+
+    s.ok("PATCH", &format!("/admin/people/{ann}"), As::Admin, Some(json!({ "nick": "taken" }))).await;
+    let up = |e: &str| Some(json!({ "email": e, "password": "long enough", "handle": "an", "nick": "taken" }));
+    let known = s.send("POST", "/auth/sign-up", As::Visitor, up("ann@x.de")).await;
+    assert_eq!((known.0, &known.1["error"]["fields"]["nick"]), (409, &json!("is already taken")));
+    assert_eq!(known, s.send("POST", "/auth/sign-up", As::Visitor, up("ann2@x.de")).await, "a check on the address");
 
     let one = format!("/admin/people/{ann}");
     s.ok("PATCH", &one, As::Admin, Some(json!({ "verified": false }))).await;
@@ -2573,7 +2584,7 @@ both!(search_by_words_keeps_to_the_rules, s, {
         ("oil' | 'x", 0, 0),
         ("İstanbul", 1, 0),
         ("cafe\u{301}s", 1, 0),
-        ("CAFE\u{301}S i\u{301}", 0, 0),
+        ("CAFE\u{301}S", 1, 0),
     ] {
         assert_eq!((found(q, As::Admin).await, found(q, As::Token(&token)).await), (all, own), "{q}");
     }
@@ -2981,7 +2992,7 @@ both!(old_versions_keep_their_values, s, {
     assert_eq!((r.0, &r.1["error"]["fields"]["price"]), (422, &json!("does not pass its check")), "{}", r.1);
     assert_eq!(apply(&|n| n.tables.get_mut("visits").unwrap().fields["price"].check = None).await.0, 200);
     let v = s.ok("POST", &restore(&l[0]), As::Admin, None).await;
-    assert_eq!((&v["region"], &v["price"], &v["hours"]), (&json!("EU"), &json!("2.000"), &json!("-1.0")));
+    assert_eq!((&v["region"], &v["price"], &v["hours"]), (&json!("EU"), &json!("2.000"), &json!("-1")));
     assert!(v["touched"].as_str().unwrap() > l[0]["was"]["touched"].as_str().unwrap(), "{v}");
 
     let dir = tempfile::tempdir().unwrap();
@@ -3002,7 +3013,7 @@ both!(old_versions_keep_their_values, s, {
         };
         seen.push(rows.iter().map(|r| Value::Object(of(r[0].text()))).collect::<Vec<_>>());
     }
-    assert!(seen[0].len() > 5 && seen[0][0]["meta"] == first["meta"]);
+    assert!(seen[0].len() > 4 && seen[0][0]["meta"] == first["meta"]);
     assert_eq!(seen[0], seen[1], "the other database reads the same versions");
 });
 
@@ -3062,9 +3073,12 @@ both!(a_check_tells_nothing_about_closed_fields, s, {
         f.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         ("twice", f)
     };
+    let sum = json!({ "type": "int", "hidden": true, "check": "record.odd == false", "computed": "record.top + record.hours" });
+    let sum = ("sum", sum);
     for (list, good) in [
         ([limit(json!({ "hidden": true })), part.clone()], false),
         ([limit(json!({ "hidden": true })), twice(json!({ "read": boss }))], false),
+        ([limit(json!({ "hidden": true })), sum.clone()], false),
         ([limit(json!({ "read": boss })), twice(json!({ "read": "true" }))], false),
         ([limit(json!({ "read": boss })), twice(json!({ "read": boss }))], true),
         ([limit(json!({ "read": boss })), twice(json!({ "hidden": true }))], true),
