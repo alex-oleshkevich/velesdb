@@ -233,13 +233,13 @@ pub async fn mark(tx: &mut Tx, schema: &crate::schema::Schema) -> std::result::R
 /// A file is open to whoever can read the field that names it, and before that to its owner.
 pub async fn readable(app: &App, id: &str, person: Option<&Auth>, veiled: Option<&str>) -> Result<File> {
     let f = find(app, id).await?;
-    if f.dropped {
-        return Err(Error::not_found());
-    }
     if let Some(me) = veiled
         && (f.personal || f.record.is_none() && f.owner.as_deref() != Some(me))
     {
         return Err(Error::forbidden(format!("this file {}", crate::records::CLOSED)));
+    }
+    if f.dropped {
+        return Err(Error::not_found());
     }
     let Some(me) = person else { return Ok(f) };
     if f.record.is_some() {
