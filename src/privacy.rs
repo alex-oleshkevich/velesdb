@@ -5,7 +5,8 @@ use crate::schema::{Kind, OnDelete, Schema, USERS};
 use crate::sql::{Dialect, ident};
 use crate::value::Val;
 use serde_json::{Value as Json, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::collections::btree_map::{BTreeMap, Entry};
 
 /// A person who is being deleted, as the service tables know them.
 pub struct Leaving {
@@ -46,7 +47,7 @@ async fn in_trash(tx: &mut Tx, schema: &Schema, gone: Vec<Vec<Val>>) -> Result<R
         let mut next = Rows::new();
         for (tn, n, to, _) in links(schema).filter(|l| l.3 == OnDelete::Cascade) {
             let Some(list) = new.get(to) else { continue };
-            if !known.contains_key(&(tn, n)) {
+            if let Entry::Vacant(e) = known.entry((tn, n)) {
                 // As it was deleted last: before that it may have been brought back and given to somebody else.
                 let sql = format!(
                     "select {body} ->> '{n}', h.record_id from _history h where h.table_name = $1 and h.action = 'delete' and {body} ->> '{n}' is not null
@@ -58,7 +59,7 @@ async fn in_trash(tx: &mut Tx, schema: &Schema, gone: Vec<Vec<Val>>) -> Result<R
                 for r in tx.query(&sql, &[tn.into()]).await? {
                     by.entry(r[0].text()).or_default().push(r[1].text());
                 }
-                known.insert((tn, n), by);
+                e.insert(by);
             }
             for id in list.iter().filter_map(|id| known[&(tn, n)].get(id)).flatten() {
                 if seen.entry(tn.clone()).or_default().insert(id.clone()) {

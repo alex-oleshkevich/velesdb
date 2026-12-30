@@ -3082,15 +3082,15 @@ both!(old_versions_keep_their_values, s, {
     let m = crate::crypto::open(&key, &store.get(&manifest).await.unwrap().unwrap()).unwrap();
     let mut m: Value = serde_json::from_slice(&m).unwrap();
     m["parts"] = json!([crate::crypto::sha(&sealed)]);
-    store.put(&part, sealed).await.unwrap();
-    store.put(&manifest, crate::crypto::seal(&key, m.to_string().as_bytes())).await.unwrap();
+    store.put("old/part-00000", sealed).await.unwrap();
+    store.put("old/manifest", crate::crypto::seal(&key, m.to_string().as_bytes())).await.unwrap();
     let (to, data) = match std::env::var("VELESDB_TEST_PG") {
         Ok(u) if s.app.db.dialect() == crate::sql::Dialect::Sqlite => {
             (fresh_database(&u).await, dir.path().join("old"))
         }
         _ => (dir.path().join("old.db").to_str().unwrap().to_string(), dir.path().join("old")),
     };
-    backup::restore(store, &name, &key, &to, &data).await.unwrap();
+    backup::restore(store, "old", &key, &to, &data).await.unwrap();
     let copy = App::open(Config { database: to, data, ..s.app.config.clone() }).await.unwrap();
     let rows = copy.db.admin_read(sql, &[]).await.unwrap();
     let of = |b: String| {
