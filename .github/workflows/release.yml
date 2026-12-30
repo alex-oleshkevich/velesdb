@@ -132,7 +132,8 @@ jobs:
           RELEASES: https://denrei.dev/api/workspaces/alexo/projects/01a2c3d5-4160-73d1-994f-96958292b810/releases
         run: |
           # A release candidate is not a rollout.
-          if [[ -z $DENREI_API_KEY || $GITHUB_REF_NAME == *-* ]]; then exit 0; fi
+          if [[ $GITHUB_REF_NAME == *-* ]]; then exit 0; fi
+          if [[ -z $DENREI_API_KEY ]]; then echo "::warning::DENREI_API_KEY is not set, Denrei was not told about $GITHUB_REF_NAME"; exit 0; fi
           version=${GITHUB_REF_NAME#v}
           auth=(--fail-with-body --silent --show-error --header "Authorization: Bearer $DENREI_API_KEY")
           id=$(curl "${auth[@]}" --get --data-urlencode "version=$version" "$RELEASES" |
