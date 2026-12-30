@@ -369,6 +369,7 @@ both!(values_and_filters, s, {
         (json!({ "title": "x".repeat(41) }), "title"),
         (json!({}), "title"),
         (json!({ "title": "x", "price": "1.005" }), "price"),
+        (json!({ "title": "x", "price": 1234567890123456.78 }), "price"),
         (json!({ "title": "x", "status": "maybe" }), "status"),
         (json!({ "title": "x", "nope": 1 }), "nope"),
         (json!({ "title": "x", "created_at": "2020-01-01" }), "created_at"),

@@ -660,18 +660,23 @@ create or replace function velesdb.whole(v numeric) returns int8 language sql im
 create or replace function velesdb.money(v numeric, most numeric) returns numeric language sql immutable strict parallel safe
   as $f$ select greatest(least(v, most), -most) $f$;
 create or replace function velesdb.plus(a float8, b float8) returns float8 language sql immutable strict parallel safe
-  as $f$ select case when a >= 0 then case when b >= 1.7976931348623157e308 - a then 1.7976931348623157e308 else a + b end
-    when b <= -1.7976931348623157e308 - a then -1.7976931348623157e308 else a + b end $f$;
+  as $f$ select case when abs(a) < 1e290 or abs(b) < 1e290 then a + b
+    when abs(a / 2 + b / 2) > 8.988465674311579e307 then sign(a) * 1.7976931348623157e308 else a + b end $f$;
 create or replace function velesdb.times(a float8, b float8) returns float8 language sql immutable strict parallel safe
   as $f$ select case when a = 0 or b = 0 then 0
-    when abs(a) >= 1 then case when abs(b) >= 1.7976931348623157e308 / abs(a) then sign(a) * sign(b) * 1.7976931348623157e308 else a * b end
-    when abs(b) >= 1 then a * b
-    when abs(b) * 1e160 <= 2.4703282292062327e-164 / abs(a) then 0 else a * b end $f$;
+    when abs(a) >= 1 and abs(b) >= 1 then case when (abs(a) * 7.458340731200207e-155) * (abs(b) * 7.458340731200207e-155) >= 1
+      then sign(a) * sign(b) * 1.7976931348623157e308 else a * b end
+    when abs(a) >= 1 or abs(b) >= 1 then a * b
+    when abs(a) < 1e-162 and abs(b) < 1e-162 then 0
+    when (abs(a) * 1.3407807929942597e154) * (abs(b) * 1.3407807929942597e154) <= 4.440892098500626e-16 then 0 else a * b end $f$;
 create or replace function velesdb.over(a float8, b float8) returns float8 language sql immutable strict parallel safe
   as $f$ select case when a = 0 then 0
-    when abs(b) < 1 then case when abs(a) > 1.7976931348623157e308 * abs(b) then sign(a) * sign(b) * 1.7976931348623157e308 else a / b end
-    when abs(a) >= 1 then a / b
-    when abs(a) * 1e160 <= 2.4703282292062327e-164 * abs(b) then 0 else a / b end $f$;
+    when abs(b) >= 1 then case when abs(a) >= 1 then a / b
+      when (abs(a) * 1.3407807929942597e154) / (abs(b) * 7.458340731200207e-155) <= 4.440892098500626e-16 then 0 else a / b end
+    when abs(a) < 4.440892098500626e-16 then a / b
+    when abs(a) * 7.458340731200207e-155 >= abs(b) * 1.3407807929942597e154 * 4 then sign(a) * sign(b) * 1.7976931348623157e308
+    when (abs(a) * 7.458340731200207e-155) / (abs(b) * 1.3407807929942597e154) >= 1 then sign(a) * sign(b) * 1.7976931348623157e308
+    else a / b end $f$;
 create or replace function velesdb.auth(name text) returns text language plpgsql stable set search_path = pg_catalog, pg_temp as $f$
 declare claims text := current_setting('velesdb.auth', true); begin
   if claims is null or claims = '' then return null; end if;

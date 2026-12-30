@@ -1,7 +1,8 @@
 use crate::expr::{self, Expr, Op};
-use crate::schema::{Action, Field, Kind, Problem, Schema, USERS};
+use crate::schema::{Action, Field, Kind, Problem, Schema, Table, USERS};
 use crate::value::{self, Row, Val, scaled, unscaled};
 use serde_json::Value as Json;
+use std::collections::BTreeSet;
 
 /// The largest decimal a field holds, without its point.
 const MOST: i64 = 999_999_999_999_999_999;
@@ -790,6 +791,9 @@ pub fn rule_problems(s: &Schema) -> Vec<Problem> {
                 }
             }
         }
+        for problem in t.unique_sources().filter_map(|reads| mixed(t, &reads).err()) {
+            out.push(Problem { at: format!("{tn}.unique"), problem });
+        }
         let Some(f) = &t.options.expire else { continue };
         let done = expiry(s, tn, f, false).and_then(|()| {
             // Nobody asks here, so `auth.id == null` would delete every row.
@@ -828,6 +832,17 @@ pub fn expiry(s: &Schema, table: &str, filter: &str, veil: bool) -> Res<()> {
     c.parse_condition(filter, &env).map(drop)
 }
 
+/// A check or a unique key of these fields answers whoever changes one of them about all the others.
+fn mixed(t: &Table, reads: &BTreeSet<String>) -> Res<()> {
+    let find = |hidden: bool| reads.iter().find(|n| t.field(n).is_some_and(|f| f.hidden == hidden));
+    match (find(true), find(false)) {
+        (Some(shut), Some(open)) => {
+            Err(format!("{shut} is hidden, and whoever changes {open} would learn it from the answers"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Checks and computed fields look at their own row only: a link would show what the caller may not read.
 fn of_its_row(s: &Schema, table: &str, name: &str, field: &Field, src: &str) -> Res<()> {
     let e = expr::parse(src).map_err(|e| e.to_string())?;
@@ -864,10 +879,8 @@ fn of_its_row(s: &Schema, table: &str, name: &str, field: &Field, src: &str) -> 
         return Err(bad);
     }
     let t = &s.tables[table];
-    let reads = t.sources(src);
-    let find = |hidden: bool| reads.iter().find(|n| t.field(n).is_some_and(|f| f.hidden == hidden));
-    if let (false, Some(shut), Some(open)) = (computed, find(true), find(false)) {
-        return Err(format!("{shut} is hidden, and whoever changes {open} would learn it from the answers"));
+    if !computed {
+        mixed(t, &t.sources(src))?;
     }
     for dialect in [Dialect::Sqlite, Dialect::Postgres] {
         if computed {

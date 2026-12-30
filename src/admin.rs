@@ -1935,13 +1935,12 @@ async fn import(State(app): St, c: Caller, Path(t): Path<String>, Body2(i): Body
     let who = if t == USERS { careful(&c, "developer")? } else { admin(&c, "developer")? };
     let schema = app.schema();
     let scope = c.scope(&app, &schema);
-    let mut shut = std::collections::BTreeSet::new();
     if let Some(t) = schema.tables.get(&t).filter(|_| c.veiled()) {
         // Every answer about a taken value confirms a guess, and a trial leaves no trace of them.
-        shut = t.unique_sources().flatten().collect();
-        shut.retain(|n| t.fields.get(n).is_some_and(|f| f.personal));
-        if let Some(n) = shut.iter().find(|n| i.rows.iter().any(|r| r.get(*n).is_some_and(|v| !v.is_null()))) {
-            return Err(Error::field(n, crate::records::CLOSED));
+        let shut = |n: &String| t.fields.get(n).is_some_and(|f| f.personal);
+        let given = |n: &String| i.rows.iter().any(|r| r.get(n).is_some_and(|v| !v.is_null()));
+        if let Some(n) = t.unique_sources().flatten().find(|n| shut(n) && given(n)) {
+            return Err(Error::field(&n, crate::records::CLOSED));
         }
     }
     let mut errors = Vec::new();
@@ -1977,15 +1976,7 @@ async fn import(State(app): St, c: Caller, Path(t): Path<String>, Body2(i): Body
                 r.retain(|k, _| !crate::schema::SYSTEM_FIELDS.contains(&k.as_str()));
                 scope.update_in(&mut tx, &t, &id, &r, None).await
             }
-            _ => {
-                let filled = |n: &&String| {
-                    !r.contains_key(*n) && schema.tables[&t].fields[*n].default.as_ref().is_some_and(|v| !v.is_null())
-                };
-                match shut.iter().find(filled) {
-                    Some(n) => Err(Error::field(n, crate::records::CLOSED)),
-                    None => scope.create_in(&mut tx, &t, &r).await,
-                }
-            }
+            _ => scope.create_in(&mut tx, &t, &r).await,
         };
         match done {
             Ok(_) => {

@@ -749,7 +749,8 @@ impl<'a> Scope<'a> {
     }
 
     /// The answer of a check tells about every field it reads, so whoever may not read one of them changes none.
-    /// `same` lets values pass that stay as they are. A closed one never counts as such, or that would tell it.
+    /// A unique key tells as much when the caller guesses the closed value, so it lets nobody send one.
+    /// It lets values pass that stay as they are. A closed one never counts as such, or that would tell it.
     async fn may_ask(
         &self,
         tx: &mut Tx,
@@ -757,7 +758,7 @@ impl<'a> Scope<'a> {
         row: &Row,
         old: &Row,
         checks: impl Iterator<Item = BTreeSet<String>>,
-        same: bool,
+        key: bool,
     ) -> Result<()> {
         let t = self.table(table)?;
         let mut errors = IndexMap::new();
@@ -778,14 +779,15 @@ impl<'a> Scope<'a> {
                 }
             }
             let new = |n: &String| row.get(n) != old.get(n) || closed.iter().any(|c| c.0 == n);
-            if same && !reads.iter().any(|n| row.contains_key(n) && new(n)) {
+            if key && !reads.iter().any(|n| row.contains_key(n) && new(n)) {
                 continue;
             }
-            for (_, veiled) in closed.iter().filter(|c| !row.contains_key(c.0)) {
+            for (shut, veiled) in closed.iter().filter(|c| key || !row.contains_key(c.0)) {
                 personal |= veiled;
-                let own = reads.iter().filter(|r| row.contains_key(*r));
                 let why = if *veiled { "is checked against personal data" } else { "you may not change this" };
-                errors.extend(own.map(|n| (n.clone(), why.to_string())));
+                for n in reads.iter().filter(|r| row.contains_key(*r)) {
+                    errors.insert(n.clone(), if *veiled && n == *shut { CLOSED } else { why }.to_string());
+                }
             }
         }
         match errors.is_empty() {
@@ -848,6 +850,14 @@ impl<'a> Scope<'a> {
         row.insert("id".into(), id.clone().into());
         row.insert("created_at".into(), now.clone().into());
         row.insert("updated_at".into(), now.clone().into());
+        if self.veil || self.person.is_some() {
+            // Nothing equals an empty value. The address of a new account is what a developer adds people by.
+            let asked = |k: &BTreeSet<String>| {
+                k.iter().all(|n| row.get(n).is_some_and(|v| !v.is_null()))
+                    && !(table == USERS && k.iter().eq(["email"]))
+            };
+            self.may_ask(tx, table, &row, &row, t.unique_sources().filter(asked), true).await?;
+        }
         Self::fill(t, &mut row, true, &now);
         if self.person.is_some() && self.db.dialect() == Dialect::Sqlite {
             let rule = t.rules.create.as_deref().unwrap_or("false");

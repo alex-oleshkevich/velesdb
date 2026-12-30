@@ -176,17 +176,33 @@ pub async fn probe(scope: &Scope<'_>) -> Result<Vec<Json>> {
         }
         let mut create = None;
         for r in list(&whole.list(tn, &few).await?).iter().chain([&Row::new()]) {
-            let mut tx = scope.db.write(visitor.who()).await?;
-            create = create.max(said(visitor.create_in(&mut tx, tn, &filled(r)).await.map(drop)));
+            let mut row = filled(r);
+            // A field may be closed while the rest is open: then it is tried once more without that one.
+            for _ in 0..2 {
+                let mut tx = scope.db.write(visitor.who()).await?;
+                match visitor.create_in(&mut tx, tn, &row).await.map(drop) {
+                    Err(e) if e.status == StatusCode::FORBIDDEN && !e.fields.is_empty() => {
+                        row.retain(|n, _| !e.fields.contains_key(n));
+                    }
+                    r => {
+                        create = create.max(said(r));
+                        break;
+                    }
+                }
+            }
         }
         let shut = seen.is_empty().then_some(false);
         let (mut update, mut delete) = (shut, shut);
         for r in &seen {
             let id = r["id"].as_str().unwrap_or_default();
-            let same: Row = filled(r).into_iter().take(1).collect();
-            if !same.is_empty() {
+            for one in filled(r) {
                 let mut tx = scope.db.write(visitor.who()).await?;
-                update = update.max(said(visitor.update_in(&mut tx, tn, id, &same, None).await.map(drop)));
+                let r = visitor.update_in(&mut tx, tn, id, &Row::from_iter([one]), None).await.map(drop);
+                let of_field = r.as_ref().is_err_and(|e| !e.fields.is_empty());
+                update = update.max(said(r));
+                if !of_field || update == Some(true) {
+                    break;
+                }
             }
             let mut tx = scope.db.write(visitor.who()).await?;
             // A link that holds the row is met after the rules, and only here.

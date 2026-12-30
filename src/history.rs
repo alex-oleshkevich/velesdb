@@ -169,6 +169,20 @@ pub async fn follow(tx: &mut Tx, m: &Migration, mid: &Schema) -> std::result::Re
     for d in &m.drop_field {
         moves.extend(of(&d.table, &d.name, &d.name).into_iter().map(|c| (d.table.as_str(), c, None)));
     }
+    // The copies of a link to a person are found by the formula of today, so none may outlive theirs.
+    for c in &m.change_field {
+        let Some((t, was)) = mid.tables.get(&c.table).and_then(|t| Some((t, t.fields.get(&c.name)?))) else { continue };
+        let of = |f: &Field| f.computed.as_deref().map(|src| t.sources(src)).unwrap_or_default();
+        let now = |n: String| {
+            let r = m.rename_field.iter().find(|r| r.table == c.table && r.from == n);
+            r.map_or(n, |r| r.to.clone())
+        };
+        let kept = of(&c.field);
+        let person = |n: &String| t.fields.get(n).is_some_and(|f| f.to.as_deref() == Some(crate::schema::USERS));
+        if of(was).into_iter().map(now).any(|n| person(&n) && !kept.contains(&n)) {
+            moves.extend(columns(&c.name, was).into_iter().map(|n| (c.table.as_str(), n, None)));
+        }
+    }
     for (table, from, to) in moves {
         let sql = match (pg, to) {
             (true, None) => format!("update _history set body = (body::jsonb - '{from}')::text where table_name = $1"),
