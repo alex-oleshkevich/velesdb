@@ -702,6 +702,15 @@ pub async fn drop_ways_in_tx(tx: &mut crate::db::Tx, id: &str) -> Result<()> {
     drop_tickets(tx, id).await
 }
 
+pub async fn sign_out_all(app: &App, id: &str) -> Result<()> {
+    let mut tx = app.db.write(Who::Admin).await?;
+    stands(&mut tx, id, &[]).await?;
+    tx.query("delete from _sessions where user_id = $1", &[id.into()]).await?;
+    tx.commit().await?;
+    app.rights.send_replace(());
+    Ok(())
+}
+
 /// A ticket for the second factor is worth as much as the first one, which has just been taken away.
 pub async fn drop_tickets(tx: &mut crate::db::Tx, id: &str) -> Result<()> {
     tx.query("delete from _codes where user_id = $1 and kind = 'mfa'", &[id.into()]).await?;

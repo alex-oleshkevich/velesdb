@@ -796,7 +796,7 @@ async fn page_link() -> Response {
 async fn sign_out(State(app): St, c: Caller, Body2(l): Body2<Login>) -> Result<Response> {
     let (_, s) = c.signed_in()?;
     if l.everywhere {
-        app.db.admin("delete from _sessions where user_id = $1", &[s.user.clone().into()]).await?;
+        auth::sign_out_all(&app, &s.user).await?;
     } else {
         app.db.admin("delete from _sessions where id = $1", &[s.id.clone().into()]).await?;
     }

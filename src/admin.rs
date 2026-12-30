@@ -929,8 +929,7 @@ async fn person_link(State(app): St, c: Caller, Path(id): Path<String>) -> Out {
 async fn person_sign_out(State(app): St, c: Caller, Path(id): Path<String>) -> Result<StatusCode> {
     let who = admin(&c, "developer")?;
     shield(&app, who, &id).await?;
-    app.db.admin("delete from _sessions where user_id = $1", &[id.clone().into()]).await?;
-    app.rights.send_replace(());
+    auth::sign_out_all(&app, &id).await?;
     app.audit(&who.user, "people.sign-out", &id, json!({})).await?;
     Ok(StatusCode::NO_CONTENT)
 }

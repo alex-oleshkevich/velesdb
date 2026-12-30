@@ -150,29 +150,47 @@ impl Leaving {
 }
 
 pub async fn forget_events(tx: &mut Tx, p: &Json) -> Result<()> {
-    let pg = tx.dialect() == Dialect::Postgres;
-    let find = if pg { "strpos" } else { "instr" };
     let mut records: BTreeSet<String> =
         p["records"].as_array().into_iter().flatten().filter_map(|r| r.as_str().map(str::to_string)).collect();
     for seq in p["events"].as_array().into_iter().flatten().filter_map(Json::as_i64) {
         let sql = "update _events set body = '{}', before = null where seq = $1 returning record_id";
         records.extend(tx.query(sql, &[seq.into()]).await?.iter().map(|r| r[0].text()));
     }
-    let mut left = Vec::new();
-    for id in records {
-        let about = format!("kind in ('function', 'webhook') and {find}(payload, $1) > 0");
-        let done = format!("delete from _jobs where {about} and status in ('done', 'failed')");
-        tx.query(&done, &[id.clone().into()]).await?;
-        // What a webhook sent, or is still to send.
-        let copy = format!("from _inbox where channel = 'webhook' and {find}(body, $1) > 0");
-        let sent = format!(
-            "delete {copy} and not exists (select 1 from _jobs j where j.kind = 'send' and j.status in ('ready', 'running')
-             and j.payload = '{{\"id\":' || _inbox.id || '}}')"
-        );
-        tx.query(&sent, &[id.clone().into()]).await?;
-        let more = format!("select 1 from _jobs where {about} union all select 1 {copy} limit 1");
-        if !tx.query(&more, &[id.clone().into()]).await?.is_empty() {
-            left.push(id);
+    if records.is_empty() {
+        return Ok(());
+    }
+    let sql = "select payload from _jobs where kind = 'send' and status in ('ready', 'running')";
+    let sending = tx.query(sql, &[]).await?;
+    let sending: BTreeSet<i64> =
+        sending.iter().filter_map(|r| serde_json::from_str::<Json>(&r[0].text()).ok()?["id"].as_i64()).collect();
+    let mut left: BTreeSet<&String> = BTreeSet::new();
+    // Each table is read once, however many rows went with the person: SQLite has one writer, and this is it.
+    for (table, sql) in [
+        ("_jobs", "select id, payload, status from _jobs where kind in ('function', 'webhook')"),
+        ("_inbox", "select id, body, status from _inbox where channel = 'webhook'"),
+    ] {
+        let mut after = 0i64;
+        loop {
+            let rows = tx.query(&format!("{sql} and id > $1 order by id limit 1000"), &[after.into()]).await?;
+            for r in &rows {
+                let id = r[0].int();
+                let found = mentioned(&records, &r[1].text());
+                let over = match table {
+                    "_jobs" => ["done", "failed"].contains(&r[2].text().as_str()),
+                    _ => !sending.contains(&id),
+                };
+                if found.is_empty() {
+                    continue;
+                } else if over {
+                    tx.query(&format!("delete from {table} where id = $1"), &[id.into()]).await?;
+                } else {
+                    left.extend(found);
+                }
+            }
+            match rows.last() {
+                Some(r) if rows.len() == 1000 => after = r[0].int(),
+                _ => break,
+            }
         }
     }
     // A webhook that does not answer is tried for hours.
@@ -180,4 +198,8 @@ pub async fn forget_events(tx: &mut Tx, p: &Json) -> Result<()> {
         jobs::add_in(tx, "forget", &json!({ "records": left }), 3_600_000, None).await?;
     }
     Ok(())
+}
+
+fn mentioned<'a>(ids: &'a BTreeSet<String>, text: &str) -> Vec<&'a String> {
+    text.split(|c: char| !c.is_ascii_hexdigit() && c != '-').filter_map(|w| ids.get(w)).collect()
 }
