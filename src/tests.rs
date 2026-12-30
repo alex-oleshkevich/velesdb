@@ -2072,10 +2072,10 @@ both!(sign_up_hides_an_address_that_the_schema_looks_at, s, {
 
     use crate::auth::Way;
     let pass = async |new: &str, way: Way<'_>| {
-        crate::auth::set_password(&s.app, &ann, new.into(), None, way).await.map_err(|e| e.code)
+        crate::auth::set_password(&s.app, &ann, new.into(), None, &[way]).await.map_err(|e| e.code)
     };
     let open = async |way: Way<'_>| {
-        crate::auth::open_session(&s.app, &ann, &Default::default(), "x", false, None, way).await.map_err(|e| e.code)
+        crate::auth::open_session(&s.app, &ann, &Default::default(), "x", false, None, &[way]).await.map_err(|e| e.code)
     };
     let hash = async || {
         let r = s.app.db.admin_read("select password from _accounts where user_id = $1", &[ann.clone().into()]).await;
@@ -2084,6 +2084,11 @@ both!(sign_up_hides_an_address_that_the_schema_looks_at, s, {
     pass("first password", Way::Email(&now)).await.unwrap();
     let old = hash().await;
     open(Way::Password(&old)).await.unwrap();
+    let ticket = async || crate::auth::put_code(&s.app, "mfa", Some(&ann), None, "password", 60_000).await.unwrap().0;
+    let once = crate::crypto::sha(ticket().await);
+    open(Way::Ticket(&once)).await.unwrap();
+    assert_eq!(open(Way::Ticket(&once)).await.err(), Some("expired"));
+    let ticket = ticket().await;
     pass("second password", Way::Email(&now)).await.unwrap();
     let gone = [
         Way::Email("ann@x.de"),
@@ -2091,6 +2096,7 @@ both!(sign_up_hides_an_address_that_the_schema_looks_at, s, {
         Way::Identity("clerk"),
         Way::Passkey("x"),
         Way::Session("x"),
+        Way::Ticket(&crate::crypto::sha(&ticket)),
         Way::Totp,
     ];
     for (n, way) in gone.into_iter().enumerate() {
@@ -2836,6 +2842,13 @@ both!(a_person_leaves_no_versions_and_old_rows_expire, s, {
             "insert into _jobs (kind, payload, run_at, status, created_at)
              values ('webhook', '{old}', {far}, 'failed', {far}), ('webhook', '{old}', {far}, 'ready', {far})"
         ),
+        format!(
+            "insert into _inbox (channel, recipient, subject, body, html, status, at)
+             values ('webhook', 'https://x.de', 's', '{old}', '', 'sent', {far}), ('webhook', 'https://y.de', 's', '{old}', '', 'queued', {far})"
+        ),
+        "insert into _jobs (kind, payload, run_at, status, created_at)
+         select 'send', '{\"id\":' || id || '}', at, 'ready', at from _inbox where recipient = 'https://y.de'"
+            .into(),
     ] {
         s.app.db.admin(&sql, &[]).await.unwrap();
     }
@@ -2872,11 +2885,13 @@ both!(a_person_leaves_no_versions_and_old_rows_expire, s, {
         let mut tx = s.app.db.write(crate::db::Who::Admin).await.unwrap();
         crate::privacy::forget_events(&mut tx, &serde_json::from_str(&p).unwrap()).await.unwrap();
         tx.commit().await.unwrap();
-        s.count(&format!("select count(*) from _jobs where payload = '{old}'")).await
+        let jobs = s.count(&format!("select count(*) from _jobs where payload = '{old}'")).await;
+        (jobs, s.count(&format!("select count(*) from _inbox where body = '{old}'")).await)
     };
-    assert_eq!(forget().await, 1, "a failed job goes without its event, one that is still tried stays");
-    s.app.db.admin(&format!("update _jobs set status = 'failed' where payload = '{old}'"), &[]).await.unwrap();
-    assert_eq!(forget().await, 0);
+    assert_eq!(forget().await, (1, 1), "a failed job goes without its event, what is still tried stays");
+    let end = format!("update _jobs set status = 'failed' where payload = '{old}' or kind = 'send'");
+    s.app.db.admin(&end, &[]).await.unwrap();
+    assert_eq!(forget().await, (0, 0));
 });
 
 both!(fields_check_and_fill_themselves, s, {

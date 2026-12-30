@@ -147,7 +147,7 @@ pub async fn add(State(app): St, c: Caller, Body2(a): Body2<Added>) -> Result<Js
     let id = b64(&id);
     let name = if a.name.trim().is_empty() { "Passkey".into() } else { a.name.chars().take(60).collect::<String>() };
     let mut tx = app.db.write(crate::db::Who::Admin).await?;
-    auth::stands(&mut tx, &s.user, auth::Way::Session(&s.id)).await?;
+    auth::stands(&mut tx, &s.user, &[auth::Way::Session(&s.id)]).await?;
     tx.query(
         "insert into _passkeys (id, user_id, name, public_key, counter, created_at) values ($1, $2, $3, $4, $5, $6)",
         &[
@@ -246,8 +246,10 @@ pub async fn sign_in(State(app): St, caller: Caller, c: Client, Body2(a): Body2<
         return Ok(axum::response::IntoResponse::into_response(StatusCode::NO_CONTENT));
     }
     let mut strong = d.verified;
+    let ticket = sha(&a.mfa);
+    let mut ways = vec![auth::Way::Passkey(&a.id)];
     if !a.mfa.is_empty() {
-        let first = auth::take_code(&app, "mfa", &a.mfa).await?;
+        let first = auth::read_ticket(&app, &a.mfa).await?;
         if first.user.as_ref() != Some(&user) {
             return Err(bad("this is a passkey of somebody else"));
         }
@@ -255,9 +257,10 @@ pub async fn sign_in(State(app): St, caller: Caller, c: Client, Body2(a): Body2<
             return Err(bad("touching the same kind of key twice is still one factor"));
         }
         strong = true;
+        ways.push(auth::Way::Ticket(&ticket));
     }
     // A key that was touched, but whose device did not check who touched it, is one factor.
-    let e = auth::enter(&app, &user, &c, "passkey", strong, auth::Way::Passkey(&a.id)).await?;
+    let e = auth::enter(&app, &user, &c, "passkey", strong, &ways).await?;
     Ok(entered(&app, e, a.cookie))
 }
 

@@ -201,7 +201,7 @@ async fn setup(State(app): St, c: Client, Body2(s): Body2<Setup1>) -> Result<Res
     if let Some(n) = s.name.filter(|n| !n.trim().is_empty()) {
         app.set_settings(Settings { name: n, ..(*app.settings()).clone() }).await?;
     }
-    let e = auth::open_session(&app, &id, &c, "password", false, None, auth::Way::Trusted).await?;
+    let e = auth::open_session(&app, &id, &c, "password", false, None, &[]).await?;
     Ok(crate::http::entered(&app, e, true))
 }
 
@@ -853,6 +853,10 @@ async fn person_change(State(app): St, c: Caller, Path(id): Path<String>, Body2(
     }
     let mut tx = app.db.write(Who::Admin).await?;
     tx.by(&who.user).await?;
+    // The row of the person before the one of the account, like `auth::stands`.
+    let row = crate::records::Scope { staff: true, ..c.scope(&app, &schema) }
+        .update_in(&mut tx, USERS, &id, &r, None)
+        .await?;
     if let Some(u) = &until {
         let ms: Val = match u {
             Value::Null => Val::Null,
@@ -870,9 +874,6 @@ async fn person_change(State(app): St, c: Caller, Path(id): Path<String>, Body2(
         tx.query("update _accounts set banned_until = $1 where user_id = $2", &[ms, id.clone().into()]).await?;
         tx.query("delete from _sessions where user_id = $1", &[id.clone().into()]).await?;
     }
-    let row = crate::records::Scope { staff: true, ..c.scope(&app, &schema) }
-        .update_in(&mut tx, USERS, &id, &r, None)
-        .await?;
     let fields: Vec<&String> = r.keys().collect();
     audit_in(&mut tx, &who.user, "people.change", &id, json!({ "fields": fields, "banned_until": until })).await?;
     tx.commit().await?;
@@ -909,7 +910,7 @@ async fn person_enter(State(app): St, c: Caller, cl: Client, Path(id): Path<Stri
         return Err(Error::forbidden("nobody can enter as a person of the studio"));
     }
     app.audit(&who.user, "people.enter", &id, json!({ "reason": r.reason })).await?;
-    let e = auth::open_session(&app, &id, &cl, "admin", false, Some(who.user.clone()), auth::Way::Trusted).await?;
+    let e = auth::open_session(&app, &id, &cl, "admin", false, Some(who.user.clone()), &[]).await?;
     Ok(Json(json!(e)))
 }
 

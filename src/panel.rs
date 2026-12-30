@@ -349,7 +349,7 @@ async fn enter(State(app): St, c: Client, Query(t): Query<Token>) -> Result<Resp
     app.audit(&id, "panel.enter", &email, json!({ "role": o.role, "ip": c.ip })).await?;
     // Only the very first person may go on without proof, to add a passkey. Later a stolen panel must not get past `sudo`.
     let method = if all == 0 { "panel, first" } else { "panel" };
-    match auth::enter(&app, &id, &c, method, false, auth::Way::Trusted).await? {
+    match auth::enter(&app, &id, &c, method, false, &[auth::Way::Email(&email)]).await? {
         Entry::In { token, .. } => {
             redirect("/studio", Some(set_cookie(&app, &token, app.settings().session_days * 86_400)))
         }

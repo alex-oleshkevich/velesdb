@@ -163,7 +163,15 @@ pub async fn forget_events(tx: &mut Tx, p: &Json) -> Result<()> {
         let about = format!("kind in ('function', 'webhook') and {find}(payload, $1) > 0");
         let done = format!("delete from _jobs where {about} and status in ('done', 'failed')");
         tx.query(&done, &[id.clone().into()]).await?;
-        if !tx.query(&format!("select 1 from _jobs where {about} limit 1"), &[id.clone().into()]).await?.is_empty() {
+        // What a webhook sent, or is still to send.
+        let copy = format!("from _inbox where channel = 'webhook' and {find}(body, $1) > 0");
+        let sent = format!(
+            "delete {copy} and not exists (select 1 from _jobs j where j.kind = 'send' and j.status in ('ready', 'running')
+             and j.payload = '{{\"id\":' || _inbox.id || '}}')"
+        );
+        tx.query(&sent, &[id.clone().into()]).await?;
+        let more = format!("select 1 from _jobs where {about} union all select 1 {copy} limit 1");
+        if !tx.query(&more, &[id.clone().into()]).await?.is_empty() {
             left.push(id);
         }
     }
