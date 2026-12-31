@@ -883,20 +883,21 @@ both!(a_backup_restores, s, {
     assert!(e.is_ok(), "people sign in with the same password");
 });
 
+/// A function that echoes what the server answers to the request written in its memory.
+fn asking(json: &str) -> String {
+    let text = json.replace('"', "\\\"");
+    let wat = format!(
+        r#"(module (import "velesdb" "call" (func $call (param i32 i32) (result i64)))
+           (memory (export "memory") 4) (global $top (mut i32) (i32.const 65536)) (data (i32.const 16) "{text}")
+           (func (export "alloc") (param $n i32) (result i32) (local $at i32)
+             (local.set $at (global.get $top)) (global.set $top (i32.add (global.get $top) (local.get $n))) (local.get $at))
+           (func (export "handle") (param i32 i32) (result i64) (call $call (i32.const 16) (i32.const {}))))"#,
+        json.len()
+    );
+    crate::crypto::b64(&wat::parse_str(wat).unwrap())
+}
+
 both!(functions_do_only_what_they_may, s, {
-    // Echoes what the server answers to the request written in its memory.
-    let ask = |json: &str| {
-        let text = json.replace('"', "\\\"");
-        let wat = format!(
-            r#"(module (import "velesdb" "call" (func $call (param i32 i32) (result i64)))
-               (memory (export "memory") 4) (global $top (mut i32) (i32.const 65536)) (data (i32.const 16) "{text}")
-               (func (export "alloc") (param $n i32) (result i32) (local $at i32)
-                 (local.set $at (global.get $top)) (global.set $top (i32.add (global.get $top) (local.get $n))) (local.get $at))
-               (func (export "handle") (param i32 i32) (result i64) (call $call (i32.const 16) (i32.const {}))))"#,
-            json.len()
-        );
-        crate::crypto::b64(&wat::parse_str(wat).unwrap())
-    };
     let put = |name: &'static str, wasm: String, can: Value| {
         let s = &s;
         async move {
@@ -910,10 +911,10 @@ both!(functions_do_only_what_they_may, s, {
         }
     };
     let make = r#"{"do":"create","table":"visits","row":{"title":"by wasm"}}"#;
-    put("maker", ask(make), json!(["visits:write"])).await;
+    put("maker", asking(make), json!(["visits:write"])).await;
     let r = s.ok("POST", "/fn/maker", As::Visitor, Some(json!({}))).await;
     assert!(r["ok"]["id"].is_string() && r["ok"]["title"].is_null(), "who may only write learns the id: {r}");
-    put("maker", ask(make), json!(["visits:read"])).await;
+    put("maker", asking(make), json!(["visits:read"])).await;
     let r = s.ok("POST", "/fn/maker", As::Visitor, Some(json!({}))).await;
     assert_eq!(r["error"]["code"], "forbidden");
     assert_eq!(s.titles("title == 'by wasm'", As::Admin).await.len(), 1);
@@ -3718,13 +3719,148 @@ both!(a_kept_answer_stays_with_who_asked, s, {
     let bobs = async || s.ok("GET", "/q/names", As::Visitor, None).await["data"].as_array().unwrap().len();
     assert_eq!(bobs().await, 1);
     s.ok("DELETE", &format!("/admin/people/{bob}"), As::Admin, None).await;
-    for _ in 0..100 {
-        if bobs().await == 0 {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(bobs().await, 0);
+});
+
+both!(a_deleted_person_leaves_kept_answers_at_once, s, {
+    use crate::schema::{Field, Kind};
+    let mut n = (*s.app.schema()).clone();
+    let mut firm = Field::of(Kind::Link);
+    (firm.to, firm.on_delete) = (Some("customers".into()), crate::schema::OnDelete::Cascade);
+    n.tables.get_mut("users").unwrap().fields.insert("firm".into(), firm);
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    let firm = s.ok("POST", "/api/customers", As::Admin, Some(json!({ "name": "F" }))).await["id"].clone();
+    let mut people = Vec::new();
+    for name in ["studio", "row", "batch", "filter", "function", "self", "cascade", "sql"] {
+        people.push((name, s.person(name, "user", "red").await));
     }
-    panic!("a deleted person stays in a kept answer");
+    let cascade = format!("/api/users/{}", people[6].1.0);
+    s.ok("PATCH", &cascade, As::Admin, Some(json!({ "firm": firm }))).await;
+    let q =
+        json!({ "sql": "select name from users where name = $1", "params": ["name"], "who": "anyone", "cache": 3600 });
+    s.ok("PUT", "/admin/queries/names", As::Admin, Some(q)).await;
+    // The reader of events on Postgres waits for it.
+    let open = if s.app.db.dialect() == crate::sql::Dialect::Postgres {
+        let mut tx = s.app.db.write(crate::db::Who::Admin).await.unwrap();
+        tx.query("insert into _state (key, value) values ('open', '')", &[]).await.unwrap();
+        Some(tx)
+    } else {
+        None
+    };
+    for (name, (id, token)) in &people {
+        let ask = async || s.ok("GET", &format!("/q/names?name={name}"), As::Visitor, None).await["data"].clone();
+        assert_eq!(ask().await, json!([{ "name": name }]));
+        let row = format!("/api/users/{id}");
+        match *name {
+            "studio" => drop(s.ok("DELETE", &format!("/admin/people/{id}"), As::Admin, None).await),
+            "row" => drop(s.ok("DELETE", &row, As::Admin, None).await),
+            "batch" => {
+                let b = json!([{ "do": "delete", "table": "users", "id": id }]);
+                s.ok("POST", "/api/batch", As::Admin, Some(b)).await;
+            }
+            "filter" => {
+                let f = crate::services::urlencode(&format!("id == '{id}'"));
+                s.ok("DELETE", &format!("/api/users?filter={f}"), As::Admin, None).await;
+            }
+            "function" => {
+                let wasm = asking(&json!({ "do": "delete", "table": "users", "id": id }).to_string());
+                let b = json!({ "wasm": wasm, "config": { "http": "anyone", "can": ["users:write"] } });
+                s.ok("PUT", "/admin/functions/drop", As::Admin, Some(b)).await;
+                let r = s.ok("POST", "/fn/drop", As::Visitor, Some(json!({}))).await;
+                assert!(r.get("error").is_none(), "{r}");
+            }
+            "self" => drop(s.ok("DELETE", "/auth/me", As::Token(token), None).await),
+            "cascade" => {
+                s.ok("DELETE", &format!("/api/customers/{}", firm.as_str().unwrap()), As::Admin, None).await;
+            }
+            _ => {
+                let b = json!({ "sql": format!("delete from users where id = '{id}'"), "write": true });
+                s.ok("POST", "/admin/sql", As::Admin, Some(b)).await;
+            }
+        }
+        assert_eq!(ask().await, json!([]), "deleted by {name}");
+    }
+    drop(open);
+});
+
+both!(a_kept_answer_goes_with_its_field, s, {
+    s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "hours": 7.5 }))).await;
+    let q = json!({ "sql": "select hours from visits", "who": "anyone", "cache": 3600 });
+    s.ok("PUT", "/admin/queries/hours", As::Admin, Some(q)).await;
+    assert_eq!(s.ok("GET", "/q/hours", As::Visitor, None).await["data"], json!([{ "hours": 7.5 }]));
+    let mut n = (*s.app.schema()).clone();
+    n.tables.get_mut("visits").unwrap().fields.shift_remove("hours");
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    let (st, r) = s.send("GET", "/q/hours", As::Visitor, None).await;
+    assert!(st >= 400 && !r.to_string().contains("7.5"), "{st} {r}");
+});
+
+both!(an_error_of_a_saved_query_tells_no_value, s, {
+    s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "hush hush" }))).await;
+    let save = async |name: &str, sql: &str, params: Value| {
+        let b = json!({ "sql": sql, "params": params, "who": "anyone", "cache": 1 });
+        s.ok("PUT", &format!("/admin/queries/{name}"), As::Admin, Some(b)).await;
+    };
+    save("cast", "select 1 as a from visits where cast(title as int) > $1", json!(["n:int"])).await;
+    let (st, r) = s.send("GET", "/q/cast?n=1", As::Visitor, None).await;
+    assert!(!r.to_string().contains("hush"), "{r}");
+    if s.app.db.dialect() == crate::sql::Dialect::Sqlite {
+        return;
+    }
+    assert_eq!(st, 400, "{r}");
+    // It takes longer than its answer is kept.
+    save("slow", "select random() as r from pg_sleep(1.2)", json!([])).await;
+    let first = s.ok("GET", "/q/slow", As::Visitor, None).await;
+    assert_eq!(s.ok("GET", "/q/slow", As::Visitor, None).await, first, "kept from the moment it was ready");
+});
+
+both!(the_history_of_sql_forgets_every_address, s, {
+    let texts = async || s.ok("GET", "/admin/sql/history", As::Admin, None).await.to_string();
+    let run = async |sql: String, write: bool| {
+        s.ok("POST", "/admin/sql", As::Admin, Some(json!({ "sql": sql, "write": write }))).await;
+    };
+    let gone = async |word: &str| {
+        for _ in 0..100 {
+            if !texts().await.contains(word) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("{word} is still in the history");
+    };
+    let look = |e: &str| format!("select 1 as a from users where email = '{e}'");
+    let (neil, _) = s.person("o'neil", "user", "red").await;
+    run(look("o''neil@x.de"), false).await;
+    s.ok("DELETE", &format!("/admin/people/{neil}"), As::Admin, None).await;
+    assert!(!texts().await.contains("neil"), "an apostrophe is doubled in SQL");
+
+    let (ann, _) = s.person("ann", "user", "red").await;
+    s.person("bea", "user", "red").await;
+    run(look("ann@x.de"), false).await;
+    run(look("bea@x.de"), false).await;
+    let new = json!({ "email": "new@x.de", "verified": true });
+    s.ok("PATCH", &format!("/api/users/{ann}"), As::Admin, Some(new)).await;
+    gone("ann@x.de").await;
+    run(look("ann@x.de"), false).await;
+    run(look("new@x.de"), false).await;
+    s.ok("DELETE", &format!("/admin/people/{ann}"), As::Admin, None).await;
+    let left = texts().await;
+    assert!(!left.contains("ann@x.de") && !left.contains("new@x.de") && left.contains("bea@x.de"), "{left}");
+
+    run("update users set email = 'two@x.de' where email = 'bea@x.de'".into(), true).await;
+    gone("bea@x.de").await;
+    run(look("two@x.de"), false).await;
+    run("delete from users where email = 'two@x.de'".into(), true).await;
+    gone("two@x.de").await;
+});
+
+both!(the_history_of_sql_holds_a_text_once, s, {
+    for k in 0..10 {
+        let b = json!({ "sql": format!("select {k} as k") });
+        let all = (0..8).map(|_| s.ok("POST", "/admin/sql", As::Admin, Some(b.clone())));
+        futures_util::future::join_all(all).await;
+        assert_eq!(s.count(&format!("select count(*) from _sql_history where sql = 'select {k} as k'")).await, 1);
+    }
 });
 
 both!(a_plan_runs_nothing, s, {

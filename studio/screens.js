@@ -894,12 +894,14 @@ const amount = (v) => (typeof v === 'number' ? v : typeof v === 'string' && /^-?
 const isDay = (v) => typeof v === 'string' && /^\d{4}-\d\d-\d\d(T|$)/.test(v);
 const column = (r, k, fits) => r.rows.some((x) => x[k] !== null) && r.rows.every((x) => x[k] === null || fits(x[k]));
 const isAmount = (v) => !Number.isNaN(amount(v));
+/** Along the order of the rows, not a column. */
+const ROW = -1;
 /** What to draw first: numbers along the first column that is not a number. */
 function plotOf(r) {
     const cols = r.columns.map((_, k) => k);
     const nums = cols.filter((k) => column(r, k, isAmount));
-    const x = cols.find((k) => !nums.includes(k)) ?? 0;
-    return { x, y: nums.find((k) => k !== x) ?? nums[0], kind: r.rows.length > 1 && (column(r, x, isDay) || nums.includes(x)) ? 'line' : 'bars' };
+    const x = cols.find((k) => !nums.includes(k)) ?? (nums.length > 1 ? 0 : ROW);
+    return { x, y: nums.find((k) => k !== x) ?? nums[0], kind: r.rows.length > 1 && (x === ROW || column(r, x, isDay) || nums.includes(x)) ? 'line' : 'bars' };
 }
 const asText = (v) => (v === null ? 'null' : typeof v === 'object' ? JSON.stringify(v) : String(v));
 const brief = (n) => n.toLocaleString('en', Math.abs(n) >= 10000 ? { notation: 'compact', maximumFractionDigits: 2 } : { maximumSignificantDigits: 6 });
@@ -915,13 +917,13 @@ function plot(r) {
     const nums = r.columns.map((c, k) => [k, c]).filter(([k]) => column(r, k, isAmount));
     if (!nums.length) return none('No column with numbers');
     const { x, y, kind } = sql.chart;
-    const list = r.rows.map((v) => ({ name: asText(v[x]), at: v[x], n: v[y] === null ? null : amount(v[y]) }));
+    const list = r.rows.map((v, k) => ({ name: x === ROW ? `Row ${k + 1}` : asText(v[x]), at: v[x], text: asText(v[y]), n: v[y] === null ? null : amount(v[y]) }));
     const values = list.map((p) => p.n).filter((n) => n !== null);
     const [lo, hi] = [Math.min(0, ...values), Math.max(0, ...values)];
-    const tools = html`<div class="row wrap plot-by">${choice('kind', 'Chart', [['bars', 'Bars'], ['line', 'Line']], kind)}${choice('x', 'By', r.columns.map((c, k) => [k, c]), x)}${choice('y', 'Value', nums, y)}</div>`;
+    const tools = html`<div class="row wrap plot-by">${choice('kind', 'Chart', [['bars', 'Bars'], ['line', 'Line']], kind)}${choice('x', 'By', [[ROW, 'Row'], ...r.columns.map((c, k) => [k, c])], x)}${choice('y', 'Value', nums, y)}</div>`;
     if (kind === 'bars') {
         const wide = hi - lo || 1;
-        return html`${tools}<div class="hbars">${list.map((p) => html`<span class="cut" title="${p.name}">${p.name}</span><div>${p.n !== null && html`<i style="left:${((Math.min(0, p.n) - lo) / wide) * 100}%;width:${(Math.abs(p.n) / wide) * 100}%"></i>`}</div><b>${p.n === null ? 'null' : p.n.toLocaleString('en', { maximumFractionDigits: 6 })}</b>`)}</div>`;
+        return html`${tools}<div class="hbars">${list.map((p) => html`<span class="cut" title="${p.name}">${p.name}</span><div>${p.n !== null && html`<i style="left:${((Math.min(0, p.n) - lo) / wide) * 100}%;width:${(Math.abs(p.n) / wide) * 100}%"></i>`}</div><b>${p.text}</b>`)}</div>`;
     }
     const scale = column(r, x, isDay) ? (v) => Date.parse(v) : column(r, x, isAmount) ? amount : null;
     const dots = list.map((p, k) => ({ ...p, u: scale ? scale(p.at) : k })).filter((p) => p.at !== null || !scale);
@@ -932,7 +934,7 @@ function plot(r) {
     sql.dots = dots.filter((p) => p.n !== null);
     // A point without neighbours is a line of no length with a round end.
     const path = dots.map((p, k) => (p.n === null ? '' : `${k && dots[k - 1].n !== null ? 'L' : 'M'}${p.l} ${100 - p.b}h0`)).join('');
-    return html`${tools}<div class="pad"><div class="chart plot">${marks.map((m) => html`<u style="bottom:${((m - low) / (high - low)) * 100}%"><span>${brief(m)}</span></u>`)}<svg viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label="${r.columns[y]} by ${r.columns[x]}"><path d="${path}"/></svg><em hidden></em><output hidden></output></div><div class="xs"><span>${dots[0].name}</span><span>${dots.length > 1 && dots.at(-1).name}</span></div></div>`;
+    return html`${tools}<div class="pad"><div class="chart plot">${marks.map((m) => html`<u style="bottom:${((m - low) / (high - low)) * 100}%"><span>${brief(m)}</span></u>`)}<svg viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label="${r.columns[y]} by ${r.columns[x] ?? 'row'}"><path d="${path}"/></svg><em hidden></em><output hidden></output></div><div class="xs"><span>${dots[0].name}</span><span>${dots.length > 1 && dots.at(-1).name}</span></div></div>`;
 }
 /** The nearest point under the pointer. */
 function follow(box) {
@@ -944,7 +946,7 @@ function follow(box) {
         const p = sql.dots.reduce((a, b) => (Math.abs(b.l - at) < Math.abs(a.l - at) ? b : a));
         line.hidden = tip.hidden = false;
         line.style.left = `${p.l}%`;
-        tip.textContent = `${p.name}: ${p.n.toLocaleString('en', { maximumFractionDigits: 6 })}`;
+        tip.textContent = `${p.name}: ${p.text}`;
         tip.style.left = `${Math.max(0, Math.min((p.l / 100) * r.width - tip.offsetWidth / 2, r.width - tip.offsetWidth))}px`;
     };
     box.addEventListener('pointermove', to);
@@ -1028,7 +1030,7 @@ const list = (s) => s.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
 screens.queries = book('queries', {
     title: 'Queries', new: 'New query', path: '/admin/queries', id: 'name', w: 460,
     cols: [{ h: 'Name', m: 't', v: (r) => r.name }, { h: 'Address', v: (r) => mono(`/q/${r.name}`) }, { h: 'Who', m: 's', v: (r) => r.who }, { h: 'Cache', v: (r) => r.cache > 0 && `${num(r.cache)} s` }, { h: 'Description', m: 's', v: (r) => r.note }, { h: 'Updated', r: true, m: 'e', v: (r) => when(r.updated_at) }],
-    fields: (r, fresh) => [...(fresh ? [{ name: 'name', label: 'Name', ph: 'nearby_visits' }] : []), { name: 'sql', label: 'SQL', type: 'area', rows: 10, value: r.sql }, { name: 'params', label: 'Parameters in the order of $1, $2', value: JSON.parse(r.params || '[]').join(', '), ph: 'auth.id, day:date, city:text' }, { name: 'who', label: 'Who can call it', type: 'select', options: [...new Set(['key', 'user', 'anyone', ...Object.keys(schema().roles)])], value: r.who }, { name: 'cache', label: 'Keep an answer, seconds', type: 'number', value: r.cache || 0 }, { name: 'note', label: 'Description', value: r.note }],
+    fields: (r, fresh) => [...(fresh ? [{ name: 'name', label: 'Name', ph: 'nearby_visits' }] : []), { name: 'sql', label: 'SQL', type: 'area', rows: 10, value: r.sql }, { name: 'params', label: 'Parameters in the order of $1, $2', value: JSON.parse(r.params || '[]').join(', '), ph: 'auth.id, day:date, city:text' }, { name: 'who', label: 'Who can call it', type: 'select', options: [...new Set(['key', 'user', 'anyone', ...Object.keys(schema().roles)])], value: r.who }, { name: 'cache', label: 'Keep an answer, seconds', type: 'number', value: r.cache || 0 }, html`<div class="note">${icon('circle-alert')}<span>Deleted rows stay in a kept answer until its time ends</span></div>`, { name: 'note', label: 'Description', value: r.note }],
     save: (v, it) => api('PUT', `/admin/queries/${enc(it.name || v.name)}`, { sql: v.sql, params: list(v.params), who: v.who, note: v.note, cache: Number(v.cache) }),
 });
 

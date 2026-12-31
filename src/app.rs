@@ -242,6 +242,7 @@ impl App {
     }
     pub fn set_schema(&self, s: Schema) {
         *self.schema.write().expect("not poisoned") = Arc::new(s);
+        self.answers.clear();
     }
     pub fn settings(&self) -> Arc<Settings> {
         self.settings.read().expect("not poisoned").clone()

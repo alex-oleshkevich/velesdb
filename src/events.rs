@@ -130,6 +130,14 @@ async fn pass(app: &Arc<App>, mark: &mut (i64, i64)) -> Result<bool> {
                 tracing::warn!("a login stays until the night: {e}");
             }
         }
+        let email = |b: &Body| b.get("email").map(|v| v.get().to_string());
+        // Also for changes made by SQL, which go past the cleanup of the API.
+        let moved = e.action == "update" && e.before.as_ref().is_some_and(|b| email(b) != email(&e.body));
+        if e.table == crate::schema::USERS && (e.action == "delete" || moved) {
+            let mut tx = app.db.write(Who::Admin).await?;
+            crate::privacy::forget_sql(&mut tx, &e.id, "").await?;
+            tx.commit().await?;
+        }
         crate::hooks::on_event(app, e).await?;
         crate::functions::on_event(app, e).await?;
     }

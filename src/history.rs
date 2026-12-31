@@ -293,6 +293,9 @@ pub async fn expire(app: &App) -> Result<()> {
                 match scope.delete_where(&mut tx, tn, id, r["updated_at"].as_str(), Some(f)).await {
                     Ok(()) => {
                         tx.commit().await?;
+                        if crate::privacy::takes_people(&schema, tn) {
+                            app.answers.clear();
+                        }
                         gone += 1;
                     }
                     Err(_) => held += 1,

@@ -33,6 +33,47 @@ fn links(s: &Schema) -> impl Iterator<Item = (&String, &String, &String, OnDelet
     fields.filter(|(.., f)| f.kind == Kind::Link).filter_map(|(tn, n, f)| Some((tn, n, f.to.as_ref()?, f.on_delete)))
 }
 
+/// Whether deleting a row of this table can delete people.
+pub fn takes_people(schema: &Schema, table: &str) -> bool {
+    let mut from = BTreeSet::from([USERS]);
+    loop {
+        let more: Vec<&str> = links(schema)
+            .filter(|(tn, _, to, d)| {
+                *d == OnDelete::Cascade && from.contains(tn.as_str()) && !from.contains(to.as_str())
+            })
+            .map(|l| l.2.as_str())
+            .collect();
+        if more.is_empty() {
+            return from.contains(table);
+        }
+        from.extend(more);
+    }
+}
+
+/// Deletes what the history of SQL says about addresses the person no longer has, and about the person who is gone.
+/// SQL of a developer changes and deletes people too, so the events tell the addresses.
+pub async fn forget_sql(tx: &mut Tx, id: &str, email: &str) -> Result<()> {
+    let mut words = BTreeSet::from([email.to_string()]);
+    let sql =
+        "select cast(body as text), cast(before as text) from _events where table_name = 'users' and record_id = $1";
+    for v in tx.query(sql, &[id.into()]).await?.iter().flatten() {
+        let row: Json = serde_json::from_str(&v.text()).unwrap_or_default();
+        words.extend(row["email"].as_str().map(str::to_string));
+    }
+    match tx.query("select \"email\" from \"users\" where \"id\" = $1", &[id.into()]).await?.first() {
+        Some(r) => drop(words.remove(&r[0].text())),
+        None => drop(words.insert(id.into())),
+    }
+    for w in words.iter().filter(|w| !w.is_empty()) {
+        let quoted = [w.replace('\'', "''"), w.replace('\'', "\\'")];
+        for w in std::iter::once(w).chain(quoted.iter().filter(|_| w.contains('\''))) {
+            let sql = "delete from _sql_history where replace(lower(sql), lower($1), '') <> lower(sql)";
+            tx.query(sql, &[w.into()]).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Rows of the trash that would have gone together with these, had they not been deleted before.
 async fn in_trash(tx: &mut Tx, schema: &Schema, gone: Vec<Vec<Val>>) -> Result<Rows> {
     let (mut found, mut new) = (Rows::new(), Rows::new());
@@ -85,6 +126,8 @@ impl Leaving {
         let pg = tx.dialect() == Dialect::Postgres;
         let gone = gone(tx.dialect());
         let (id, email, since) = (&self.id, &self.email, self.since);
+        // Before the events lose their bodies. The own history went with the account.
+        forget_sql(tx, id, email).await?;
         let now = tx.query(gone, &[since.into()]).await?;
         let ids =
             if pg { "select jsonb_array_elements_text($2::text::jsonb)" } else { "select value from json_each($2)" };
@@ -145,11 +188,6 @@ impl Leaving {
         tx.query("delete from _inbox where recipient = $1", &[email.into()]).await?;
         tx.query("delete from _codes where user_id = $1 or email = $2", &[id.into(), email.into()]).await?;
         tx.query("delete from _track where person = $1", &[id.into()]).await?;
-        // The own history went with the account, this is what others asked about the person.
-        for v in [id, email] {
-            let sql = "delete from _sql_history where replace(lower(sql), lower($1), '') <> lower(sql)";
-            tx.query(sql, &[v.into()]).await?;
-        }
         tx.query("update _audit set detail = '{}' where target = $1", &[id.into()]).await?;
         let own = "user_id = $1 or user_id like '% as ' || $1 or user_id like $1 || ' as %'";
         tx.query(&format!("update _logs set user_id = null where {own}"), &[id.into()]).await?;

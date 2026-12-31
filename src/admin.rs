@@ -1686,6 +1686,7 @@ async fn sql(State(app): St, c: Caller, Body2(q): Body2<Sql>) -> Out {
     let a = tx.answer(text, &[], 1001).await.map_err(fail)?;
     if write {
         tx.commit().await.map_err(fail)?;
+        app.answers.clear();
         app.written.notify_waiters();
         app.audit(&who.user, "sql.write", "", json!({ "sql": without_values(&q.sql) })).await?;
     }
@@ -1701,6 +1702,10 @@ async fn remember(app: &App, user: &str, sql: &str, write: bool) -> Result<()> {
         return Ok(());
     }
     let mut tx = app.db.write(Who::Admin).await?;
+    if tx.dialect() == crate::sql::Dialect::Postgres {
+        // One request of a person at a time, or two of them both add the same text.
+        tx.query("select 1 from _admins where user_id = $1 for update", &[user.into()]).await?;
+    }
     tx.query("delete from _sql_history where user_id = $1 and sql = $2", &[user.into(), sql.into()]).await?;
     tx.query(
         "insert into _sql_history (at, user_id, sql, wrote) values ($1, $2, $3, $4)",
@@ -1832,7 +1837,7 @@ pub async fn run_saved(
     }
     let send = |body: Arc<str>| ([(CONTENT_TYPE, "application/json")], body.to_string()).into_response();
     // The rights were checked above, on every request. The key keeps callers apart even when their parameters are the same.
-    let (start, round, keep) = (now_ms(), app.answers.round(), r[3].int());
+    let (round, keep) = (app.answers.round(), r[3].int());
     let given: Vec<Value> = params.iter().cloned().map(crate::db::json_of).collect();
     let key = json!([n, r[0].text(), names, c.name(), given]).to_string();
     if keep > 0
@@ -1841,11 +1846,15 @@ pub async fn run_saved(
         return Ok(send(body));
     }
     let mut tx = app.db.read(Who::Reader).await?;
-    let a = tx.answer_as(&r[0].text(), &params, &types, 1000).await?;
+    let a = tx.answer_as(&r[0].text(), &params, &types, 1000).await.map_err(|e| match e {
+        // Postgres puts the value of a row into its message, and the caller may be a visitor.
+        crate::db::DbError::Bad(_) => Error::bad("the query does not work with these values"),
+        e => e.into(),
+    })?;
     let list: Vec<Row> = a.rows.into_iter().map(|r| crate::db::row_of(&a.columns, r)).collect();
     let body: Arc<str> = json!({ "data": list }).to_string().into();
     if keep > 0 {
-        app.answers.put(round, key, body.clone(), start + keep * 1000);
+        app.answers.put(round, key, body.clone(), now_ms() + keep * 1000);
     }
     Ok(send(body))
 }
