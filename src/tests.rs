@@ -1756,6 +1756,83 @@ async fn a_neighbour_cannot_keep_a_login_open() {
     assert_eq!(s.count(&format!("select count(*) from pg_roles where rolname = '{planted}'")).await, 1);
 }
 
+async fn a_panel_copy_keeps_the_compose_files(database: Option<&str>) {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Server::start_as(database, Some(setup())).await;
+    for name in ["shop", "gone", "blog"] {
+        let new = json!({ "name": name, "host": "docker", "database": "sqlite", "image": "velesdb.invalid/none:1" });
+        p.ok("POST", "/panel/instances", As::Admin, Some(new)).await;
+    }
+    let file = |data: &std::path::Path, name: &str| data.join("instances").join(name).join("compose.yaml");
+    let made = p._dir.path().join("data");
+    let blog = std::fs::read_to_string(file(&made, "blog")).unwrap();
+    let text = std::fs::read_to_string(file(&made, "shop")).unwrap() + "# edited by hand\n";
+    std::fs::write(file(&made, "shop"), &text).unwrap();
+    std::fs::remove_file(file(&made, "gone")).unwrap();
+
+    let (store, key) = (p.app.backups.as_ref(), backup::key(&p.app));
+    let name = backup::create(&p.app, store).await.unwrap();
+    for (part, _) in store.list("").await.unwrap() {
+        let raw = store.get(&part).await.unwrap().unwrap();
+        assert!(!raw.windows(14).any(|w| w == b"VELESDB_PANEL_"), "{part} is readable");
+    }
+
+    // A file that cannot be read stops the backup before anything goes out.
+    std::fs::create_dir(file(&made, "gone")).unwrap();
+    let parts = store.list("").await.unwrap().len();
+    assert!(backup::create(&p.app, store).await.is_err());
+    assert_eq!(store.list("").await.unwrap().len(), parts);
+
+    let restored = async |data: &std::path::Path| {
+        let db = data.join("velesdb.db");
+        backup::restore(store, &name, &key, db.to_str().unwrap(), data).await.unwrap();
+    };
+    let empty = tempfile::tempdir().unwrap();
+    restored(empty.path()).await;
+    assert_eq!(std::fs::read_to_string(file(empty.path(), "shop")).unwrap(), text);
+    let mode = std::fs::metadata(file(empty.path(), "shop")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(!file(empty.path(), "gone").exists());
+
+    let used = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(file(used.path(), "shop").parent().unwrap()).unwrap();
+    std::fs::write(file(used.path(), "shop"), "newer").unwrap();
+    std::fs::create_dir_all(file(used.path(), "blog").parent().unwrap()).unwrap();
+    restored(used.path()).await;
+    assert_eq!(std::fs::read_to_string(file(used.path(), "shop")).unwrap(), "newer");
+    assert_eq!(std::fs::read_to_string(file(used.path(), "blog")).unwrap(), blog, "a folder alone is no file");
+
+    // What cannot be written stops the restore before the database is filled, so the same call works later.
+    let blocked = tempfile::tempdir().unwrap();
+    std::fs::write(blocked.path().join("instances"), "").unwrap();
+    let db = blocked.path().join("velesdb.db");
+    let again = || backup::restore(store, &name, &key, db.to_str().unwrap(), blocked.path());
+    assert!(again().await.is_err());
+    std::fs::remove_file(blocked.path().join("instances")).unwrap();
+    let shop = file(blocked.path(), "shop").parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&shop).unwrap();
+    std::fs::set_permissions(&shop, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // Root writes there anyway.
+    if tempfile::tempfile_in(&shop).is_err() {
+        assert!(again().await.is_err());
+    }
+    std::fs::set_permissions(&shop, std::fs::Permissions::from_mode(0o700)).unwrap();
+    again().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panel_copy_keeps_the_compose_files_on_sqlite() {
+    a_panel_copy_keeps_the_compose_files(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panel_copy_keeps_the_compose_files_on_postgres() {
+    match std::env::var("VELESDB_TEST_PG") {
+        Ok(u) => a_panel_copy_keeps_the_compose_files(Some(&u)).await,
+        Err(_) => eprintln!("skipped: VELESDB_TEST_PG is not set"),
+    }
+}
+
 /// A panel with the test server as its Postgres, and one instance on it: its address for this machine and its name.
 async fn shared_instance(p: &Server, name: &str) -> (String, String) {
     let new = json!({ "name": name, "host": "docker", "database": "shared", "image": "velesdb.invalid/none:1" });
