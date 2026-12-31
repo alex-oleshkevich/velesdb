@@ -927,7 +927,7 @@ async function driftNote() {
     const tables = [...new Set(d.data.map((c) => c.table))].join(', ');
     const done = (word) => async (r) => r && (toast(word), await loadSchema(), draw());
     return {
-        note: html`<div class="note">${icon('triangle-alert')}<span><div>${tables} changed outside migrations</div>${list}${d.cannot_record && html`<div class="faint">Cannot record: ${d.cannot_record}</div>`}</span><span class="sp"></span>${can('owner') && btn('Revert', { do: 'revert' })}${can('developer') && d.migration && btn('Record', { do: 'record' })}</div>`,
+        note: html`<div class="note">${icon('circle-alert')}<span><div>${tables} changed outside migrations</div>${list}${d.cannot_record && d.cannot_record.split('\n').map((l) => html`<div class="faint">Cannot record ${l}</div>`)}</span><span class="sp"></span>${can('owner') && btn('Revert', { do: 'revert' })}${can('developer') && d.migration && btn('Record', { do: 'record' })}</div>`,
         on: {
             record: () => ask('Record as a migration', [code(d.migration, 'toml')], 'Record', () => post('/admin/drift/record', { hash: d.hash })).then(done('Recorded')),
             revert: () => ask('Revert the changes by hand', [kv(d.data.map((c) => [c.table, c.text])), lack('What was added is dropped with its values, and no backup holds them')], 'Revert', () => post('/admin/drift/revert', { hash: d.hash }), { danger: true }).then(done('Reverted')),

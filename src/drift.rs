@@ -24,8 +24,18 @@ pub struct Item {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Def {
     Table,
-    Column { kind: String, required: bool, default: Option<String> },
-    Index { unique: bool, columns: Vec<String>, sql: String },
+    Column {
+        kind: String,
+        required: bool,
+        default: Option<String>,
+    },
+    /// `plain` is a whole B-tree over columns, the only index a migration says.
+    Index {
+        unique: bool,
+        plain: bool,
+        columns: Vec<String>,
+        sql: String,
+    },
     Key(String),
 }
 
@@ -64,7 +74,7 @@ pub async fn read(tx: &mut Tx, d: Dialect) -> Result<Shape> {
              from pragma_table_list t, pragma_table_xinfo(t.name) p
              where t.schema = 'main' and t.type = 'table' and t.name not like '\\_%' escape '\\'
                and t.name not like 'sqlite\\_%' escape '\\'",
-            "select m.tbl_name, m.name, l.\"unique\", c.name, m.sql
+            "select m.tbl_name, m.name, l.\"unique\", c.name, m.sql, not l.partial
              from sqlite_master m, pragma_index_list(m.tbl_name) l, pragma_index_info(m.name) c
              where m.type = 'index' and m.sql is not null and l.name = m.name
                and m.tbl_name not like '\\_%' escape '\\' order by m.name, c.seqno",
@@ -73,14 +83,19 @@ pub async fn read(tx: &mut Tx, d: Dialect) -> Result<Shape> {
              where t.schema = 'main' and t.type = 'table' and t.name not like '\\_%' escape '\\'",
         ),
         Dialect::Postgres => (
-            "select c.relname::text, a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull::int::int8,
-               pg_get_expr(e.adbin, e.adrelid)
-             from pg_attribute a join pg_class c on c.oid = a.attrelid
+            "select c.relname::text, a.attname::text,
+               format_type(a.atttypid, a.atttypmod) || coalesce((select ' collate \"' || o.collname || '\"'
+                 from pg_collation o where o.oid = a.attcollation and a.attcollation <> y.typcollation), ''),
+               a.attnotnull::int::int8, pg_get_expr(e.adbin, e.adrelid)
+             from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_type y on y.oid = a.atttypid
              left join pg_attrdef e on e.adrelid = a.attrelid and e.adnum = a.attnum
              where c.relnamespace = 'public'::regnamespace and c.relkind in ('r', 'p') and a.attnum > 0
-               and not a.attisdropped and c.relname not like '\\_%'",
-            "select c.relname::text, x.relname::text, i.indisunique::int::int8, a.attname::text, pg_get_indexdef(x.oid)
+               and not a.attisdropped and c.relname not like '\\_%'
+               and not exists (select 1 from pg_depend g where g.objid = c.oid and g.deptype = 'e') and not c.relispartition",
+            "select c.relname::text, x.relname::text, i.indisunique::int::int8, a.attname::text, pg_get_indexdef(x.oid),
+               (i.indpred is null and i.indexprs is null and h.amname = 'btree')::int::int8
              from pg_index i join pg_class c on c.oid = i.indrelid join pg_class x on x.oid = i.indexrelid
+             join pg_am h on h.oid = x.relam
              left join lateral unnest(i.indkey::int2[]) with ordinality k(n, at) on true
              left join pg_attribute a on a.attrelid = c.oid and a.attnum = k.n
              where c.relnamespace = 'public'::regnamespace and c.relname not like '\\_%'
@@ -101,9 +116,13 @@ pub async fn read(tx: &mut Tx, d: Dialect) -> Result<Shape> {
     }
     for r in tx.query(indexes, &[]).await? {
         let at = item(r[0].text(), "index", r[1].text());
-        let def = out.entry(at).or_insert(Def::Index { unique: r[2].truthy(), columns: vec![], sql: r[4].text() });
-        if let (Def::Index { columns, .. }, Some(c)) = (def, text(&r[3])) {
-            columns.push(c);
+        let empty = Def::Index { unique: r[2].truthy(), plain: r[5].truthy(), columns: vec![], sql: r[4].text() };
+        if let Def::Index { plain, columns, .. } = out.entry(at).or_insert(empty) {
+            match text(&r[3]) {
+                Some(c) => columns.push(c),
+                // An expression in place of a column.
+                None => *plain = false,
+            }
         }
     }
     for r in tx.query(keys, &[]).await? {
@@ -187,7 +206,15 @@ fn plain(kind: &str) -> String {
 }
 
 /// The field velesdb itself would make this column for, keeping `was` when the type still fits it.
-fn field_for(d: Dialect, was: Option<&Field>, kind: &str, required: bool, default: Option<&str>) -> Result<Field> {
+/// `same` says that nobody touched the default, so the one of the schema stays.
+fn field_for(
+    d: Dialect,
+    was: Option<&Field>,
+    kind: &str,
+    required: bool,
+    default: Option<&str>,
+    same: bool,
+) -> Result<Field> {
     let fits = |f: &Field| plain(&ddl::column_type(f, d)) == plain(kind);
     let scale = kind.strip_prefix("numeric(18,").and_then(|s| s.trim_end_matches(')').parse().ok());
     let made = [Kind::Text, Kind::Int, Kind::Float, Kind::Bool, Kind::Datetime, Kind::Date, Kind::Json]
@@ -199,8 +226,15 @@ fn field_for(d: Dialect, was: Option<&Field>, kind: &str, required: bool, defaul
         None => made.into_iter().find(fits).with_context(|| format!("{kind} is not a type velesdb makes"))?,
     };
     f.required = false;
-    f.default = None;
-    if let Some(sql) = default {
+    if !same {
+        f.default = None;
+        // SQLite keeps a decimal as a whole number, so its default cannot be read back.
+        ensure!(
+            d != Dialect::Sqlite || f.kind != Kind::Decimal || default.is_none(),
+            "set the default of a decimal in the schema"
+        );
+    }
+    if let Some(sql) = default.filter(|_| !same) {
         ensure!(crate::introspect::take_default(&mut f, false, sql), "velesdb cannot keep the default {sql}");
     }
     f.required = required;
@@ -212,6 +246,16 @@ pub fn migration(s: &Schema, d: Dialect, changes: &[Change]) -> Result<Migration
     let mut m = Migration { note: "Changed by hand, recorded".into(), ..Migration::default() };
     let mut indexes: BTreeMap<&str, Vec<Index>> = BTreeMap::new();
     let mut cannot = Vec::new();
+    // SQLite names the key of a link after its column, Postgres writes the column in the definition.
+    let gone = |table: &str, name: &str, def: &str| {
+        changes.iter().any(|x| {
+            let column = &x.item.name;
+            x.item.kind == "column"
+                && x.item.table == table
+                && x.now.is_none()
+                && (column == name || def.replace('"', "").contains(&format!("({column})")))
+        })
+    };
     for c in changes {
         let Item { table, kind, name } = &c.item;
         let Some(t) = s.tables.get(table) else {
@@ -235,7 +279,8 @@ pub fn migration(s: &Schema, d: Dialect, changes: &[Change]) -> Result<Migration
                     cannot.push(format!("{}: names are up to 28 lowercase letters, digits and _", c.text()));
                     continue;
                 }
-                match field_for(d, field, kind, *required, default.as_deref()) {
+                let same = matches!(&c.was, Some(Def::Column { default: was, .. }) if was == default);
+                match field_for(d, field, kind, *required, default.as_deref(), same) {
                     Ok(f) => {
                         let set = SetField { table: table.clone(), name: name.clone(), replace: false, field: f };
                         if field.is_some() { m.change_field.push(set) } else { m.add_field.push(set) }
@@ -255,15 +300,16 @@ pub fn migration(s: &Schema, d: Dialect, changes: &[Change]) -> Result<Migration
                     }
                     list.retain(|x| *x != ix);
                 }
-                if let Some(Def::Index { unique, columns, sql }) = now {
-                    let plain = !columns.is_empty() && !sql.to_ascii_lowercase().contains(" where ");
-                    if plain {
+                if let Some(Def::Index { unique, plain, columns, .. }) = now {
+                    if *plain {
                         list.push(Index { fields: columns.clone(), unique: *unique });
                     } else {
-                        cannot.push(format!("{}: it is partial or on an expression", c.text()));
+                        cannot.push(format!("{}: it is partial, on an expression or not a B-tree", c.text()));
                     }
                 }
             }
+            // The key of a link goes away with its column.
+            ("key", Some(Def::Key(def)), None) if gone(table, name, def) => {}
             _ => cannot.push(format!("{}: a migration cannot say this", c.text())),
         }
     }
@@ -403,6 +449,18 @@ async fn revert_postgres(tx: &mut Tx, s: &Schema, known: &Shape, changes: &[Chan
             ("column", None, _) => tx.batch(&format!("alter table {} drop column {name}", table(c))).await?,
             ("column", Some(Def::Column { kind, required, default }), now) => {
                 let head = format!("alter table {} alter column {name}", table(c));
+                // A column of the schema comes back as velesdb makes it, computed ones included.
+                let ours = s
+                    .tables
+                    .get(&c.item.table)
+                    .and_then(|t| t.all_fields().find(|(n, f)| columns(n, f).contains(&c.item.name)));
+                if now.is_none() && ours.as_ref().is_some_and(|(_, f)| f.computed.is_some()) {
+                    let (n, f) = ours.expect("checked above");
+                    for sql in ddl::add_field(s, &c.item.table, &n, &f, d) {
+                        tx.batch(&sql).await?;
+                    }
+                    continue;
+                }
                 if now.is_none() {
                     tx.batch(&format!("alter table {} add column {name} {kind}", table(c))).await?;
                 } else {

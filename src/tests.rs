@@ -5078,6 +5078,15 @@ both!(changes_by_hand_are_seen_recorded_and_reverted, s, {
     s.ok("POST", "/api/parts", As::Admin, Some(json!({ "label": "bolt", "size": 3.0 }))).await;
     s.undo().await;
 
+    // Indexes a migration cannot say are not turned into plain ones.
+    let odd = "create index by_low on parts (lower(label)); create index by_some on parts (size) where size > 0;";
+    by_hand(&s, odd).await;
+    let (_, v) = drift(&s).await;
+    let why = v["cannot_record"].as_str().unwrap();
+    assert!(why.contains("by_low") && why.contains("by_some"), "{v:#}");
+    s.ok("POST", "/admin/drift/revert", As::Admin, Some(json!({ "hash": v["hash"] }))).await;
+    assert_eq!(drift(&s).await.0, [""; 0]);
+
     by_hand(&s, "alter table parts add column sku text; create index by_sku on parts (sku);").await;
     let (seen, v) = drift(&s).await;
     assert_eq!(seen, ["column parts.sku added", "index by_sku of parts added"]);
@@ -5139,4 +5148,22 @@ both!(a_float_becomes_an_int_when_every_value_is_whole, s, {
     s.ok("PATCH", &one, As::Admin, Some(json!({ "size": 4.0 }))).await;
     s.ok("POST", "/admin/schema/apply", As::Admin, body).await;
     assert_eq!(s.count("select size from parts").await, 4);
+});
+
+both!(a_link_dropped_by_hand_is_recorded, s, {
+    with_parts(&s, "parts", "label = { type = \"text\" }\nowner = { type = \"link\", to = \"users\" }").await;
+    if matches!(s.app.db, crate::db::Db::Sqlite(_)) {
+        // A key of a table cannot be dropped alone, so the table is made again, as a person would.
+        let again = "drop table parts; create table parts (id text primary key not null, created_at text not null,
+            updated_at text not null, label text) strict;";
+        by_hand(&s, again).await;
+    } else {
+        by_hand(&s, "alter table parts drop column owner cascade").await;
+    }
+    let (seen, v) = drift(&s).await;
+    assert!(seen.contains(&"column parts.owner removed".to_string()), "{seen:?}");
+    assert!(v["cannot_record"].is_null(), "{v:#}");
+    s.ok("POST", "/admin/drift/record", As::Admin, Some(json!({ "hash": v["hash"] }))).await;
+    assert_eq!(drift(&s).await.0, [""; 0]);
+    s.ok("POST", "/api/parts", As::Admin, Some(json!({ "label": "nut" }))).await;
 });
