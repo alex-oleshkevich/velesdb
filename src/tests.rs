@@ -1759,12 +1759,13 @@ async fn a_neighbour_cannot_keep_a_login_open() {
 async fn a_panel_copy_keeps_the_compose_files(database: Option<&str>) {
     use std::os::unix::fs::PermissionsExt;
     let p = Server::start_as(database, Some(setup())).await;
-    for name in ["shop", "gone"] {
+    for name in ["shop", "gone", "blog"] {
         let new = json!({ "name": name, "host": "docker", "database": "sqlite", "image": "velesdb.invalid/none:1" });
         p.ok("POST", "/panel/instances", As::Admin, Some(new)).await;
     }
     let file = |data: &std::path::Path, name: &str| data.join("instances").join(name).join("compose.yaml");
     let made = p._dir.path().join("data");
+    let blog = std::fs::read_to_string(file(&made, "blog")).unwrap();
     let text = std::fs::read_to_string(file(&made, "shop")).unwrap() + "# edited by hand\n";
     std::fs::write(file(&made, "shop"), &text).unwrap();
     std::fs::remove_file(file(&made, "gone")).unwrap();
@@ -1790,8 +1791,19 @@ async fn a_panel_copy_keeps_the_compose_files(database: Option<&str>) {
     let used = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(file(used.path(), "shop").parent().unwrap()).unwrap();
     std::fs::write(file(used.path(), "shop"), "newer").unwrap();
+    std::fs::create_dir_all(file(used.path(), "blog").parent().unwrap()).unwrap();
     restored(used.path()).await;
     assert_eq!(std::fs::read_to_string(file(used.path(), "shop")).unwrap(), "newer");
+    assert_eq!(std::fs::read_to_string(file(used.path(), "blog")).unwrap(), blog, "a folder alone is no file");
+
+    // What cannot be written stops the restore before the database is filled, so the same call works later.
+    let blocked = tempfile::tempdir().unwrap();
+    std::fs::write(blocked.path().join("instances"), "").unwrap();
+    let db = blocked.path().join("velesdb.db");
+    let again = || backup::restore(store, &name, &key, db.to_str().unwrap(), blocked.path());
+    assert!(again().await.is_err());
+    std::fs::remove_file(blocked.path().join("instances")).unwrap();
+    again().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

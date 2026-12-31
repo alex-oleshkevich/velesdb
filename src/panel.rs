@@ -5,6 +5,7 @@ use crate::db::Who;
 use crate::error::{Error, Result};
 use crate::http::{Body2, Caller, St, redirect, set_cookie};
 use crate::jobs;
+use crate::services::{BlobStore, Disk};
 use crate::sql::Dialect;
 use crate::value::{Row, iso, now_ms};
 use anyhow::{Context, bail, ensure};
@@ -649,32 +650,44 @@ fn good_name(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-/// The compose files of these instances. They hold passwords and keys: only a sealed copy takes them.
-pub fn composes(app: &App, names: &[String]) -> anyhow::Result<BTreeMap<String, String>> {
+/// The compose files of the instances the panel made, by name. They hold passwords and keys: only a sealed copy takes them.
+pub async fn composes(app: &App, tx: &mut crate::db::Tx) -> anyhow::Result<BTreeMap<String, String>> {
     let mut files = BTreeMap::new();
-    for name in names {
-        let path = panel(app)?.folder.join(name).join(FILE);
+    let Some(p) = &app.panel else { return Ok(files) };
+    for r in tx.query("select name from _instances where host is not null", &[]).await? {
+        let path = p.folder.join(r[0].text()).join(FILE);
         match std::fs::read_to_string(&path) {
-            Ok(text) => files.insert(name.clone(), text),
+            Ok(text) => {
+                files.insert(r[0].text(), text);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 tracing::warn!("the copy has no {}, it is gone", path.display());
-                None
             }
             Err(e) => return Err(anyhow::Error::from(e).context(format!("cannot read {}", path.display()))),
-        };
+        }
     }
     Ok(files)
 }
 
-/// Puts them back. A folder that is there stays as it is: it is newer than the copy.
-pub fn put_composes(data: &File, files: &BTreeMap<String, String>) -> anyhow::Result<()> {
-    for (name, text) in files {
+/// Comes before the database is filled: a restore that cannot write stops while it can still be run again.
+pub fn compose_folders(data: &File, files: &BTreeMap<String, String>) -> anyhow::Result<()> {
+    for name in files.keys() {
         ensure!(good_name(name), "the backup names an instance {name:?}");
-        match save(&data.join(FOLDER).join(name), text) {
-            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
-                return Err(anyhow::Error::from(e).context(format!("cannot write the compose file of {name}")));
-            }
-            _ => {}
+        let dir = data.join(FOLDER).join(name);
+        crate::app::private_dir(&dir).with_context(|| format!("cannot make {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// A file that is there stays: it is newer than the copy.
+pub async fn put_composes(data: &File, files: &BTreeMap<String, String>) -> anyhow::Result<()> {
+    let folder = Disk(data.join(FOLDER));
+    for (name, text) in files {
+        let path = folder.0.join(name).join(FILE);
+        if path.try_exists()? {
+            eprintln!("{} is there, the copy does not replace it", path.display());
+        } else {
+            folder.put(&format!("{name}/{FILE}"), text.clone().into_bytes()).await?;
         }
     }
     Ok(())

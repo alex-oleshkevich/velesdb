@@ -120,6 +120,8 @@ pub async fn create(app: &App, store: &dyn BlobStore) -> Result<String> {
     let name = format!("{}-{}", iso(now_ms())[..19].replace(':', "-"), crypto::hex(&crypto::random::<3>()));
     let mut w = Writer { store, key: &key, name: &name, buf: vec![], parts: vec![] };
     let mut tx = app.db.read(Who::Admin).await?;
+    // Before the first part goes out: a file that cannot be read must not leave parts without a manifest.
+    let compose = crate::panel::composes(app, &mut tx).await?;
     let scope = app.scope(&schema, None);
     let mut rows = BTreeMap::new();
     for table in schema.tables.keys() {
@@ -137,7 +139,7 @@ pub async fn create(app: &App, store: &dyn BlobStore) -> Result<String> {
         }
         rows.insert(table.clone(), n);
     }
-    let (mut blobs, mut made) = (Vec::new(), Vec::new());
+    let mut blobs = Vec::new();
     for (table, by) in SYSTEM.into_iter().chain(app.panel.is_some().then_some(INSTANCES)) {
         w.line(&json!({ "system": table })).await?;
         // ponytail: these tables are read whole; page them by `by` when one has millions of rows.
@@ -147,10 +149,6 @@ pub async fn create(app: &App, store: &dyn BlobStore) -> Result<String> {
             let r = crate::db::row_of(&a.columns, r);
             if table == "_files" {
                 blobs.push(r["sha256"].as_str().unwrap_or_default().to_string());
-            }
-            // An instance with a host is one the panel made.
-            if table == INSTANCES.0 && !r["host"].is_null() {
-                made.push(r["name"].as_str().unwrap_or_default().to_string());
             }
             w.line(&Json::Object(r)).await?;
         }
@@ -198,7 +196,7 @@ pub async fn create(app: &App, store: &dyn BlobStore) -> Result<String> {
         schema: schema.to_toml(),
         settings: app.state("settings").await?,
         state,
-        compose: if made.is_empty() { BTreeMap::new() } else { crate::panel::composes(app, &made)? },
+        compose,
         secret: crypto::hex(&app.secret),
         rows,
         parts: w.parts,
@@ -386,6 +384,7 @@ pub async fn restore(
     let raw: Vec<u8> =
         (0..m.secret.len() / 2).filter_map(|k| u8::from_str_radix(m.secret.get(k * 2..k * 2 + 2)?, 16).ok()).collect();
     ensure!(raw.len() == 32, "the backup holds a damaged secret");
+    crate::panel::compose_folders(data, &m.compose)?;
     let db = Db::open(database, &raw).await?;
     load(&db, store, name, key, &m).await?;
     let files = crate::services::Disk(data.join("files"));
@@ -393,7 +392,7 @@ pub async fn restore(
         let body = open_blob(store, sha, key).await?;
         files.put(&crate::files::blob_key(sha), body).await?;
     }
-    crate::panel::put_composes(data, &m.compose)?;
+    crate::panel::put_composes(data, &m.compose).await?;
     // Last: with it in place the folder counts as a project.
     write_secret(&secret, &raw)?;
     Ok(m)
