@@ -25,6 +25,19 @@ Limits a minute for an address, a person, a key and a table are in the settings.
 
 The rights of the studio team need the header `x-velesdb-admin: 1`. Without it an owner is an ordinary person and the rules apply.
 
+## Files
+
+| Request | Does |
+|---|---|
+| `POST /files` | a `multipart/form-data` form; every part with a file name is saved, and the answer is `{"data":[{"id","name","mime","size","sha256",…}]}`. A visitor cannot upload |
+| `GET /files/{id}` | the content; `Range` works, `?download` saves instead of showing |
+| `POST /files/{id}/link` | `{"minutes":60}`, up to a week: `{"url"}` that works without signing in |
+| `DELETE /files/{id}` | a file that no row holds |
+
+A row holds files by their ids in a `files` field: `{"photo":["…"]}`. A person gives a row only files they uploaded. Whoever reads that field reads the file; before that only its owner. A file that no row holds is removed a day after its upload, or later.
+
+`413` with `too_large` means one file is over the limit of the project, with `quota` that the files of the person would be over `file_quota_mb` together. Then nothing of the form is saved. A file of a deleted row still counts while the row waits in the trash or keeps its versions. The studio team, with `x-velesdb-admin: 1`, and server keys have no quota.
+
 ## Accounts
 
 | Request | Does |

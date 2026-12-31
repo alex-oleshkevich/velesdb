@@ -32,6 +32,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["float_roundtrip", "preserve_order", "raw_value"] }
 sha1 = "0.11"
 sha2 = "0.11.3"
+tempfile = "3.27.0"
 thiserror = "2.0.27"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "fs", "io-util", "io-std", "process"] }
 tokio-postgres = "0.7.19"
@@ -57,6 +58,4 @@ lto = "thin"
 strip = true
 
 [dev-dependencies]
-
-tempfile = "3.27.0"
 wat = "1.264.0"
