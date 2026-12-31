@@ -116,6 +116,8 @@ pub struct App {
     pub files: tokio::sync::RwLock<()>,
     /// Held from the count of a person's files to their new row, or two uploads at once would both fit.
     pub quota: tokio::sync::Mutex<()>,
+    /// Taken by the id of a resumable upload.
+    pub finishing: [tokio::sync::Mutex<()>; 16],
     /// A backup in the making and the removal of unused backup files keep out of each other's way.
     pub backing: tokio::sync::Mutex<()>,
     pub job_ready: Notify,
@@ -226,6 +228,7 @@ impl App {
             migrating: tokio::sync::Mutex::new(()),
             files: tokio::sync::RwLock::new(()),
             quota: tokio::sync::Mutex::new(()),
+            finishing: Default::default(),
             backing: tokio::sync::Mutex::new(()),
             job_ready: Notify::new(),
             written: Notify::new(),
