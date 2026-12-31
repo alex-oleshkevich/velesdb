@@ -310,7 +310,7 @@ pub fn pool_of(mut cfg: tokio_postgres::Config) -> anyhow::Result<deadpool_postg
 
 /// On a shared server a neighbour that may create roles can take a name first. It keeps the admin option then, and with it
 /// the way to a new password and into the data.
-async fn own_role(c: &tokio_postgres::Client, role: &str) -> anyhow::Result<()> {
+async fn no_other_admin(c: &tokio_postgres::Client, role: &str) -> anyhow::Result<()> {
     let sql = "select m.rolname::text from pg_auth_members a join pg_roles m on m.oid = a.member
                where a.roleid = (select oid from pg_roles where rolname = $1) and a.admin_option and not m.rolsuper
                  and m.rolname <> current_user and m.oid <> (select datdba from pg_database where datname = current_database())";
@@ -319,8 +319,16 @@ async fn own_role(c: &tokio_postgres::Client, role: &str) -> anyhow::Result<()> 
     let (role, who) = (crate::sql::ident(role), crate::sql::ident(&who));
     anyhow::bail!(
         "the role {role} of this database is in the hands of {who}, who could read all data with it. \
-         If you do not know {who}, drop {role} as a superuser. If you do, run as a superuser: revoke {role} from {who} cascade"
+         If you do not know {who}, let an administrator of the server drop {role}. \
+         If you do, let the administrator run: revoke {role} from {who} cascade"
     )
+}
+
+/// Postgres 16 notes who made a role as a grant from its first superuser, and nobody else can make such a grant.
+async fn made_by_me(c: &tokio_postgres::Client, role: &str) -> anyhow::Result<bool> {
+    let sql = "select 1 from pg_auth_members a join pg_roles r on r.oid = a.roleid join pg_roles m on m.oid = a.member
+               where r.rolname = $1 and m.rolname = current_user and a.admin_option and a.grantor = 10";
+    Ok(c.query_opt(sql, &[&role]).await?.is_some())
 }
 
 impl Pg {
@@ -338,29 +346,47 @@ impl Pg {
         let reader = reader_of(&self.app_role);
         let direct = direct_of(&self.app_role);
         // `create` fails for a name that somebody takes after this look.
+        let logins = [
+            (&self.app_role, crate::crypto::derive_hex(secret, "postgres-app-login"), &self.app),
+            (&reader, crate::crypto::derive_hex(secret, "postgres-read-login"), &self.reader),
+        ];
         let mut known = Vec::new();
         for r in [&self.app_role, &reader, &direct] {
             if c.query_opt("select 1 from pg_roles where rolname = $1", &[r]).await?.is_some() {
-                own_role(&c, r).await?;
+                no_other_admin(&c, r).await?;
                 known.push(r.as_str());
             }
         }
-        let verb = |r: &str| if known.contains(&r) { "alter" } else { "create" };
-        for (name, purpose, to) in
-            [(&self.app_role, "postgres-app-login", &self.app), (&reader, "postgres-read-login", &self.reader)]
-        {
-            let password = crate::crypto::derive_hex(secret, purpose);
-            let role = crate::sql::ident(name);
-            // Without `nosuperuser`, which is the default: Postgres lets only a superuser name it in `alter`.
-            c.batch_execute(&format!("{} role {role} login noinherit password '{password}'", verb(name))).await?;
-            *to.lock().expect("not poisoned") = Some(pool(&self.url, Some((name, &password)))?);
+        // A role that somebody else made is never taken over. A session that once did `set role` stays that role and can
+        // change its password, also when no grant is left and no list of sessions shows it.
+        let (mut ours, mut by_password) = (true, 0);
+        for (name, password, _) in &logins {
+            if known.contains(&name.as_str()) && !made_by_me(&c, name).await? {
+                let yes = self.takes(name, password, used).await?;
+                (ours, by_password) = (ours && yes, by_password + i32::from(yes));
+            }
         }
-        c.batch_execute(&format!("{} role {} nologin password null", verb(&direct), crate::sql::ident(&direct)))
-            .await?;
-        if !used {
-            // Whoever made the roles before the first start may still be inside with one of them.
-            let sql = "select pg_terminate_backend(pid) from pg_stat_activity where usename::text = any($1) and datname = current_database()";
-            c.query(sql, &[&known]).await?;
+        // This one has no password. All three are made at once, so it goes with the other two.
+        ours = ours && (!known.contains(&direct.as_str()) || by_password == 2 || made_by_me(&c, &direct).await?);
+        if !ours {
+            let all = known.iter().map(|r| crate::sql::ident(r)).collect::<Vec<_>>().join(", ");
+            // In a database that was in use rights hang on the roles. The next start gives them again.
+            let rights = if used { format!("drop owned by {all}; ") } else { String::new() };
+            anyhow::bail!(
+                "this Postgres server already has {all}, and this project cannot tell that it made them: whoever did could read \
+                 all data. If nothing else uses them, let an administrator of the server run in this database: {rights}drop role {all}"
+            );
+        }
+        let verb = |r: &str| if known.contains(&r) { "alter" } else { "create" };
+        let mut sql = format!("{} role {} nologin password null", verb(&direct), crate::sql::ident(&direct));
+        for (name, password, _) in &logins {
+            // Without `nosuperuser`, which is the default: Postgres lets only a superuser name it in `alter`.
+            sql += &format!("; {} role {} login noinherit password '{password}'", verb(name), crate::sql::ident(name));
+        }
+        // One batch is one transaction: a crash leaves all three or none.
+        c.batch_execute(&sql).await?;
+        for (name, password, to) in &logins {
+            *to.lock().expect("not poisoned") = Some(pool(&self.url, Some((name, password)))?);
         }
         c.batch_execute(&format!(
             "create schema if not exists velesdb; grant usage on schema velesdb, public to {}, {}",
@@ -387,6 +413,23 @@ impl Pg {
         ))
         .await?;
         Ok(())
+    }
+
+    /// Only this project knows the password. A server that takes any proves nothing, but one that is in use may go on.
+    async fn takes(&self, role: &str, password: &str, used: bool) -> anyhow::Result<bool> {
+        use tokio_postgres::error::SqlState as S;
+        let enter = async |password: &str| match pool(&self.url, Some((role, password)))?.get().await {
+            Ok(_) => Ok(true),
+            Err(deadpool_postgres::PoolError::Backend(e))
+                if e.code().is_some_and(|c| {
+                    [S::INVALID_PASSWORD, S::INVALID_AUTHORIZATION_SPECIFICATION, S::INSUFFICIENT_PRIVILEGE].contains(c)
+                }) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(anyhow::Error::from(e).context(format!("cannot tell whose role {role} is"))),
+        };
+        Ok(enter(password).await? && (used || !enter(&crate::crypto::token("no")).await?))
     }
 
     /// The address of this database for another login.

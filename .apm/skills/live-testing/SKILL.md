@@ -16,7 +16,7 @@ cp target/debug/velesdb $SCRATCH/ && cd $SCRATCH && ./velesdb init
 - The link that makes the first owner is printed only to a terminal. Without one run `script -qfc "./velesdb dev ..." out.log`, or `velesdb owner <email>` with the password on stdin.
 - `--test-services` turns on the test sign-in provider, and letters with sign-in links are readable in Mail, Sent. Without it they are sealed.
 - Postgres is a container of your own. Agents here run inside a container too (`/.dockerenv` exists), so a published port is not reachable; share the network instead:
-  `docker run -d --rm --name velesdb-<task> --network container:$(hostname) --tmpfs /var/lib/postgresql -e POSTGRES_PASSWORD=t pgvector/pgvector:0.8.3-pg18 -c port=PORT -c listen_addresses=127.0.0.1`
+  `docker run -d --rm --name velesdb-<task> --network container:$(hostname) --tmpfs /var/lib/postgresql -e POSTGRES_PASSWORD=t -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 pgvector/pgvector:0.8.3-pg18 -c port=PORT -c listen_addresses=127.0.0.1`
   The address `postgres://postgres:t@127.0.0.1:PORT/postgres` in `VELESDB_TEST_PG` turns on the Postgres half of the tests. `VELESDB_TEST_PG_PLAIN` is the same for a server without pgvector, `postgres:18-alpine`.
 
 ## Through the API

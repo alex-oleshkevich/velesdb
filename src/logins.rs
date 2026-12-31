@@ -78,12 +78,21 @@ pub async fn drop_one(app: &App, who: &str, login: &str) -> Result<()> {
         return Err(Error::not_found());
     }
     app.audit(who, "login.drop", login, json!({})).await?;
-    tidy(app).await
+    // Trouble with another login is for the log: this one is what the person asked about.
+    match sweep(app).await?.into_iter().find(|(l, _)| l == login) {
+        Some((_, e)) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Removes logins of people who are gone. Without its row in `_logins` a login already sees nothing of anybody.
 pub async fn tidy(app: &App) -> Result<()> {
-    let Ok(p) = pg(app) else { return Ok(()) };
+    sweep(app).await?.into_iter().next().map_or(Ok(()), |(_, e)| Err(e))
+}
+
+/// Gives the logins that are still open.
+async fn sweep(app: &App) -> Result<Vec<(String, Error)>> {
+    let Ok(p) = pg(app) else { return Ok(vec![]) };
     let start = prefix(p);
     // On a shared server a neighbour can make a role with such a name, but not a member of this one.
     let sql = "select rolname::text from pg_roles r where starts_with(rolname, $1) and length(rolname) = $2
@@ -92,11 +101,11 @@ pub async fn tidy(app: &App) -> Result<()> {
     let size = i64::try_from(start.len() + 8).map_err(Error::internal)?;
     let gone = app.db.admin_read(sql, &[start.into(), size.into(), crate::db::direct_of(&p.app_role).into()]).await?;
     // Every door shuts first, each on its own: a role that cannot be shut or dropped must not keep the others open.
-    let mut open = Ok(());
+    let mut open = Vec::new();
     for r in &gone {
         if let Err(e) = shut(app, r).await {
             tracing::error!("{} is still open: {e}", r[0].text());
-            open = Err(e);
+            open.push((r[0].text(), e));
         }
     }
     for r in &gone {
@@ -110,7 +119,7 @@ pub async fn tidy(app: &App) -> Result<()> {
             tracing::warn!("{l} could not be dropped: {e}");
         }
     }
-    open
+    Ok(open)
 }
 
 async fn shut(app: &App, login: &[Val]) -> Result<()> {

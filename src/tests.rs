@@ -1315,30 +1315,42 @@ async fn a_neighbour_cannot_prepare_the_roles_of_a_database() {
         n.batch_execute(&format!("drop role {role}")).await.unwrap();
     }
 
-    // The one who made them is gone and nobody holds them, but a session and a password are left.
-    let helper = format!("{db}_h");
+    // The one who made them is gone and nobody holds them, but a session goes on as the role under another name.
+    let (helper, app) = (format!("{db}_h"), format!("{db}_app"));
     n.batch_execute(&format!("create role {helper} login createrole password 'n'")).await.unwrap();
     let h = enter_as(&admin, &helper).await.unwrap();
-    let mut inside = Vec::new();
-    for role in ["app", "read", "direct"].map(|r| format!("{db}_{r}")) {
-        h.batch_execute(&format!("create role {role} login password 'n'")).await.unwrap();
-        inside.push(enter_as(&url, &role).await.unwrap());
+    let roles = ["app", "read", "direct"].map(|r| format!("{db}_{r}"));
+    for role in &roles {
+        h.batch_execute(&format!("create role {role}; grant {role} to {bad} with set true")).await.unwrap();
     }
+    n.batch_execute(&format!("set role {app}")).await.unwrap();
+    h.batch_execute(&format!("revoke {} from {bad}", roles.join(", "))).await.unwrap();
     drop(h);
-    n.batch_execute(&format!("drop role {helper}")).await.unwrap();
-    open(&url).await.unwrap();
-    for c in inside {
-        let mut tries = 0;
-        while c.simple_query("select 1").await.is_ok() {
-            tries += 1;
-            assert!(tries < 100, "a session from before the first start goes on");
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    enter_as(&admin, &bad).await.unwrap().batch_execute(&format!("drop role {helper}")).await.unwrap();
+    let mut advice = String::new();
+    // The second time like a copy of `pg_dump`: it has the state of the project, and the roles are still not its own.
+    let mark = crate::db::owner_mark(b"secret");
+    let state = format!(
+        "create table _state (key text primary key, value text); insert into _state values ('owner', '{mark}'); alter table _state owner to {owner}"
+    );
+    let (own_c, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    for used in [false, true] {
+        if used {
+            own_c.batch_execute(&state).await.unwrap();
+        }
+        for url in [&own, &url] {
+            let e = open(url).await.expect_err("roles of somebody else").to_string();
+            advice = e.split_once("in this database: ").expect(&e).1.to_string();
+            assert_eq!(advice.contains("drop owned by"), used, "{e}");
         }
     }
-    let direct = format!("{db}_direct");
-    assert!(enter_as(&url, &direct).await.is_err(), "nobody signs in as this role");
+    own_c.batch_execute(&advice).await.unwrap();
+    open(&url).await.unwrap();
+    n.batch_execute(&format!("alter role {app} password 'n'")).await.expect_err("it is another role now");
+    assert!(enter_as(&url, &app).await.is_err());
 
-    // What was there before goes on: made by a superuser, by the owner of the database, and used by the other one.
+    // What was there before goes on: made by the owner of the database, and used by a superuser too.
     open(&url).await.unwrap();
     let url = fresh_database(&admin).await;
     let db = url.rsplit_once('/').unwrap().1;
@@ -1347,6 +1359,34 @@ async fn a_neighbour_cannot_prepare_the_roles_of_a_database() {
     for url in [&own, &own, &url, &own] {
         open(url).await.unwrap();
     }
+    // A new database under the name of an old one takes its roles only with the same secret.
+    c.batch_execute(&format!("drop database {db} with (force)")).await.unwrap();
+    c.batch_execute(&format!("create database {db} owner {owner}")).await.unwrap();
+    crate::db::Db::open(&url, b"another").await.map(drop).expect_err("made by another project");
+    open(&url).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_gives_new_roles_their_rights_again() {
+    let Ok(admin) = std::env::var("VELESDB_TEST_PG") else {
+        return eprintln!("skipped: VELESDB_TEST_PG is not set");
+    };
+    let s = Server::start(Some(&admin)).await;
+    let (c, conn) = tokio_postgres::connect(&s.app.config.database, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let db = s.app.config.database.rsplit_once('/').unwrap().1;
+    let all = ["app", "read", "direct"].map(|r| format!("{db}_{r}")).join(", ");
+    c.batch_execute(&format!("drop owned by {all}; drop role {all}")).await.unwrap();
+    let again = App::open(Config { ..s.app.config.clone() }).await.unwrap();
+    let schema = again.schema();
+    let anna = s.ok("POST", "/api/users", As::Admin, Some(json!({ "name": "anna", "email": "a@x.de" }))).await;
+    s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "x", "assignee": anna["id"] }))).await;
+    let rights = "select count(*) from pg_policies where roles = array[$1::name]";
+    assert!(c.query_one(rights, &[&format!("{db}_app")]).await.unwrap().get::<_, i64>(0) > 0);
+    let me = again.auth_of(anna["id"].as_str().unwrap(), 0).await.unwrap().unwrap();
+    let mut tx = again.db.read(crate::db::Who::Person(&me)).await.unwrap();
+    let rows = again.scope(&schema, Some(&me)).dump(&mut tx, "visits", "", 10).await.unwrap();
+    assert_eq!(rows.len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1403,6 +1443,8 @@ async fn a_neighbour_cannot_keep_a_login_open() {
     let open = "select rolname::text from pg_roles where rolname::text = any($1) and rolcanlogin";
     let left: Vec<String> = c.query(open, &[&all]).await.unwrap().iter().map(|r| r.get(0)).collect();
     assert_eq!(left, all[..1]);
+    let l = s.ok("POST", "/admin/logins", As::Admin, Some(json!({ "name": "e", "role": "user" }))).await;
+    s.ok("DELETE", &format!("/admin/logins/{}", l["login"].as_str().unwrap()), As::Admin, None).await;
     assert_eq!(s.count(&format!("select count(*) from pg_roles where rolname = '{planted}'")).await, 1);
 }
 
