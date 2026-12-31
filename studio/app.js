@@ -383,7 +383,7 @@ export const pins = () => JSON.parse(localStorage.pins || '[]');
 export const pin = (t) => (localStorage.pins = JSON.stringify(pins().includes(t) ? pins().filter((x) => x !== t) : [...pins(), t]));
 const tableLink = (t) => [`data/${encodeURIComponent(t)}`, t, t === 'users' ? 'lock' : 'table', project.counts[t]];
 const dataNav = () => [
-    ['', [['tables', 'All tables', 'layers'], ['diagram', 'Diagram', 'waypoints'], ['sql', 'SQL', 'terminal'], ['queries', 'Queries', 'braces'], ['changes', 'Changes', 'file-diff']]],
+    ['', [['tables', 'All tables', 'layers'], ['diagram', 'Diagram', 'waypoints'], ['sql', 'SQL', 'terminal'], ['queries', 'Queries', 'braces'], ['channels', 'Channels', 'radio'], ['changes', 'Changes', 'file-diff']]],
     ...[['Pinned', pins().filter((t) => schema().tables[t]).map(tableLink)]].filter(([, l]) => l.length),
     ['Tables', Object.keys(schema().tables).filter((t) => !pins().includes(t)).map(tableLink)],
 ];

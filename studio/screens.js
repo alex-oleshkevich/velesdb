@@ -894,6 +894,30 @@ screens.roles = async ([n]) => {
         side: n && html`${sec(n === 'new' ? 'New role' : n, ib('x', 'Close', { href: '#roles' }))}${editor([...(n === 'new' ? [{ name: 'name', label: 'Name' }] : []), { name: 'can', label: 'Permissions', type: 'area', value: (r?.can || []).join(', '), ph: 'visits:create' }, { name: 'mfa', label: 'Require two-factor', type: 'bool', value: r?.mfa }], 'Save', { extra: n !== 'new' && html`${btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>` })}`,
     };
 };
+screens.channels = async ([n]) => {
+    const all = schema().channels || {};
+    const fresh = n === 'new';
+    const c = fresh ? {} : all[n];
+    if (n && !c) return { title: n, sec: 'data', at: 'channels', back: 'channels', main: none('No such channel') };
+    const rule = (x) => (x ? mono(x) : html`<span class="faint">Closed</span>`);
+    return {
+        title: 'Channels', sec: 'data', at: 'channels', detail: !!n, back: n ? 'channels' : 'tables', w: 400,
+        acts: [can('developer') && btn('New channel', { i: 'plus', k: 'p', href: '#channels/new' })],
+        on: {
+            save: async (v) => {
+                if (fresh) named(v);
+                const name = fresh ? v.name.trim() : n;
+                if (fresh && all[name]) throw { message: '', fields: { name: 'already exists' } };
+                const next = Object.fromEntries(['listen', 'say'].map((k) => [k, v[k].trim()]).filter(([, x]) => x));
+                await edit((s) => ((s.channels ??= {})[name] = next), null, { [`channels.${name}`]: 'name', [`channels.${name}.listen`]: 'listen', [`channels.${name}.say`]: 'say' });
+                go('channels');
+            },
+            drop: async () => (await edit((s) => delete s.channels[n]), go('channels')),
+        },
+        main: grid([{ h: 'Channel', m: 't', v: ([k]) => html`${k} ${!project.schema.channels?.[k] && tag('New', 'b')}` }, { h: 'Listen', m: 's', v: ([, x]) => rule(x.listen), small: ([, x]) => html`Listen ${rule(x.listen)}, send ${rule(x.say)}` }, { h: 'Send', v: ([, x]) => rule(x.say) }], Object.entries(all), { href: ([k]) => `#channels/${enc(k)}`, id: ([k]) => k, at: n }),
+        side: n && html`${sec(fresh ? 'New channel' : n, ib('x', 'Close', { href: '#channels' }))}${editor([...(fresh ? [{ name: 'name', label: 'Name', ph: 'room' }] : []), { name: 'listen', label: 'Listen rule', type: 'area', rows: 3, value: c.listen, ph: 'Closed' }, { name: 'say', label: 'Send rule', type: 'area', rows: 3, value: c.say, ph: 'Closed' }], 'Save', { extra: !fresh && html`${btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>` })}`,
+    };
+};
 screens.api = async ([t], q) => {
     const lang = q.lang || 'js';
     const base = location.origin;
