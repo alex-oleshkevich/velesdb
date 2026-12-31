@@ -2,12 +2,12 @@
 use crate::schema::{Field, Kind, Schema};
 use crate::sql::Dialect;
 use sqlparser::ast::{
-    BinaryOperator, DataType, Expr, Ident, ObjectName, ObjectNamePart, Query, Select, SetExpr, Statement, TableAlias,
-    TableFactor, VisitMut, VisitorMut,
+    BinaryOperator, DataType, Expr, Ident, JoinOperator, ObjectName, ObjectNamePart, Query, Select, SetExpr, Statement,
+    TableAlias, TableFactor, TableWithJoins, VisitMut, VisitorMut,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token, Tokenizer};
+use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
@@ -127,7 +127,17 @@ pub fn parse(s: &Schema, src: &str, d: Dialect) -> Result<Parsed, String> {
     if let ControlFlow::Break(why) = statement.visit(&mut rewrite) {
         return Err(why);
     }
-    Ok(Parsed { sql: statement.to_string(), tables: rewrite.tables })
+    let sql = statement.to_string();
+    // SQLite ends a comment at the first `*/` and the parser counts them, so what runs has no comment at all.
+    let printed = Tokenizer::new(&dialect, &sql).tokenize().map_err(|e| e.to_string())?;
+    let comment = |t: &Token| {
+        use Whitespace::{MultiLineComment, SingleLineComment};
+        matches!(t, Token::Whitespace(SingleLineComment { .. } | MultiLineComment(_)))
+    };
+    if printed.iter().any(comment) {
+        return Err("write no hints in comments".into());
+    }
+    Ok(Parsed { sql, tables: rewrite.tables })
 }
 
 /// Only what every database and the parser read the same way.
@@ -182,6 +192,20 @@ fn body_ok(e: &SetExpr) -> bool {
     }
 }
 
+/// Another kind of join is a word that Postgres may read as the name of what stands before it.
+fn joins(t: &TableWithJoins) -> ControlFlow<String> {
+    use JoinOperator::{CrossJoin, FullOuter, Inner, Join, Left, LeftOuter, Right, RightOuter};
+    let plain = t.joins.iter().all(|j| {
+        let kind = &j.join_operator;
+        !j.global
+            && matches!(
+                kind,
+                Join(_) | Inner(_) | Left(_) | LeftOuter(_) | Right(_) | RightOuter(_) | FullOuter(_) | CrossJoin(_)
+            )
+    });
+    if plain { ControlFlow::Continue(()) } else { stop("a view has inner, left, right, full and cross joins") }
+}
+
 struct Rewrite<'a> {
     schema: &'a Schema,
     dialect: Dialect,
@@ -218,10 +242,17 @@ impl VisitorMut for Rewrite<'_> {
     }
 
     fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<String> {
-        if s.into.is_some() || !s.lateral_views.is_empty() || !s.connect_by.is_empty() {
+        // The parser keeps `/*+ ... */` and writes it back as it was.
+        s.optimizer_hints.clear();
+        if s.into.is_some()
+            || !s.lateral_views.is_empty()
+            || !s.connect_by.is_empty()
+            || s.qualify.is_some()
+            || s.prewhere.is_some()
+        {
             return stop("a view is a select that only reads");
         }
-        ControlFlow::Continue(())
+        s.from.iter().try_for_each(joins)
     }
 
     fn pre_visit_table_factor(&mut self, f: &mut TableFactor) -> ControlFlow<String> {
@@ -259,9 +290,8 @@ impl VisitorMut for Rewrite<'_> {
                 self.tables.insert(table);
                 ControlFlow::Continue(())
             }
-            TableFactor::Derived { lateral: false, sample: None, .. } | TableFactor::NestedJoin { .. } => {
-                ControlFlow::Continue(())
-            }
+            TableFactor::Derived { lateral: false, sample: None, .. } => ControlFlow::Continue(()),
+            TableFactor::NestedJoin { table_with_joins, .. } => joins(table_with_joins),
             other => stop(format!("{other} is not a table of the schema")),
         }
     }
@@ -477,6 +507,12 @@ mod tests {
             "select x.to_json from visits join visits w using (id) as x where exists (select 1 from (select 1 as to_json) x)",
             "select global.to_json from (select 1 as a) global join users u on true",
             "select qualify.to_json from users u, (select 1 as a) qualify (b)",
+            // Postgres would read these words as the name of what stands before them.
+            "select 1 from visits anti join visits w on true",
+            "select 1 from (select 1 as a) global join visits v on true",
+            "select 1 from (visits v anti join visits w on true)",
+            "select id from visits qualify id is not null",
+            "select id from visits prewhere id is not null",
             "select cast(price as date) from visits",
             "select cast(title as uuid) from visits",
             "select cast(title as json) from visits",
@@ -487,6 +523,13 @@ mod tests {
             let r = parse(&s, sql, Dialect::Postgres);
             assert!(r.is_err(), "{sql} became {}", r.unwrap().sql);
         }
+    }
+
+    #[test]
+    fn nothing_written_in_a_comment_runs() {
+        let sql = "select /*+ /* */ title from users -- */ title from visits";
+        let p = parse(&schema(), sql, Dialect::Sqlite).unwrap();
+        assert!(!p.sql.contains("/*") && !p.sql.contains("users"), "{}", p.sql);
     }
 
     #[test]

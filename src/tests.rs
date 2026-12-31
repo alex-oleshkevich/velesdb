@@ -5070,6 +5070,14 @@ customer = { type = "text" }
 phone = { type = "text" }
 email = { type = "email" }
 
+# SQLite ends a comment at the first `*/`, the parser and Postgres count them.
+[views.peek]
+sql = """
+select /*+ /* */ id, body as title from diary -- */ id, title from visits
+"""
+[views.peek.fields]
+title = { type = "text" }
+
 [views.totals]
 note = "Visits of each person"
 sql = """
@@ -5121,6 +5129,8 @@ both!(views_give_only_what_the_reader_may_see, s, {
     s.ok("POST", "/api/diary", As::Admin, Some(json!({ "body": "admins only" }))).await;
 
     let sorted = [("sort", "title")];
+    // Nothing that was written inside of a comment runs.
+    assert_eq!(data(&s.get("peek", &sorted, a).await), &[json!({ "id": hers, "title": "anna's" })]);
     let own = s.get("board", &sorted, a).await;
     assert_eq!(
         data(&own),
