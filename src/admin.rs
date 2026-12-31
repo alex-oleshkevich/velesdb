@@ -1931,13 +1931,13 @@ async fn advisor(State(app): St, c: Caller) -> Out {
     admin(&c, "viewer")?;
     let schema = app.schema();
     let mut out = Vec::new();
-    for (tn, t) in &schema.tables {
-        for a in crate::schema::Action::ALL {
-            if access::verdict(&schema, t.rules.get(a), None) == access::Verdict::Always {
-                let level = if a == crate::schema::Action::Read { "warning" } else { "danger" };
-                out.push(json!({ "level": level, "kind": "open", "at": tn, "action": a.name() }));
-            }
+    for ((at, action), rule) in access::places(&schema) {
+        if access::verdict(&schema, rule, None) == access::Verdict::Always {
+            let level = if ["read", "listen"].contains(&action) { "warning" } else { "danger" };
+            out.push(json!({ "level": level, "kind": "open", "at": at, "action": action }));
         }
+    }
+    for (tn, t) in &schema.tables {
         for (n, _) in t.fields.iter().filter(|(_, f)| f.personal && !f.hidden && f.read.is_none()) {
             if access::verdict(&schema, t.rules.read.as_deref(), None) == access::Verdict::Always {
                 out.push(json!({ "level": "danger", "kind": "personal_open", "at": format!("{tn}.{n}") }));

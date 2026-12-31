@@ -52,19 +52,23 @@ export const query = (q = {}) => {
 
 export const me = { user: null, admin: null, personal: false };
 export const closed = (f) => !!f?.personal && !me.personal;
+/** Things by names that people choose. On a usual object `constructor` would always be there. */
+const named = (o) => Object.assign(Object.create(null), o);
+const byName = (s) => ({ ...s, roles: named(s.roles), channels: named(s.channels), tables: named(Object.fromEntries(Object.entries(s.tables).map(([n, t]) => [n, { ...t, fields: named(t.fields) }]))) });
+export const setCounts = (tables) => (project.counts = named(Object.fromEntries(tables.map((t) => [t.name, t.rows]))));
 /** What several screens need: the live schema and the change set being edited. */
-export const project = { name: '', schema: null, change: localStorage.change || '', draft: null, renames: { table: [], field: [] }, counts: {} };
+export const project = { name: '', schema: null, change: localStorage.change || '', draft: null, renames: { table: [], field: [] }, counts: named() };
 export const can = (role) => ['viewer', 'developer', 'owner'].indexOf(me.admin) >= ['viewer', 'developer', 'owner'].indexOf(role);
 
 export async function loadSchema() {
-    project.schema = (await get('/admin/schema')).schema;
+    project.schema = byName((await get('/admin/schema')).schema);
     for (const t of Object.keys(project.schema.tables)) project.counts[t] ??= 0;
     project.draft = null;
     if (project.change) {
         try {
             const c = await get(`/admin/changes/${project.change}`);
             if (c.status !== 'open') throw 0;
-            project.draft = c.own;
+            project.draft = byName(c.own);
             project.renames = c.renames;
             project.pending = c;
         } catch {
@@ -83,6 +87,7 @@ let editing = Promise.resolve();
 export const edit = (...a) => (editing = editing.catch(() => {}).then(() => editNow(...a)));
 async function editNow(fn, rename, spots = {}) {
     const opened = !project.change;
+    spots = named(spots);
     if (opened) {
         const name = `change-${Math.random().toString(36).slice(2, 6)}`;
         await post('/admin/changes', { name });
@@ -110,7 +115,7 @@ async function editNow(fn, rename, spots = {}) {
             await loadSchema();
             throw { message: 'Somebody else edited this change set. It is loaded again, save once more', fields: {} };
         });
-        Object.assign(project, { draft: c.own, renames: c.renames, pending: c });
+        Object.assign(project, { draft: byName(c.own), renames: c.renames, pending: c });
         return c;
     };
     const old = [project.draft, project.renames];
@@ -406,8 +411,6 @@ function place() {
 let sent;
 /** The address of a form for a new thing. No name can be this, while `new` is a fine name of a table or a role. */
 export const NEW = '+';
-/** Names come from people, and `constructor` is one too. */
-export const held = (o, k) => (o && Object.hasOwn(o, k) ? o[k] : undefined);
 export const go = (hash) => {
     // The answer to a form came after its reader had left.
     if (sent !== undefined && sent !== location.hash) return;
@@ -654,7 +657,7 @@ export async function start() {
         project.name = o.name;
         project.panel = o.panel;
         project.postgres = o.database === 'PostgreSQL';
-        project.counts = Object.fromEntries(o.tables.map((t) => [t.name, t.rows]));
+        setCounts(o.tables);
         await loadSchema();
     } catch (e) {
         if (e.code === 'mfa') return second();

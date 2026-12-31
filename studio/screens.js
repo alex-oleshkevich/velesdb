@@ -1,4 +1,4 @@
-import { addPasskey, api, ask, av, bare, bars, btn, can, closed, code, copy, day, draw, redrawWith, edit, forget, form, get, go, grid, html, ib, icon, input, kv, label, loadSchema, many, me, mono, NEW, none, num, held, pane, passkey, pin, pins, post, project, query, read, save, schema, sec, setChange, show, size, st, start, sure, sw, tag, titleOf, toast, turnTo, when } from '/studio/app.js';
+import { addPasskey, api, ask, av, bare, bars, btn, can, closed, code, copy, day, draw, redrawWith, edit, forget, form, get, go, grid, html, ib, icon, input, kv, label, loadSchema, many, me, mono, NEW, none, num, pane, passkey, pin, pins, post, project, query, read, save, schema, sec, setChange, setCounts, show, size, st, start, sure, sw, tag, titleOf, toast, turnTo, when } from '/studio/app.js';
 
 export const screens = {};
 const enc = encodeURIComponent;
@@ -15,6 +15,7 @@ const device = (a) => {
 };
 const named = (v) => {
     if (!v.name?.trim()) throw { message: '', fields: { name: 'is required' } };
+    if (v.name.trim() === NEW) throw { message: '', fields: { name: 'is taken by the studio' } };
 };
 async function totp() {
     const t = await post('/auth/totp');
@@ -90,7 +91,7 @@ const findings = (l) =>
             { h: '', r: true, m: 'e', v: (r) => (r.kind === 'slow' ? `${num(r.ms)} ms` : '') },
         ],
         l,
-        { none: none('No findings'), href: (r) => (r.kind === 'open' || r.kind === 'personal_open' ? `#rules/${r.at.split('.')[0]}` : r.kind === 'no_backup' ? '#backups' : r.kind === 'no_mfa' ? '#team' : `#logs?search=${enc(r.at)}`) },
+        { none: none('No findings'), href: (r) => (r.kind === 'open' || r.kind === 'personal_open' ? (r.kind === 'open' && r.at.startsWith('channels.') ? `#channels/${enc(r.at.slice(9))}` : `#rules/${r.at.split('.')[0]}`) : r.kind === 'no_backup' ? '#backups' : r.kind === 'no_mfa' ? '#team' : `#logs?search=${enc(r.at)}`) },
     );
 const HOUR = 36e5;
 screens.overview = async () => {
@@ -102,7 +103,7 @@ screens.overview = async () => {
         return o.hours.find((h) => Date.parse(h.at) === at) || { at, requests: 0, errors: 0 };
     });
     const link = (to, n, what, c) => html`<a href="#${to}" class="${c}" aria-label="${what}: ${n}">${n}</a>`;
-    project.counts = Object.fromEntries(o.tables.map((t) => [t.name, t.rows]));
+    setCounts(o.tables);
     return {
         title: 'Today',
         main: html`<div class="panes">${pane(8, 'Requests', html`<div class="pad">${o.hours.length ? bars(hours, [{ name: 'failed', c: 'bad', v: (r) => r.errors }, { name: 'ok', c: 'blue', v: (r) => r.requests - r.errors }], (r) => new Date(r.at).toTimeString().slice(0, 5)) : none('No requests yet')}</div>`, html`<span class="faint">${num(o.requests.count)}</span>`)}${pane(
@@ -127,13 +128,13 @@ const KINDS = ['text', 'email', 'url', 'int', 'float', 'decimal', 'bool', 'datet
 const KICON = { text: 'text', email: 'at-sign', url: 'link', int: 'hash', float: 'hash', decimal: 'hash', bool: 'toggle-left', datetime: 'calendar', date: 'calendar', choice: 'list', choices: 'list', link: 'waypoints', point: 'map-pin', files: 'image', json: 'braces', time: 'clock', markdown: 'scroll-text', uuid: 'fingerprint-pattern', vector: 'chart-no-axes-column' };
 const newTable = () =>
     ask('New table', [{ name: 'name', label: 'Name', ph: 'visits' }], 'Create', async ({ name }) => {
-        if (held(schema().tables, name)) throw { message: '', fields: { name: 'already exists' } };
+        if (schema().tables[name]) throw { message: '', fields: { name: 'already exists' } };
         await edit((s) => (s.tables[name] = { fields: { title: { type: 'text' } } }), null, { [name]: 'name' });
         go(`fields/${name}`);
     });
 screens.tables = async () => {
     const o = await get('/admin/overview');
-    project.counts = Object.fromEntries(o.tables.map((t) => [t.name, t.rows]));
+    setCounts(o.tables);
     const rows = Object.entries(schema().tables);
     const mark = (n) => !project.schema.tables[n] && tag('New', 'b');
     return {
@@ -475,7 +476,7 @@ const from = (t, id) => {
     return back.length ? html`${sec('Linked from')}${back.map(([n, f]) => html`<a class="set" href="#data/${enc(n)}?filter=${enc(`${f} == "${id}"`)}"><span>${n}</span><span class="faint">${f}</span>${icon('chevron-right')}</a>`)}` : none('No table links here');
 };
 screens.data = async ([t, id], q) => {
-    const def = held(project.schema.tables, t);
+    const def = project.schema.tables[t];
     if (!def) return project.draft?.tables[t] ? (go(`fields/${enc(t)}`), null) : { title: t, sec: 'data', main: none('No such table') };
     const fields = allFields(def);
     const base = `data/${enc(t)}`;
@@ -673,7 +674,7 @@ async function versions(t, r) {
     }) : none('No versions yet');
 }
 screens.trash = async ([t], q) => {
-    const def = held(project.schema.tables, t);
+    const def = project.schema.tables[t];
     if (!def) return { title: t, sec: 'data', main: none('No such table') };
     const l = await get('/admin/history', { table: t, trash: true, before: q.before });
     await label('users', l.data.map((h) => h.who)).then((f) => l.data.forEach((h) => (h.name = f(h.who))));
@@ -710,11 +711,11 @@ const toField = (v, old = {}) => {
     return f;
 };
 screens.fields = async ([t, n]) => {
-    const def = held(schema().tables, t);
+    const def = schema().tables[t];
     if (!def) return { title: t, sec: 'data', main: none('No such table') };
     const base = `fields/${enc(t)}`;
     const o = def.options || {};
-    const f = n && n !== NEW ? held(def.fields, n) : { type: 'text' };
+    const f = n && n !== NEW ? def.fields[n] : { type: 'text' };
     const [at, typed] = screens.fields.typed || [];
     const was = (k, v) => (at === `${t}.${n}` && k in typed ? typed[k] : v);
     const kind = was('type', f?.type);
@@ -723,7 +724,7 @@ screens.fields = async ([t, n]) => {
         save: async (v) => {
             const next = toField({ ...v, type: kind }, n === NEW ? {} : f);
             const name = v.name.trim();
-            if (name !== n && held(def.fields, name)) throw { message: '', fields: { name: 'already exists' } };
+            if (name !== n && def.fields[name]) throw { message: '', fields: { name: 'already exists' } };
             await edit(
                 (s) => {
                     const l = Object.entries(s.tables[t].fields);
@@ -743,7 +744,7 @@ screens.fields = async ([t, n]) => {
         renameTable: () =>
             ask('Rename table', [{ name: 'name', label: 'Name', value: t }], 'Rename', async (v) => {
                 if (v.name === t) return;
-                if (held(schema().tables, v.name)) throw { message: '', fields: { name: 'already exists' } };
+                if (schema().tables[v.name]) throw { message: '', fields: { name: 'already exists' } };
                 await edit((s) => {
                     s.tables[v.name] = s.tables[t];
                     delete s.tables[t];
@@ -826,7 +827,7 @@ const ACTS = ['read', 'create', 'update', 'delete'];
 const roleCols = ACTS.map((a, k) => ({ h: a[0].toUpperCase() + a.slice(1), m: k ? '' : 's', v: (r) => cellWord(r[a]), small: (r) => ACTS.filter((x) => r[x] !== 'never').map((x) => (r[x] === 'some' ? `${x} by rule` : x)).join(', ') || 'No access' }));
 const cellWord = (v) => (v === 'always' ? yes() : v === 'some' ? 'By rule' : html`<span class="faint">No</span>`);
 screens.rules = async ([t]) => {
-    const def = held(schema().tables, t);
+    const def = schema().tables[t];
     if (!def) return { title: t, sec: 'data', main: none('No such table') };
     const m = (await get('/admin/access')).tables.find((x) => x.table === t);
     const rules = def.rules || {};
@@ -872,19 +873,19 @@ screens.access = async () => {
         title: 'Access',
         acts: [can('developer') && btn('Try as a visitor', { i: 'flask-conical', do: 'probe' })],
         on: { probe: async () => show('Visitor', grid([{ h: 'Table', m: 't', v: (r) => r.table }, { h: 'Rows read', m: 's', v: (r) => did(r.read), small: (r) => ACTS.map((a) => (r[a] === null ? `${a} unknown` : r[a] && (r[a] === true ? a : `${a} ${num(r[a])}`))).filter(Boolean).join(', ') || 'Nothing' }, ...ACTS.slice(1).map((a) => ({ h: a[0].toUpperCase() + a.slice(1), v: (r) => did(r[a]) }))], (await post('/admin/access/probe', {})).data)) },
-        main: html`<div class="even">${m.tables.map((t) => html`${sec(html`<a href="#rules/${enc(t.table)}">${t.table}</a>`)}${grid([{ h: 'Role', m: 't', v: (r) => r.role || 'visitor' }, ...roleCols], t.roles)}`)}</div>`,
+        main: html`<div class="even">${m.tables.map((t) => html`${sec(html`<a href="#rules/${enc(t.table)}">${t.table}</a>`)}${grid([{ h: 'Role', m: 't', v: (r) => r.role || 'visitor' }, ...roleCols], t.roles)}`)}${m.channels.map((c) => html`${sec(html`<a href="#channels/${enc(c.channel)}">${c.channel}</a>`, tag('Channel'))}${grid([{ h: 'Role', m: 't', v: (r) => r.role || 'visitor' }, { h: 'Listen', m: 's', v: (r) => cellWord(r.listen), small: (r) => ['listen', 'say'].filter((a) => r[a] !== 'never').map((a) => (a === 'say' ? 'send' : a) + (r[a] === 'some' ? ' by rule' : '')).join(', ') || 'No access' }, { h: 'Send', v: (r) => cellWord(r.say) }], c.roles)}`)}</div>`,
     };
 };
 screens.roles = async ([n]) => {
     const roles = schema().roles;
-    const r = held(roles, n);
+    const r = roles[n];
     return {
         title: 'Roles', detail: !!n, back: n && 'roles', at: 'roles',
         acts: [can('developer') && btn('New role', { i: 'plus', k: 'p', href: `#roles/${NEW}` })],
         on: {
             save: async (v) => {
                 if (n === NEW) named(v);
-                if (n === NEW && held(roles, v.name)) throw { message: '', fields: { name: 'already exists' } };
+                if (n === NEW && roles[v.name]) throw { message: '', fields: { name: 'already exists' } };
                 await edit((s) => (s.roles[n === NEW ? v.name : n] = { can: v.can.split(',').map((x) => x.trim()).filter(Boolean), mfa: v.mfa }), null, { [`roles.${v.name}`]: 'name' });
                 go('roles');
             },
@@ -895,9 +896,9 @@ screens.roles = async ([n]) => {
     };
 };
 screens.channels = async ([n]) => {
-    const all = schema().channels || {};
+    const all = schema().channels;
     const fresh = n === NEW;
-    const c = fresh ? can('developer') && {} : held(all, n);
+    const c = fresh ? can('developer') && {} : all[n];
     if (n && !c) return { title: n, sec: 'data', at: 'channels', back: 'channels', main: none('No such channel') };
     const rule = (x) => (x ? mono(x) : html`<span class="faint">Closed</span>`);
     return {
@@ -907,14 +908,14 @@ screens.channels = async ([n]) => {
             save: async (v) => {
                 if (fresh) named(v);
                 const name = fresh ? v.name.trim() : n;
-                if (fresh && held(all, name)) throw { message: '', fields: { name: 'already exists' } };
+                if (fresh && all[name]) throw { message: '', fields: { name: 'already exists' } };
                 const next = Object.fromEntries(['listen', 'say'].map((k) => [k, v[k].trim()]).filter(([, x]) => x));
-                await edit((s) => ((s.channels ??= {})[name] = next), null, { [`channels.${name}`]: 'name', [`channels.${name}.listen`]: 'listen', [`channels.${name}.say`]: 'say' });
+                await edit((s) => (s.channels[name] = next), null, { [`channels.${name}`]: 'name', [`channels.${name}.listen`]: 'listen', [`channels.${name}.say`]: 'say' });
                 go('channels');
             },
             drop: () => sure(`Delete ${n}`, 'Delete', () => edit((s) => delete s.channels[n])).then((ok) => ok && go('channels')),
         },
-        main: grid([{ h: 'Channel', m: 't', v: ([k]) => html`${k} ${!held(project.schema.channels, k) && tag('New', 'b')}` }, { h: 'Listen', m: 's', v: ([, x]) => rule(x.listen), small: ([, x]) => html`Listen ${rule(x.listen)}, send ${rule(x.say)}` }, { h: 'Send', v: ([, x]) => rule(x.say) }], Object.entries(all), { href: ([k]) => `#channels/${enc(k)}`, id: ([k]) => k, at: n }),
+        main: grid([{ h: 'Channel', m: 't', v: ([k]) => html`${k} ${!project.schema.channels[k] && tag('New', 'b')}` }, { h: 'Listen', m: 's', v: ([, x]) => rule(x.listen), small: ([, x]) => html`Listen ${rule(x.listen)}, send ${rule(x.say)}` }, { h: 'Send', v: ([, x]) => rule(x.say) }], Object.entries(all), { href: ([k]) => `#channels/${enc(k)}`, id: ([k]) => k, at: n }),
         side: n && html`${sec(fresh ? 'New channel' : n, ib('x', 'Close', { href: '#channels' }))}${editor([...(fresh ? [{ name: 'name', label: 'Name', ph: 'room' }] : []), { name: 'listen', label: 'Listen rule', type: 'area', rows: 3, value: c.listen, ph: 'Closed' }, { name: 'say', label: 'Send rule', type: 'area', rows: 3, value: c.say, ph: 'Closed' }], 'Save', { extra: !fresh && html`${btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>` })}`,
     };
 };

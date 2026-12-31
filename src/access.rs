@@ -87,7 +87,7 @@ fn touches_auth(e: &Expr) -> bool {
     e.mentions("auth")
 }
 
-/// Who may do what: every table, action and role.
+/// Who may do what: every table and channel, action and role.
 pub fn matrix(s: &Schema) -> Json {
     let roles: Vec<Option<&str>> = std::iter::once(None).chain(s.roles.keys().map(|r| Some(r.as_str()))).collect();
     let tables: Vec<Json> = s
@@ -105,11 +105,23 @@ pub fn matrix(s: &Schema) -> Json {
             json!({ "table": tn, "roles": cells })
         })
         .collect();
-    json!({ "tables": tables })
+    let channels: Vec<Json> = s
+        .channels
+        .iter()
+        .map(|(n, c)| {
+            let of = |rule: &Option<String>, r| verdict(s, rule.as_deref(), r);
+            let cells: Vec<Json> = roles
+                .iter()
+                .map(|r| json!({ "role": r, "listen": of(&c.listen, *r), "say": of(&c.say, *r) }))
+                .collect();
+            json!({ "channel": n, "roles": cells })
+        })
+        .collect();
+    json!({ "tables": tables, "channels": channels })
 }
 
 /// Every rule by its place and action. A channel is `channels.room`, no table has a dot in its name.
-fn places(s: &Schema) -> Vec<((String, &'static str), Option<&str>)> {
+pub fn places(s: &Schema) -> Vec<((String, &'static str), Option<&str>)> {
     let tables = s.tables.iter().flat_map(|(n, t)| Action::ALL.map(|a| ((n.clone(), a.name()), t.rules.get(a))));
     let channels = s.channels.iter().flat_map(|(n, c)| {
         [("listen", &c.listen), ("say", &c.say)].map(|(a, r)| ((format!("channels.{n}"), a), r.as_deref()))
