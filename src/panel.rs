@@ -675,6 +675,9 @@ pub fn compose_folders(data: &File, files: &BTreeMap<String, String>) -> anyhow:
         ensure!(good_name(name), "the backup names an instance {name:?}");
         let dir = data.join(FOLDER).join(name);
         crate::app::private_dir(&dir).with_context(|| format!("cannot make {}", dir.display()))?;
+        if !dir.join(FILE).try_exists()? {
+            tempfile::tempfile_in(&dir).with_context(|| format!("cannot write into {}", dir.display()))?;
+        }
     }
     Ok(())
 }

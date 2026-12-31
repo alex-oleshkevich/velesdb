@@ -1777,6 +1777,12 @@ async fn a_panel_copy_keeps_the_compose_files(database: Option<&str>) {
         assert!(!raw.windows(14).any(|w| w == b"VELESDB_PANEL_"), "{part} is readable");
     }
 
+    // A file that cannot be read stops the backup before anything goes out.
+    std::fs::create_dir(file(&made, "gone")).unwrap();
+    let parts = store.list("").await.unwrap().len();
+    assert!(backup::create(&p.app, store).await.is_err());
+    assert_eq!(store.list("").await.unwrap().len(), parts);
+
     let restored = async |data: &std::path::Path| {
         let db = data.join("velesdb.db");
         backup::restore(store, &name, &key, db.to_str().unwrap(), data).await.unwrap();
@@ -1803,6 +1809,14 @@ async fn a_panel_copy_keeps_the_compose_files(database: Option<&str>) {
     let again = || backup::restore(store, &name, &key, db.to_str().unwrap(), blocked.path());
     assert!(again().await.is_err());
     std::fs::remove_file(blocked.path().join("instances")).unwrap();
+    let shop = file(blocked.path(), "shop").parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&shop).unwrap();
+    std::fs::set_permissions(&shop, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // Root writes there anyway.
+    if tempfile::tempfile_in(&shop).is_err() {
+        assert!(again().await.is_err());
+    }
+    std::fs::set_permissions(&shop, std::fs::Permissions::from_mode(0o700)).unwrap();
     again().await.unwrap();
 }
 
