@@ -1670,16 +1670,26 @@ both!(the_panel_learns_the_size_of_an_instance, s, {
     let empty = size().await;
     assert!(empty > 0);
 
-    let part = reqwest::multipart::Part::bytes(vec![7; 8_000_000]).file_name("big.bin");
-    let form = reqwest::multipart::Form::new().part("file", part);
-    let r = s.http.post(format!("{}/files", s.url)).bearer_auth(&s.owner).multipart(form).send().await.unwrap();
-    assert!(r.status().is_success(), "{}", r.status());
+    let upload = async |byte: u8| {
+        let part = reqwest::multipart::Part::bytes(vec![byte; 8_000_000]).file_name("big.bin");
+        let form = reqwest::multipart::Form::new().part("file", part);
+        let r = s.http.post(format!("{}/files", s.url)).bearer_auth(&s.owner).multipart(form).send().await.unwrap();
+        assert!(r.status().is_success(), "{}", r.status());
+    };
+    upload(7).await;
     let filled = size().await;
     assert!(filled >= empty + 8_000_000, "{empty} {filled}");
 
     s.ok("POST", "/admin/backups", As::Admin, None).await;
     let saved = size().await;
     assert!(saved >= filled + 8_000_000, "{filled} {saved}");
+
+    // While one count runs, the answer carries what the last one found.
+    let busy = s.app.sizing.lock().await;
+    upload(8).await;
+    assert_eq!(size().await, saved);
+    drop(busy);
+    assert!(size().await >= saved + 8_000_000);
 });
 
 #[tokio::test(flavor = "multi_thread")]

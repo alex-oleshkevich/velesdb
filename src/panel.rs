@@ -379,6 +379,19 @@ async fn taken(app: &App) -> Result<i64> {
     Ok(database + stored.iter().map(|f| f.1 as i64).sum::<i64>())
 }
 
+/// A count over a big store goes on behind the answer: the panel gives up on a state after 4 seconds.
+async fn size(app: &Arc<App>) -> Option<i64> {
+    let own = app.clone();
+    let count = tokio::spawn(async move {
+        let Ok(_one) = own.sizing.try_lock() else { return };
+        if let Ok(n) = taken(&own).await {
+            *own.size.lock().expect("not poisoned") = Some(n);
+        }
+    });
+    let _ = tokio::time::timeout(Duration::from_secs(1), count).await;
+    *app.size.lock().expect("not poisoned")
+}
+
 async fn obey(State(app): St, Body2(t): Body2<Token>) -> Out {
     let o = take(&app, &t.token).await?;
     match o.what.as_str() {
@@ -396,8 +409,7 @@ async fn obey(State(app): St, Body2(t): Body2<Token>) -> Out {
             Ok(Json(json!({
                 "name": app.settings().name, "version": env!("CARGO_PKG_VERSION"), "requests": r[0][0].int(), "errors": r[0][1].int(),
                 "failed_jobs": r[0][2].int(), "people": r[0][3].int(), "backup": backup,
-                // A walk over files that come and go may fail, and the rest of the state still counts.
-                "size": taken(&app).await.ok(),
+                "size": size(&app).await,
             })))
         }
         "drop" => {

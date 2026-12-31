@@ -1451,7 +1451,7 @@ screens.instances = async ([id]) => {
                 { h: 'State', m: 'e', v: state },
                 { h: 'Host', v: (r) => r.host && HOSTS(r.host) },
                 { h: 'Database', v: (r) => r.database },
-                { h: 'Address', m: 's', v: (r) => mono(r.url.replace(/^https?:\/\//, '')) },
+                { h: 'Address', m: 's', v: (r) => mono(r.url.replace(/^https?:\/\//, '')), small: (r) => html`${r.state?.size != null && `${size(r.state.size)}, `}${mono(r.url.replace(/^https?:\/\//, ''))}` },
                 { h: 'Requests', r: true, v: (r) => r.state && num(r.state.requests) },
                 { h: 'Failed', r: true, v: (r) => r.state && html`<span class="${r.state.errors ? 'bad' : ''}">${num(r.state.errors)}</span>` },
                 { h: 'Size', r: true, v: (r) => r.state?.size != null && size(r.state.size) },
