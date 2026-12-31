@@ -914,6 +914,14 @@ both!(an_upload_is_complete_only_with_its_file, s, {
     }
     assert_eq!(s.count("select count(*) from _files").await, 1);
     assert_eq!(s.send("GET", &file, As::Token(&a), None).await.0, 200);
+
+    // Its row went while the file was being made: nothing of it stays.
+    let mut form = crate::files::Form::new(&s.app).unwrap();
+    form.add(&s.app, "f.txt", b"of a gone upload".to_vec()).await.unwrap();
+    assert!(form.save(&s.app, None, false, Some("gone")).await.unwrap().is_empty());
+    let key = crate::files::blob_key(&crate::crypto::sha(b"of a gone upload"));
+    assert!(s.app.blobs.get(&key).await.unwrap().is_none());
+    assert_eq!(s.count("select count(*) from _files").await, 1);
 });
 
 both!(unfinished_uploads_are_limited_and_forgotten, s, {

@@ -190,7 +190,13 @@ impl Form {
         if let Some(id) = upload {
             let sql = "update _uploads set done = 1 where id = $1 and done = 0 returning id";
             if tx.query(sql, &[id.into()]).await?.is_empty() {
-                // It went with its person or with its day.
+                // It went with its person or with its day, and so does what was just stored.
+                // Every lock first: an upload holds `files` while it waits for `quota`.
+                drop((tx, _turn, _shared));
+                let _alone = app.files.write().await;
+                for f in &self.files {
+                    forget_unused(app, &f.sha).await?;
+                }
                 return Ok(vec![]);
             }
         }
@@ -356,14 +362,18 @@ pub async fn sweep(app: &App) -> Result<usize> {
         .await?;
     let mut n = 0;
     for r in gone {
-        let sha = r[0].text();
-        let used = app.db.admin_read("select id from _files where sha256 = $1 limit 1", &[r[0].clone()]).await?;
-        if used.is_empty() {
-            app.blobs.delete(&blob_key(&sha)).await?;
-            n += 1;
-        }
+        n += usize::from(forget_unused(app, &r[0].text()).await?);
     }
     Ok(n)
+}
+
+/// Removes a content that no file has. The caller holds `app.files` alone.
+async fn forget_unused(app: &App, sha: &str) -> Result<bool> {
+    let used = app.db.admin_read("select id from _files where sha256 = $1 limit 1", &[sha.into()]).await?;
+    if used.is_empty() {
+        app.blobs.delete(&blob_key(sha)).await?;
+    }
+    Ok(used.is_empty())
 }
 
 #[cfg(test)]

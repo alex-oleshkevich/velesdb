@@ -145,6 +145,8 @@ async fn create(State(app): St, c: Caller, h: HeaderMap) -> Result<Response> {
 
 async fn progress(State(app): St, c: Caller, Path(id): Path<String>) -> Result<Response> {
     let by = by(&c)?;
+    // The size before the row: a part goes only after its row says done.
+    let arrived = received(&app, &id).await;
     let u = find(&app, &id, &by).await?;
     let offset = if u.done {
         if crate::files::find(&app, &id).await?.dropped {
@@ -152,15 +154,14 @@ async fn progress(State(app): St, c: Caller, Path(id): Path<String>) -> Result<R
         }
         u.length
     } else {
-        let offset = received(&app, &id).await;
         // All bytes are here but the file is not: it was interrupted or refused. Never say complete without one.
-        if offset >= u.length {
+        if arrived >= u.length {
             if app.settings().read_only {
                 return Err(Error::new(StatusCode::SERVICE_UNAVAILABLE, "read_only", "only reading works now"));
             }
             finish(&app, &id, &by).await?;
         }
-        offset
+        arrived
     };
     let mut res = StatusCode::OK.into_response();
     set(&mut res, "upload-offset", offset);
@@ -246,6 +247,10 @@ async fn finish(app: &Arc<App>, id: &str, by: &By) -> Result<()> {
         }
         let path = folder(&app).join(&id);
         let body = tokio::fs::read(&path).await.map_err(Error::internal)?;
+        // Another request of the same upload may have cut it since it was seen whole.
+        if (body.len() as u64) < u.length {
+            return Err(Error::conflict("offset", "ask for the offset with HEAD and go on from there"));
+        }
         let mut form = crate::files::Form::new(&app)?;
         form.add(&app, &filename(&u.meta), body).await?;
         if form.save(&app, by.owner.as_deref(), by.limited, Some(&id)).await?.is_empty() {
