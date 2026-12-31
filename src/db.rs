@@ -420,10 +420,11 @@ impl Pg {
         use tokio_postgres::error::SqlState as S;
         let enter = async |password: &str| match pool(&self.url, Some((role, password)))?.get().await {
             Ok(_) => Ok(true),
+            // Postgres looks at the right to connect after the password.
+            Err(deadpool_postgres::PoolError::Backend(e)) if e.code() == Some(&S::INSUFFICIENT_PRIVILEGE) => Ok(true),
             Err(deadpool_postgres::PoolError::Backend(e))
-                if e.code().is_some_and(|c| {
-                    [S::INVALID_PASSWORD, S::INVALID_AUTHORIZATION_SPECIFICATION, S::INSUFFICIENT_PRIVILEGE].contains(c)
-                }) =>
+                if e.code()
+                    .is_some_and(|c| [S::INVALID_PASSWORD, S::INVALID_AUTHORIZATION_SPECIFICATION].contains(c)) =>
             {
                 Ok(false)
             }
@@ -638,6 +639,28 @@ fn vector(b: &[u8]) -> Option<String> {
     Some(format!("[{}]", all.join(",")))
 }
 
+/// A value as text, which Postgres reads by the type of the parameter.
+#[derive(Debug)]
+struct Written<'a>(&'a str);
+
+impl ToSql for Written<'_> {
+    fn to_sql(
+        &self,
+        _: &Type,
+        out: &mut bytes::BytesMut,
+    ) -> std::result::Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.extend_from_slice(self.0.as_bytes());
+        Ok(tokio_postgres::types::IsNull::No)
+    }
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+    fn encode_format(&self, _: &Type) -> tokio_postgres::types::Format {
+        tokio_postgres::types::Format::Text
+    }
+    tokio_postgres::types::to_sql_checked!();
+}
+
 /// Digits of a numeric come in groups of four, `weight` is the place of the first group.
 fn numeric(b: &[u8]) -> Option<String> {
     let part = |k: usize| Some(i16::from_be_bytes(b.get(k * 2..k * 2 + 2)?.try_into().ok()?));
@@ -692,14 +715,29 @@ impl Tx {
     }
 
     pub async fn answer(&mut self, sql: &str, params: &[Val], limit: usize) -> Result<Answer> {
+        self.answer_as(sql, params, &[], limit).await
+    }
+
+    /// `types` name what a text stands for on Postgres: it does not compare a date with a text.
+    pub async fn answer_as(&mut self, sql: &str, params: &[Val], types: &[Type], limit: usize) -> Result<Answer> {
         match self {
             Tx::Read { conn, .. } => block_in_place(|| lite_query(conn.as_mut().expect("open"), sql, params, limit)),
             Tx::Write { conn, .. } => block_in_place(|| lite_query(conn, sql, params, limit)),
             Tx::Pg { conn } => {
                 let c = conn.as_ref().expect("open");
+                let written: Vec<Option<Written>> = params
+                    .iter()
+                    .zip(types)
+                    .map(|(v, t)| match v {
+                        Val::Text(s) if *t != Type::TEXT => Some(Written(s)),
+                        _ => None,
+                    })
+                    .collect();
                 let typed: Vec<(&(dyn ToSql + Sync), Type)> = params
                     .iter()
-                    .map(|v| match v {
+                    .enumerate()
+                    .map(|(k, v)| match v {
+                        _ if let Some(Some(w)) = written.get(k) => (w as _, types[k].clone()),
                         // An unknown type is worked out from the place of the parameter, text would not fit a number.
                         Val::Null => (&None::<String> as &(dyn ToSql + Sync), Type::UNKNOWN),
                         Val::Bool(b) => (b as _, Type::BOOL),
@@ -723,18 +761,42 @@ impl Tx {
         }
     }
 
-    /// Reads the text of a query without running it. The parameters are text, as `answer` sends them.
-    pub async fn check(&mut self, sql: &str, params: usize) -> Result<()> {
+    /// How the database would run a query. It never runs, and what a reader may not run has no plan either.
+    pub async fn plan(&mut self, sql: &str) -> Result<Vec<String>> {
+        if let Tx::Pg { .. } = self {
+            // The brackets keep an `analyze` at the start of the text from being an option.
+            let a = self.answer(&format!("explain (analyze false) {sql}"), &[], usize::MAX).await?;
+            return Ok(a.rows.iter().map(|r| r[0].text()).collect());
+        }
+        if let Tx::Read { conn, .. } = self {
+            let c = conn.as_ref().expect("open");
+            if !block_in_place(|| Ok::<_, DbError>(c.prepare(&numbered(sql))?.readonly()))? {
+                return Err(DbError::Other("only a query that reads has a plan".into()));
+            }
+        }
+        let a = self.answer(&format!("explain query plan {sql}"), &[], usize::MAX).await?;
+        let mut deep = std::collections::HashMap::new();
+        let line = |r: &Vec<Val>| {
+            let d = deep.get(&r[1].int()).map_or(0, |d| d + 1);
+            deep.insert(r[0].int(), d);
+            format!("{}{}", "  ".repeat(d), r[3].text())
+        };
+        Ok(a.rows.iter().map(line).collect())
+    }
+
+    /// Reads the text of a query without running it. The parameters have the types `answer_as` sends.
+    pub async fn check(&mut self, sql: &str, types: &[Type]) -> Result<()> {
+        let params = types.len();
         let count = |c: &rusqlite::Connection| Ok::<_, DbError>(c.prepare(&numbered(sql))?.parameter_count());
         let needs = match self {
             Tx::Read { conn, .. } => block_in_place(|| count(conn.as_ref().expect("open")))?,
             Tx::Write { conn, .. } => block_in_place(|| count(conn))?,
             Tx::Pg { conn } => {
                 let conn = conn.as_ref().expect("open");
-                let mut needs = conn.prepare_typed(sql, &vec![Type::TEXT; params]).await?.params().len();
+                let mut needs = conn.prepare_typed(sql, types).await?.params().len();
                 // Postgres counts a declared parameter that the text never uses. A refused try ends the transaction.
                 while needs > 0
-                    && let Ok(s) = conn.prepare_typed(sql, &vec![Type::TEXT; needs - 1]).await
+                    && let Ok(s) = conn.prepare_typed(sql, &types[..params.min(needs - 1)]).await
                     && s.params().len() < needs
                 {
                     needs = s.params().len();

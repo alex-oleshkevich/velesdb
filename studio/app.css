@@ -2039,6 +2039,22 @@ td.cut { max-width: 280px; overflow: hidden; text-overflow: ellipsis; }
 :focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
 .sqlbox { display: flex; flex-direction: column; border-bottom: 1px solid var(--line); }
 .sqlbox textarea { min-height: 140px; padding: 10px 14px; outline: 0; font: 12px/20px JB, monospace; resize: vertical; }
+.past { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 30px; padding: 0 14px; text-align: left; }
+.past:hover { background: var(--hover); }
+.past .mono { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.past .i { width: 13px; height: 13px; color: var(--attn); }
+.plot-by { gap: 14px; padding: 10px 14px; }
+.plot-by .row { gap: 7px; }
+.plot-by .in { width: auto; max-width: 200px; }
+.hbars { display: grid; grid-template-columns: fit-content(35%) minmax(0, 1fr) auto; align-items: center; gap: 2px 10px; padding: 2px 14px 12px; }
+.hbars > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hbars > div { position: relative; height: 18px; }
+.hbars i { position: absolute; inset-block: 0; min-width: 2px; border-radius: 3px; background: var(--brand); }
+.hbars b { font-weight: 500; text-align: right; font-variant-numeric: tabular-nums; }
+.plot { --ch: 240px; margin-top: 10px; touch-action: pan-y; border-bottom: 0; }
+.plot path { fill: none; stroke: var(--brand); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.plot em { position: absolute; inset-block: 0; width: 1px; background: var(--faint); pointer-events: none; }
+.plot output { position: absolute; top: 0; padding: 3px 8px; border-radius: 6px; background: var(--bg); box-shadow: var(--pop); white-space: nowrap; pointer-events: none; font-variant-numeric: tabular-nums; }
 @media (min-width: 761px) {
     dialog { width: 460px; max-height: calc(100dvh - 130px); margin: 90px auto auto; border-radius: 12px; box-shadow: var(--pop); }
     dialog::backdrop { background: rgb(12 12 16/36%); }
@@ -2054,6 +2070,8 @@ td.cut { max-width: 280px; overflow: hidden; text-overflow: ellipsis; }
     .entry { width: auto; padding: 0 18px; }
     .entry .in, .entry .btn { height: 46px; }
     .sql-out { overflow-x: auto; }
+    .past { min-height: 48px; }
+    .hbars > div { height: 24px; }
     .sql-out table { display: table; }
 }
 .side .form:has(+ *) { flex: none; }

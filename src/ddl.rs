@@ -591,7 +591,11 @@ create table if not exists _functions (
   name text primary key, wasm text not null, config text not null, updated_at bigint not null, version bigint not null);
 create table if not exists _flags (name text primary key, rule text not null, note text not null, enabled bigint not null);
 create table if not exists _queries (
-  name text primary key, sql text not null, params text not null, who text not null, note text not null, updated_at bigint not null);
+  name text primary key, sql text not null, params text not null, who text not null, note text not null, updated_at bigint not null,
+  cache bigint not null default 0);
+create table if not exists _sql_history (
+  id KEY, at bigint not null, user_id text not null references users (id) on delete cascade, sql text not null, wrote bigint not null);
+create index if not exists _sql_history_user on _sql_history (user_id, id);
 create table if not exists _boards (name text primary key, body text not null, updated_at bigint not null);
 create table if not exists _history (
   id KEY, at bigint not null, table_name text not null, record_id text not null, action text not null, who text not null, body text);

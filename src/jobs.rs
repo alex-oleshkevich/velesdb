@@ -170,6 +170,7 @@ async fn sweep(app: &App) -> anyhow::Result<()> {
         ("delete from _jobs where status = 'done' and done_at < $1", now - 7 * day),
         ("delete from _jobs where status = 'failed' and created_at < $1", now - 30 * day),
         ("delete from _inbox where at < $1", now - 90 * day),
+        ("delete from _sql_history where at < $1", now - 90 * day),
         ("delete from _logs where at < $1", now - s.log_days * day),
         ("delete from _events where at < $1", now - s.event_days * day),
         ("delete from _track where at < $1", now - s.track_days * day),
