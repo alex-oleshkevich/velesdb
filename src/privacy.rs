@@ -56,16 +56,21 @@ fn names(sql: &str, email: &str) -> bool {
     quoted.iter().any(|w| {
         sql.match_indices(w.as_str()).any(|(n, _)| {
             let mut head = &sql[..n];
-            // Signs that SQL puts around a text, such as = $ | * / and one quote, end an address here.
-            while let Some(h) = head
-                .strip_suffix("''")
-                .or_else(|| head.strip_suffix("\\'"))
-                .or_else(|| head.strip_suffix(|c| "!#%&+-.?^_`{}~".contains(c)))
+            // Signs that SQL puts around a text, such as = $ | * / -- and one quote, end an address here.
+            while !head.ends_with("--")
+                && let Some(h) = head
+                    .strip_suffix("''")
+                    .or_else(|| head.strip_suffix("\\'"))
+                    .or_else(|| head.strip_suffix(|c| "!#%&+-.?^_`{}~".contains(c)))
             {
                 head = h;
             }
-            let tail = sql[n + w.len()..].trim_start_matches(['.', '-', '_']);
-            !head.ends_with(char::is_alphanumeric) && !tail.starts_with(char::is_alphanumeric)
+            // An escape such as \n, or \m in a pattern.
+            let escape = head.strip_suffix(|c: char| c.is_ascii_alphabetic()).is_some_and(|h| h.ends_with('\\'));
+            let after = &sql[n + w.len()..];
+            let tail = after.trim_start_matches(['.', '-', '_']);
+            let comment = after[..after.len() - tail.len()].contains("--");
+            (escape || !head.ends_with(char::is_alphanumeric)) && (comment || !tail.starts_with(char::is_alphanumeric))
         })
     })
 }
@@ -314,11 +319,18 @@ mod tests {
             "'{ann@x.de,n@x.de}'",
             "execute 'select 1 where email=''n@x.de'''",
             "-- ask n@x.de.",
+            "select 6--n@x.de",
+            "select 6 --n@x.de--old",
+            r"e'a@x.de\nn@x.de'",
+            r"e'\nn@x.de'",
+            r"'\mn@x.de\m'",
+            r"'\yn@x.de\y'",
         ] {
             assert!(names(sql, "n@x.de"), "{sql}");
         }
         for sql in [
             "'ann@x.de'",
+            r"e'\nann@x.de'",
             "'a.n@x.de'",
             "'a+n@x.de'",
             "'a-n@x.de'",
