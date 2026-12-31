@@ -1315,6 +1315,7 @@ const makeInstance = ({ memory_mb, cpus, origins, file_limit_mb, sign_up, analyt
 /** The proxy of Uncloud drops requests while a service comes or goes. */
 const instances = () => get('/panel/instances').catch((e) => (e.status ? Promise.reject(e) : new Promise((ok) => setTimeout(ok, 1500)).then(() => get('/panel/instances'))));
 const DOING = { start: 'Starting', restart: 'Restarting', stop: 'Stopping', remove: 'Removing' };
+const lack = (text) => html`<div class="note">${icon('circle-alert')}<span>${text}</span></div>`;
 screens.instances = async ([id]) => {
     const l = await instances();
     const it = l.data.find((x) => x.id === id);
@@ -1329,10 +1330,10 @@ screens.instances = async ([id]) => {
         on: {
             new: () => ask('New instance', newInstance(l), 'Create', makeInstance).then((r) => r && go(`instances/${r.id}`)),
             join: () => ask('Add a server', [{ name: 'name', label: 'Name' }, { name: 'url', label: 'Address', ph: 'https://' }, { name: 'code', label: 'Code from velesdb panel code', type: 'password' }], 'Add', (v) => post('/panel/instances', v)).then((r) => r && go(`instances/${r.id}`)),
-            postgres: () => ask('Postgres server', [...(l.postgres ? [kv([['Now', mono(l.postgres)]])] : []), { name: 'url', label: 'Address with an administrator', type: 'password', ph: 'postgres://postgres:password@host:5432' }], 'Save', (v) => {
+            postgres: () => ask('Postgres server', [...(l.postgres ? [kv([['Now', mono(l.postgres)]])] : []), ...(l.vectors ? [lack(l.vectors)] : []), { name: 'url', label: 'Address with an administrator', type: 'password', ph: 'postgres://postgres:password@host:5432' }], 'Save', (v) => {
                 if (!v.url.trim()) throw { message: '', fields: { url: 'is required' } };
                 return post('/panel/postgres', v);
-            }, { extra: l.postgres && html`${btn('Forget', { k: 'd', do: 'forget' })}<span class="sp"></span>` }).then((r) => r && draw()),
+            }, { extra: l.postgres && html`${btn('Forget', { k: 'd', do: 'forget' })}<span class="sp"></span>` }).then((r) => r && (draw(), r.vectors && show('Postgres server', lack(r.vectors)))),
             forget: async (el) => (await post('/panel/postgres', { url: '' }), el.closest('dialog').close(), draw()),
             open: async (el) => {
                 const tab = open('', '_blank');

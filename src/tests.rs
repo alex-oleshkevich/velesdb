@@ -1274,6 +1274,138 @@ async fn a_server_without_pgvector_refuses_only_vectors() {
     assert_eq!(s.titles("true", As::Admin).await, ["a"]);
 }
 
+/// A role that may create roles, like the login of any instance on a shared server, and its connection.
+async fn neighbour(c: &tokio_postgres::Client, admin: &str, name: &str) -> tokio_postgres::Client {
+    c.batch_execute(&format!("create role {name} login createrole password 'n'")).await.unwrap();
+    enter_as(admin, name).await.unwrap()
+}
+
+async fn enter_as(url: &str, name: &str) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
+    let mut cfg: tokio_postgres::Config = url.parse().unwrap();
+    let (c, conn) = cfg.user(name).password("n").connect(tokio_postgres::NoTls).await?;
+    tokio::spawn(conn);
+    Ok(c)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_neighbour_cannot_prepare_the_roles_of_a_database() {
+    let Ok(admin) = std::env::var("VELESDB_TEST_PG") else {
+        return eprintln!("skipped: VELESDB_TEST_PG is not set");
+    };
+    let (c, conn) = tokio_postgres::connect(&admin, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let url = fresh_database(&admin).await;
+    let db = url.rsplit_once('/').unwrap().1.to_string();
+    let (bad, owner) = (format!("{db}_n"), format!("{db}_o"));
+    let n = neighbour(&c, &admin, &bad).await;
+    c.batch_execute(&format!(
+        "create role {owner} login createrole password 'n'; alter database {db} owner to {owner}"
+    ))
+    .await
+    .unwrap();
+    let port = admin.parse::<tokio_postgres::Config>().unwrap().get_ports()[0];
+    let own = format!("postgres://{owner}:n@127.0.0.1:{port}/{db}");
+    let open = async |url: &str| crate::db::Db::open(url, b"secret").await.map(drop);
+    for role in ["app", "read", "direct"].map(|r| format!("{db}_{r}")) {
+        n.batch_execute(&format!("create role {role} login password 'n'")).await.unwrap();
+        for url in [&own, &url] {
+            let e = open(url).await.expect_err(&role).to_string();
+            assert!(e.contains(&format!("\"{role}\"")) && e.contains(&format!("\"{bad}\"")), "{e}");
+        }
+        n.batch_execute(&format!("drop role {role}")).await.unwrap();
+    }
+
+    // The one who made them is gone and nobody holds them, but a session and a password are left.
+    let helper = format!("{db}_h");
+    n.batch_execute(&format!("create role {helper} login createrole password 'n'")).await.unwrap();
+    let h = enter_as(&admin, &helper).await.unwrap();
+    let mut inside = Vec::new();
+    for role in ["app", "read", "direct"].map(|r| format!("{db}_{r}")) {
+        h.batch_execute(&format!("create role {role} login password 'n'")).await.unwrap();
+        inside.push(enter_as(&url, &role).await.unwrap());
+    }
+    drop(h);
+    n.batch_execute(&format!("drop role {helper}")).await.unwrap();
+    open(&url).await.unwrap();
+    for c in inside {
+        let mut tries = 0;
+        while c.simple_query("select 1").await.is_ok() {
+            tries += 1;
+            assert!(tries < 100, "a session from before the first start goes on");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    let direct = format!("{db}_direct");
+    assert!(enter_as(&url, &direct).await.is_err(), "nobody signs in as this role");
+
+    // What was there before goes on: made by a superuser, by the owner of the database, and used by the other one.
+    open(&url).await.unwrap();
+    let url = fresh_database(&admin).await;
+    let db = url.rsplit_once('/').unwrap().1;
+    c.batch_execute(&format!("alter database {db} owner to {owner}")).await.unwrap();
+    let own = format!("postgres://{owner}:n@127.0.0.1:{port}/{db}");
+    for url in [&own, &own, &url, &own] {
+        open(url).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_neighbour_cannot_keep_a_login_open() {
+    let Ok(admin) = std::env::var("VELESDB_TEST_PG") else {
+        return eprintln!("skipped: VELESDB_TEST_PG is not set");
+    };
+    let (c, conn) = tokio_postgres::connect(&admin, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let url = fresh_database(&admin).await;
+    let db = url.rsplit_once('/').unwrap().1.to_string();
+    let owner = format!("{db}_o");
+    c.batch_execute(&format!(
+        "create role {owner} login createrole password 'n'; alter database {db} owner to {owner}"
+    ))
+    .await
+    .unwrap();
+    let port = admin.parse::<tokio_postgres::Config>().unwrap().get_ports()[0];
+    let s = Server::start_at(format!("postgres://{owner}:n@127.0.0.1:{port}/{db}"), None).await;
+    let n = neighbour(&c, &admin, &format!("{db}_n")).await;
+    let planted = format!("{db}_l_00000000");
+    n.batch_execute(&format!("create role {planted}")).await.unwrap();
+
+    let (anna, _) = s.person("anna", "user", "red").await;
+    let mut urls = Vec::new();
+    for who in [json!({ "name": "a", "role": "user" }), json!({ "name": "b", "user": anna })] {
+        urls.push(s.ok("POST", "/admin/logins", As::Admin, Some(who)).await);
+    }
+    let gone = async |l: &Value| {
+        for _ in 0..200 {
+            if tokio_postgres::connect(l["url"].as_str().unwrap(), tokio_postgres::NoTls).await.is_err() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    };
+    s.ok("DELETE", &format!("/admin/logins/{}", urls[0]["login"].as_str().unwrap()), As::Admin, None).await;
+    assert!(tokio_postgres::connect(urls[0]["url"].as_str().unwrap(), tokio_postgres::NoTls).await.is_err());
+    s.ok("DELETE", &format!("/admin/people/{anna}"), As::Admin, None).await;
+    assert!(gone(&urls[1]).await, "the login outlived the person");
+
+    // One login that cannot be shut, and one that can: a superuser took the rights over the first.
+    let mut all = Vec::new();
+    for name in ["c", "d"] {
+        let l = s.ok("POST", "/admin/logins", As::Admin, Some(json!({ "name": name, "role": "user" }))).await;
+        all.push(l["login"].as_str().unwrap().to_string());
+        urls.push(l);
+    }
+    all.sort();
+    c.batch_execute(&format!("revoke {} from {owner} cascade", all[0])).await.unwrap();
+    s.app.db.admin("delete from _logins", &[]).await.unwrap();
+    crate::logins::tidy(&s.app).await.expect_err("it says that one is open");
+    let open = "select rolname::text from pg_roles where rolname::text = any($1) and rolcanlogin";
+    let left: Vec<String> = c.query(open, &[&all]).await.unwrap().iter().map(|r| r.get(0)).collect();
+    assert_eq!(left, all[..1]);
+    assert_eq!(s.count(&format!("select count(*) from pg_roles where rolname = '{planted}'")).await, 1);
+}
+
 /// A panel with the test server as its Postgres, and one instance on it: its address for this machine and its name.
 async fn shared_instance(p: &Server, name: &str) -> (String, String) {
     let new = json!({ "name": name, "host": "docker", "database": "shared", "image": "velesdb.invalid/none:1" });
@@ -1309,7 +1441,7 @@ async fn instances_share_a_postgres_server_and_not_their_data() {
     let (st, e) = p.send("POST", "/panel/postgres", As::Admin, Some(wrong)).await;
     assert_eq!(st, 422, "{e}");
     let r = p.ok("POST", "/panel/postgres", As::Admin, Some(json!({ "url": url }))).await;
-    assert_eq!(r, json!({ "postgres": format!("127.0.0.1:{port}") }));
+    assert_eq!(r, json!({ "postgres": format!("127.0.0.1:{port}"), "vectors": "" }));
 
     let (one, first) = shared_instance(&p, "one").await;
     let (two, second) = shared_instance(&p, "two").await;

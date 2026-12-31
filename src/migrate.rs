@@ -720,7 +720,7 @@ async fn need_pgvector(tx: &mut Tx) -> Res<()> {
         let at = r[0].text();
         ensure!(
             at == "extensions",
-            "pgvector is in the schema {at} of this database, let an administrator move it: create schema if not exists extensions; grant usage on schema extensions to public; alter extension vector set schema extensions"
+            "pgvector is in the schema {at} of this database, let an administrator move it: create schema if not exists extensions; grant usage on schema extensions to public; alter extension vector set schema extensions. SQL of your own that says ::vector or <-> then needs ::extensions.vector and operator(extensions.<->)"
         );
         ensure!(
             r[1].int() == 1,

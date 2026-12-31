@@ -553,8 +553,9 @@ async fn list(State(app): St, c: Caller) -> Out {
     let data = futures_util::future::join_all(rows).await;
     let hosts: Vec<String> = p.setup.hosts.iter().map(Host::to_string).collect();
     let server = if crate::admin::admin(&c, "owner").is_ok() { server(&app).await? } else { None };
+    let vectors = if server.is_some() { app.state("postgres_vectors").await? } else { None };
     Ok(Json(json!({
-        "data": data, "postgres": server.as_ref().map(at), "hosts": hosts, "image": p.setup.image, "address": p.setup.address, "version": env!("CARGO_PKG_VERSION"),
+        "data": data, "postgres": server.as_ref().map(at), "vectors": vectors.unwrap_or_default(), "hosts": hosts, "image": p.setup.image, "address": p.setup.address, "version": env!("CARGO_PKG_VERSION"),
     })))
 }
 
@@ -817,25 +818,37 @@ async fn set_server(State(app): St, c: Caller, Body2(n): Body2<Server>) -> Out {
     let who = crate::admin::careful(&c, "owner")?;
     panel(&app)?;
     let url = n.url.trim();
-    let (sealed, place) = if url.is_empty() {
-        (String::new(), None)
+    let (sealed, place, vectors) = if url.is_empty() {
+        (String::new(), None, "")
     } else {
         let s = parse_server(url)?;
-        able(&s).await.map_err(|e| Error::field("url", format!("{e:#}")))?;
-        (seal(&app, url), Some(at(&s)))
+        let vectors = able(&s).await.map_err(|e| Error::field("url", format!("{e:#}")))?;
+        (seal(&app, url), Some(at(&s)), vectors)
     };
     app.put_state("postgres", &sealed).await?;
+    app.put_state("postgres_vectors", vectors).await?;
     app.audit(&who.user, "panel.postgres", place.as_deref().unwrap_or(""), json!({})).await?;
-    Ok(Json(json!({ "postgres": place })))
+    Ok(Json(json!({ "postgres": place, "vectors": vectors })))
 }
 
-async fn able(s: &tokio_postgres::Config) -> anyhow::Result<()> {
-    let sql = "select current_setting('server_version_num')::int, rolsuper or rolcreatedb and rolcreaterole from pg_roles where rolname = current_user";
-    let r = connect(s).await?.query_one(sql, &[]).await.map_err(crate::db::DbError::from)?;
+/// Fails when the server or the login does not do, and says what the instances will miss.
+async fn able(s: &tokio_postgres::Config) -> anyhow::Result<&'static str> {
+    let sql = "select current_setting('server_version_num')::int, rolsuper or rolcreatedb and rolcreaterole, rolsuper from pg_roles where rolname = current_user";
+    let c = connect(s).await?;
+    let r = c.query_one(sql, &[]).await.map_err(crate::db::DbError::from)?;
     // Before 16 whoever may create roles may also change the password of any other instance.
     ensure!(r.get::<_, i32>(0) >= 160_000, "Postgres 16 or newer is needed to keep instances apart");
     ensure!(r.get::<_, bool>(1), "this login must be a superuser, or have createdb and createrole");
-    Ok(())
+    let sql = "select superuser and not trusted from pg_available_extension_versions v join pg_available_extensions e
+               on e.name = v.name and e.default_version = v.version where e.name = 'vector'";
+    let hard = c.query_opt(sql, &[]).await.map_err(crate::db::DbError::from)?.map(|r| r.get::<_, bool>(0));
+    Ok(match hard {
+        None => "This server has no pgvector, so its instances cannot have vector fields.",
+        Some(true) if !r.get::<_, bool>(2) => {
+            "This login is not a superuser and may be unable to turn pgvector on. Vector fields of an instance then need a superuser once."
+        }
+        Some(_) => "",
+    })
 }
 
 /// Makes a database with an owner of its own and gives the address for the instance.
@@ -916,7 +929,12 @@ async fn take_back(c: &tokio_postgres::Client, name: &str, database: bool) {
         // By force: the session that filled it may still be closing.
         run(format!("drop database {role} with (force)")).await;
     }
-    run(format!("drop role {}, {role}", helpers(name).join(", "))).await;
+    // A neighbour may have granted something to a role, and a role with rights cannot be dropped. One must not keep the rest.
+    for r in helpers(name).iter().chain([&role]) {
+        if c.batch_execute(&format!("drop role {r}")).await.is_err() {
+            run(format!("drop owned by {r}; drop role {r}")).await;
+        }
+    }
 }
 
 /// What `make` left outside the table of instances.
@@ -1233,6 +1251,15 @@ mod tests {
         give_database(&s, &name).await.unwrap_err();
         assert_eq!((count(databases).await, count(roles).await), (0, 1));
         c.batch_execute(&format!("drop role {name}_app")).await.unwrap();
+
+        // A right that a neighbour gave to the new roles does not keep them.
+        give_database(&s, &name).await.unwrap();
+        let near = format!("near_{}", &name[12..]);
+        c.batch_execute(&format!("create database {near}")).await.unwrap();
+        c.batch_execute(&format!("grant connect on database {near} to {name}, {name}_app")).await.unwrap();
+        take_back(&c, &name, true).await;
+        assert_eq!((count(databases).await, count(roles).await), (0, 0));
+        c.batch_execute(&format!("drop database {near}")).await.unwrap();
     }
 
     #[test]

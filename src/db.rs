@@ -308,37 +308,66 @@ pub fn pool_of(mut cfg: tokio_postgres::Config) -> anyhow::Result<deadpool_postg
         .build()?)
 }
 
+/// On a shared server a neighbour that may create roles can take a name first. It keeps the admin option then, and with it
+/// the way to a new password and into the data.
+async fn own_role(c: &tokio_postgres::Client, role: &str) -> anyhow::Result<()> {
+    let sql = "select m.rolname::text from pg_auth_members a join pg_roles m on m.oid = a.member
+               where a.roleid = (select oid from pg_roles where rolname = $1) and a.admin_option and not m.rolsuper
+                 and m.rolname <> current_user and m.oid <> (select datdba from pg_database where datname = current_database())";
+    let r = c.query_opt(&format!("{sql} order by 1 limit 1"), &[&role]).await?;
+    let Some(who) = r.map(|r| r.get::<_, String>(0)) else { return Ok(()) };
+    let (role, who) = (crate::sql::ident(role), crate::sql::ident(&who));
+    anyhow::bail!(
+        "the role {role} of this database is in the hands of {who}, who could read all data with it. \
+         If you do not know {who}, drop {role} as a superuser. If you do, run as a superuser: revoke {role} from {who} cascade"
+    )
+}
+
 impl Pg {
     /// Makes the login that serves people: it owns nothing and cannot skip row policies.
     async fn prepare(&self, secret: &[u8]) -> anyhow::Result<()> {
         let c = self.admin.get().await?;
         // Before the password of the login changes: another server may be using it.
-        if c.query_one("select to_regclass('public._state') is not null", &[]).await?.get(0) {
+        let used: bool = c.query_one("select to_regclass('public._state') is not null", &[]).await?.get(0);
+        if used {
             let r = c.query_opt("select value from public._state where key = $1", &[&OWNER]).await?;
             if let Some(r) = r {
                 same_owner(&r.get::<_, String>(0), secret)?;
             }
         }
         let reader = reader_of(&self.app_role);
+        let direct = direct_of(&self.app_role);
+        // `create` fails for a name that somebody takes after this look.
+        let mut known = Vec::new();
+        for r in [&self.app_role, &reader, &direct] {
+            if c.query_opt("select 1 from pg_roles where rolname = $1", &[r]).await?.is_some() {
+                own_role(&c, r).await?;
+                known.push(r.as_str());
+            }
+        }
+        let verb = |r: &str| if known.contains(&r) { "alter" } else { "create" };
         for (name, purpose, to) in
             [(&self.app_role, "postgres-app-login", &self.app), (&reader, "postgres-read-login", &self.reader)]
         {
             let password = crate::crypto::derive_hex(secret, purpose);
             let role = crate::sql::ident(name);
-            let known = c.query_opt("select 1 from pg_roles where rolname = $1", &[name]).await?.is_some();
             // Without `nosuperuser`, which is the default: Postgres lets only a superuser name it in `alter`.
-            let verb = if known { "alter" } else { "create" };
-            c.batch_execute(&format!("{verb} role {role} login noinherit password '{password}'")).await?;
-            c.batch_execute(&format!(
-                "create schema if not exists velesdb; grant usage on schema velesdb, public to {role}"
-            ))
-            .await?;
+            c.batch_execute(&format!("{} role {role} login noinherit password '{password}'", verb(name))).await?;
             *to.lock().expect("not poisoned") = Some(pool(&self.url, Some((name, &password)))?);
         }
-        let direct = direct_of(&self.app_role);
-        if c.query_opt("select 1 from pg_roles where rolname = $1", &[&direct]).await?.is_none() {
-            c.batch_execute(&format!("create role {} nologin", crate::sql::ident(&direct))).await?;
+        c.batch_execute(&format!("{} role {} nologin password null", verb(&direct), crate::sql::ident(&direct)))
+            .await?;
+        if !used {
+            // Whoever made the roles before the first start may still be inside with one of them.
+            let sql = "select pg_terminate_backend(pid) from pg_stat_activity where usename::text = any($1) and datname = current_database()";
+            c.query(sql, &[&known]).await?;
         }
+        c.batch_execute(&format!(
+            "create schema if not exists velesdb; grant usage on schema velesdb, public to {}, {}",
+            crate::sql::ident(&self.app_role),
+            crate::sql::ident(&reader)
+        ))
+        .await?;
         // Without these a login leaves nothing behind and cannot put its own type before one of Postgres.
         let db: String = c.query_one("select current_database()::text", &[]).await?.get(0);
         // Public may have no right to connect, then the logins need their own. The functions belong to a superuser:
