@@ -122,7 +122,8 @@ pub fn blob_key(sha: &str) -> String {
     format!("{}/{}/{sha}", &sha[..2], &sha[2..4])
 }
 
-pub async fn upload(app: &App, owner: Option<&str>, name: &str, body: Vec<u8>) -> Result<File> {
+/// `person` is an owner whose files count against the quota: not the studio team, not a key.
+pub async fn upload(app: &App, owner: Option<&str>, name: &str, body: Vec<u8>, person: bool) -> Result<File> {
     let limit = app.settings().file_limit_mb;
     if body.len() as u64 > limit * 1024 * 1024 {
         return Err(Error::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", format!("a file is at most {limit} MB")));
@@ -132,6 +133,17 @@ pub async fn upload(app: &App, owner: Option<&str>, name: &str, body: Vec<u8>) -
     let sha = crate::crypto::sha(&body);
     let (mime, size) = (sniff(&body), body.len() as i64);
     let _shared = app.files.read().await;
+    let most = app.settings().file_quota_mb;
+    let mut _turn = None;
+    if let Some(me) = owner.filter(|_| person && most > 0) {
+        _turn = Some(app.quota.lock().await);
+        let sql = "select cast(coalesce(sum(size), 0) as bigint) from _files where owner = $1 and created_at > 0";
+        let used = app.db.admin_read(sql, &[me.into()]).await?[0][0].int();
+        if (used + size) as u64 > most * 1024 * 1024 {
+            let problem = format!("your files are at most {most} MB together, delete some first");
+            return Err(Error::new(StatusCode::PAYLOAD_TOO_LARGE, "quota", problem));
+        }
+    }
     app.blobs.put(&blob_key(&sha), body).await?;
     let id = uuid::Uuid::now_v7().to_string();
     let rows = app

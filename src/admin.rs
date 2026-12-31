@@ -1121,6 +1121,9 @@ pub fn changed(now: &Settings, r: &Row) -> Result<Settings> {
     if !(1..=1024).contains(&s.file_limit_mb) {
         return Err(Error::field("file_limit_mb", "is from 1 to 1024"));
     }
+    if s.file_quota_mb > 1_000_000 {
+        return Err(Error::field("file_quota_mb", "is from 0 to 1000000"));
+    }
     let limits = [
         ("requests_address", s.requests_address),
         ("requests_person", s.requests_person),
