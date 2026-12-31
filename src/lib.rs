@@ -17,6 +17,7 @@ mod geo;
 mod history;
 mod hooks;
 mod http;
+mod introspect;
 mod jobs;
 mod live;
 mod logins;

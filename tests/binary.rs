@@ -193,6 +193,23 @@ async fn a_project_from_the_command_line() {
     assert_eq!(p.run(&["status"], "").0, 4);
 }
 
+#[test]
+fn a_schema_starts_from_another_database() {
+    let p = Place::new();
+    let other = p.path("work/other.db");
+    let c = rusqlite::Connection::open(&other).unwrap();
+    c.execute_batch("create table notes (id integer primary key, body text not null)").unwrap();
+    drop(c);
+    p.ok(&["init"], "");
+    let said: Value = serde_json::from_str(&p.ok(&["--json", "migration", "pull", "--from", "other.db"], "")).unwrap();
+    assert_eq!((said["file"].as_str(), said["tables"].as_i64()), (Some("schema.toml"), Some(2)));
+    p.ok(&["migration", "diff", "start"], "");
+    let written = std::fs::read_to_string(p.path("work/schema.toml")).unwrap();
+    assert!(written.starts_with("# Not carried over as it was:\n") && written.contains("[tables.notes.fields.body]"));
+    assert_eq!(p.run(&["migration", "pull", "--from", "other.db"], "").0, 1);
+    assert_eq!(std::fs::read_to_string(p.path("work/schema.toml")).unwrap(), written, "own tables stay");
+}
+
 /// Stands in for `docker compose` and `uc`: runs what the compose file says as a process.
 const FAKE: &str = r#"#!/bin/sh
 echo "$(basename "$0") $*" >> "$FAKE/calls"

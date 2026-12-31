@@ -56,4 +56,5 @@ expire = "status == 'done' && updated_at < ago('90d')"
 - `velesdb migration check` runs it on the server and rolls it back.
 - A table opened to everybody needs `--reason`.
 - `velesdb migration pull` brings what was applied in the studio into `migrations/` and `schema.toml`. A `schema.toml` with changes of its own stays as it is.
+- `velesdb migration pull --from <postgres url or sqlite file>` starts `schema.toml` from a database made elsewhere, which is only read. It refuses when `schema.toml` already has tables. Read the comments at the top of the file: they name what was skipped or renamed, passwords among it. The tables have no rules, so they are closed until you write them. Rows are not copied. An address with a password can go in `VELESDB_FROM`.
 - `velesdb migration undo` writes the way back. Dropped data stays in the backup.
