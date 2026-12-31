@@ -1206,11 +1206,12 @@ fn generate(what: &str, out: Option<PathBuf>, check: bool, schema: &Path) -> Res
     Ok(())
 }
 
-pub const SKILL: [(&str, &str); 5] = [
+pub const SKILL: [(&str, &str); 6] = [
     ("SKILL.md", include_str!("../skill/SKILL.md")),
     ("references/rules.md", include_str!("../skill/references/rules.md")),
     ("references/migrations.md", include_str!("../skill/references/migrations.md")),
     ("references/api.md", include_str!("../skill/references/api.md")),
+    ("references/views.md", include_str!("../skill/references/views.md")),
     ("references/functions.md", include_str!("../skill/references/functions.md")),
 ];
 

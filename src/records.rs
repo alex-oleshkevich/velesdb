@@ -4,6 +4,7 @@ use crate::expr::{self, Expr};
 use crate::schema::{Action, Field, Kind, Schema, Table, USERS, system_field};
 use crate::sql::{Auth, AuthSrc, Base, Compiler, Dialect, Env, Params, Ty, columns, ident, ty};
 use crate::value::{Row, Val, decode, encode, iso, now_ms};
+use crate::views;
 use axum::http::StatusCode;
 use indexmap::IndexMap;
 use serde::Deserialize;
@@ -105,10 +106,76 @@ impl<'a> Scope<'a> {
     }
 
     pub fn table(&self, name: &str) -> Result<&'a Table> {
-        self.schema
-            .tables
-            .get(name)
-            .ok_or_else(|| Error::new(StatusCode::NOT_FOUND, "no_table", format!("no table {name}")))
+        self.schema.tables.get(name).ok_or_else(|| {
+            if self.schema.views.contains_key(name) {
+                Error::new(StatusCode::METHOD_NOT_ALLOWED, "view", format!("{name} is a view, it is only read"))
+            } else {
+                Error::new(StatusCode::NOT_FOUND, "no_table", format!("no table {name}"))
+            }
+        })
+    }
+
+    /// A table or a view, for reading.
+    fn shape(&self, name: &str) -> Result<&'a Table> {
+        self.schema.views.get(name).map_or_else(|| self.table(name), Ok)
+    }
+
+    fn is_view(&self, name: &str) -> bool {
+        self.schema.views.contains_key(name)
+    }
+
+    /// The query of a view runs where written SQL runs, without the tables of the server.
+    async fn begin(&self, table: &str) -> Result<Tx> {
+        Ok(if self.is_view(table) { self.db.read_written(self.who()).await? } else { self.db.read(self.who()).await? })
+    }
+
+    /// What `from` reads: the table, or the query of a view over what the caller sees of its tables.
+    pub fn source(&self, name: &str, params: &mut Vec<Val>) -> Result<String> {
+        let Some(view) = self.schema.views.get(name) else { return Ok(ident(name)) };
+        let d = self.db.dialect();
+        let src = view.sql.as_deref().unwrap_or_default();
+        let parsed = views::parse(self.schema, src).map_err(Error::internal)?;
+        let mut with = Vec::new();
+        for tn in &parsed.tables {
+            self.reach(tn)?;
+            self.readable(tn)?;
+            let t = self.table(tn)?;
+            let env = Self::env(tn, Base::Alias("t".into()), false);
+            let mut cols = Vec::new();
+            for (n, f) in t.all_fields() {
+                let closed = self.person.is_some() && f.hidden || self.veil && f.personal;
+                let guard = match (&f.read, self.person) {
+                    _ if closed => Some("(1=0)".to_string()),
+                    (Some(rule), Some(_)) => {
+                        Some(self.compiler(params).parse_condition(rule, &env).map_err(Error::internal)?)
+                    }
+                    _ => None,
+                };
+                for c in columns(&n, &f) {
+                    let col = views::readable(format!("t.{}", ident(&c)), &f, d);
+                    let col = match &guard {
+                        Some(g) => format!("case when {g} then {col} end"),
+                        None => col,
+                    };
+                    cols.push(format!("{col} as {}", ident(&c)));
+                }
+            }
+            let wheres: Vec<String> = self.rls(tn, Action::Read, params)?.into_iter().collect();
+            with.push(format!(
+                "{} as (select {} from {} t{})",
+                ident(&format!("{}{tn}", views::SHADOW)),
+                cols.join(", "),
+                ident(tn),
+                where_of(&wheres)
+            ));
+        }
+        let cols: Vec<String> = view
+            .all_fields()
+            .map(|(n, f)| format!("{} as {}", views::typed(&format!("v.{}", ident(&n)), &f, d), ident(&n)))
+            .collect();
+        let with = if with.is_empty() { String::new() } else { format!("with {} ", with.join(", ")) };
+        // A line break: a comment cannot be left, but nothing here should depend on that.
+        Ok(format!("({with}select {} from ({}\n) v)", cols.join(", "), parsed.sql))
     }
 
     fn compiler<'p>(&self, params: &'p mut Vec<Val>) -> Compiler<'a, 'p> {
@@ -138,7 +205,8 @@ impl<'a> Scope<'a> {
 
     /// The condition of a rule on SQLite. Postgres has the same one in its policies.
     fn rls(&self, table: &str, a: Action, params: &mut Vec<Val>) -> Result<Option<String>> {
-        if self.person.is_none() || self.db.dialect() == Dialect::Postgres {
+        // A view has no rules of its own, `source` puts those of its tables inside of it.
+        if self.person.is_none() || self.db.dialect() == Dialect::Postgres || self.is_view(table) {
             return Ok(None);
         }
         let rule = self.table(table)?.rules.get(a).unwrap_or("false");
@@ -160,7 +228,7 @@ impl<'a> Scope<'a> {
     }
 
     fn add_select(&self, out: &mut Select, table: &str, path: &str, depth: usize) -> Result<()> {
-        let t = self.table(table)?;
+        let t = self.shape(table)?;
         let bad = || Error::bad(format!("select: no field {table}.{path}"));
         if path == "*" {
             for (n, _) in t.all_fields().filter(|(n, _)| self.visible(t, n).is_some()) {
@@ -210,7 +278,7 @@ impl<'a> Scope<'a> {
 
     /// Output columns for `names`. A field with its own read rule becomes null where the rule says no.
     fn outputs(&self, table: &str, names: &[String], params: &mut Vec<Val>) -> Result<(Vec<String>, Columns)> {
-        let t = self.table(table)?;
+        let t = self.shape(table)?;
         let (mut sql, mut fields) = (Vec::new(), Vec::new());
         for n in names {
             let f = t.field(n).ok_or_else(|| Error::internal(format!("{table}.{n} vanished")))?;
@@ -247,11 +315,11 @@ impl<'a> Scope<'a> {
     }
 
     fn sorts(&self, table: &str, src: Option<&str>, params: &mut Vec<Val>) -> Result<Vec<Sort>> {
-        let t = self.table(table)?;
+        let t = self.shape(table)?;
         let env = Self::env(table, Base::Alias("t".into()), true);
         let mut out = Vec::new();
         let mut by_id = false;
-        for p in split(src.unwrap_or("-created_at")) {
+        for p in split(src.unwrap_or(if self.is_view(table) { "id" } else { "-created_at" })) {
             let (desc, p) = p.strip_prefix('-').map_or((false, p), |r| (true, r));
             let e = expr::parse(p).map_err(|e| Error::bad(format!("sort: {e}")))?;
             let (sql, ty) = self.compiler(params).sort_key(&e, &env).map_err(|e| Error::bad(format!("sort: {e}")))?;
@@ -280,7 +348,7 @@ impl<'a> Scope<'a> {
             out.push(sql.map_err(|e| Error::bad(format!("filter: {e}")))?);
         }
         if let Some(s) = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let t = self.table(table)?;
+            let t = self.shape(table)?;
             let by_words = &t.options.search;
             if !by_words.is_empty()
                 && !(self.veil && by_words.iter().any(|n| t.fields.get(n).is_none_or(|f| f.personal)))
@@ -319,11 +387,17 @@ impl<'a> Scope<'a> {
     }
 
     pub async fn list(&self, table: &str, q: &ListQuery) -> Result<Json> {
-        let mut tx = self.db.read(self.who()).await?;
-        self.list_in(&mut tx, table, q).await
+        let mut tx = self.begin(table).await?;
+        self.page(&mut tx, table, q).await
     }
 
+    /// Tables only: this transaction may be one a view must not run in.
     pub async fn list_in(&self, tx: &mut Tx, table: &str, q: &ListQuery) -> Result<Json> {
+        self.table(table)?;
+        self.page(tx, table, q).await
+    }
+
+    async fn page(&self, tx: &mut Tx, table: &str, q: &ListQuery) -> Result<Json> {
         let limit = q.limit.unwrap_or(50);
         if !(1..=MAX_LIMIT).contains(&limit) {
             return Err(Error::bad(format!("limit is from 1 to {MAX_LIMIT}")));
@@ -368,7 +442,7 @@ impl<'a> Scope<'a> {
         let sql = format!(
             "select {} from {} t{} order by {} limit {}{}",
             cols.join(", "),
-            ident(table),
+            self.source(table, &mut params)?,
             where_of(&wheres),
             order.join(", "),
             limit + 1,
@@ -403,10 +477,11 @@ impl<'a> Scope<'a> {
         const ENOUGH: i64 = 10_000;
         let mut params = Vec::new();
         let wheres = where_of(&self.filters(table, q, &mut params)?);
+        let from = self.source(table, &mut params)?;
         let sql = if about {
-            format!("select count(*) from (select 1 from {} t{wheres} limit {}) c", ident(table), ENOUGH + 1)
+            format!("select count(*) from (select 1 from {from} t{wheres} limit {}) c", ENOUGH + 1)
         } else {
-            format!("select count(*) from {} t{wheres}", ident(table))
+            format!("select count(*) from {from} t{wheres}")
         };
         let n = tx.query(&sql, &params).await?[0][0].int();
         Ok(if about && n > ENOUGH { (ENOUGH, false) } else { (n, true) })
@@ -502,8 +577,11 @@ impl<'a> Scope<'a> {
         s: &Select,
         depth: usize,
     ) -> Result<Vec<(String, Row)>> {
-        let closed_link = self.veil && self.table(table)?.field(by).is_some_and(|f| f.personal);
-        if ids.is_empty() || closed_link || (self.person.is_some() && self.table(table)?.rules.read.is_none()) {
+        let closed_link = self.veil && self.shape(table)?.field(by).is_some_and(|f| f.personal);
+        if ids.is_empty()
+            || closed_link
+            || (self.person.is_some() && !self.is_view(table) && self.table(table)?.rules.read.is_none())
+        {
             return Ok(vec![]);
         }
         let mut params = Vec::new();
@@ -511,7 +589,7 @@ impl<'a> Scope<'a> {
         let mut wheres: Vec<String> = self.rls(table, Action::Read, &mut params)?.into_iter().collect();
         // Rows that link here: whoever may not see the link must not learn it from the other side.
         let hidden_link =
-            self.table(table)?.field(by).and_then(|f| f.read).filter(|_| by != "id" && self.person.is_some());
+            self.shape(table)?.field(by).and_then(|f| f.read).filter(|_| by != "id" && self.person.is_some());
         if let Some(rule) = hidden_link {
             let env = Self::env(table, Base::Alias("t".into()), false);
             wheres.push(self.compiler(&mut params).parse_condition(&rule, &env).map_err(Error::internal)?);
@@ -526,7 +604,7 @@ impl<'a> Scope<'a> {
             "select * from (select t.{by}, row_number() over (partition by t.{by} order by t.\"id\") as rank_, {cols} from {t} t{w}) r where rank_ <= {MAX_CHILDREN} order by rank_",
             by = ident(by),
             cols = cols.iter().enumerate().map(|(k, c)| format!("{c} as c{k}")).collect::<Vec<_>>().join(", "),
-            t = ident(table),
+            t = self.source(table, &mut params)?,
             w = where_of(&wheres),
         );
         let found = tx.query(&sql, &params).await?;
@@ -552,6 +630,9 @@ impl<'a> Scope<'a> {
     }
 
     fn readable(&self, table: &str) -> Result<()> {
+        if self.is_view(table) {
+            return Ok(());
+        }
         match self.person {
             Some(_) if self.table(table)?.rules.read.is_none() => {
                 Err(Error::forbidden(format!("{table} has no read rule, so only a server key can read it")))
@@ -561,11 +642,17 @@ impl<'a> Scope<'a> {
     }
 
     pub async fn get(&self, table: &str, id: &str, select: Option<&str>) -> Result<Row> {
-        let mut tx = self.db.read(self.who()).await?;
-        self.get_in(&mut tx, table, id, select).await?.ok_or_else(Error::not_found)
+        let mut tx = self.begin(table).await?;
+        self.found(&mut tx, table, id, select).await?.ok_or_else(Error::not_found)
     }
 
+    /// Tables only, like `list_in`.
     pub async fn get_in(&self, tx: &mut Tx, table: &str, id: &str, select: Option<&str>) -> Result<Option<Row>> {
+        self.table(table)?;
+        self.found(tx, table, id, select).await
+    }
+
+    async fn found(&self, tx: &mut Tx, table: &str, id: &str, select: Option<&str>) -> Result<Option<Row>> {
         self.readable(table)?;
         let s = self.parse_select(table, select)?;
         Ok(self.by_ids(tx, table, "id", &[id.to_string()], &s, 0).await?.pop().map(|p| p.1))
@@ -1184,10 +1271,11 @@ impl<'a> Scope<'a> {
             return Err(Error::bad("group: up to 3 fields and at least one thing to show"));
         }
         let wheres = where_of(&self.filters(table, q, &mut params)?);
+        let from = self.source(table, &mut params)?;
         let group = (1..=groups).map(|k| k.to_string()).collect::<Vec<_>>().join(", ");
         let tail = if groups > 0 { format!(" group by {group} order by {group}") } else { String::new() };
-        let sql = format!("select {} from {} t{wheres}{tail} limit {MAX_LIMIT}", cols.join(", "), ident(table));
-        let rows = self.db.read(self.who()).await?.query(&sql, &params).await?;
+        let sql = format!("select {} from {from} t{wheres}{tail} limit {MAX_LIMIT}", cols.join(", "));
+        let rows = self.begin(table).await?.query(&sql, &params).await?;
         let data: Vec<Row> = rows
             .into_iter()
             .map(|r| {

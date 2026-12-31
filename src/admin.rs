@@ -552,6 +552,15 @@ fn rebase(c: &ChangeSet, main: &Schema) -> (Schema, Vec<String>) {
             }
         });
     }
+    for n in c.base.views.keys().chain(c.schema.views.keys()) {
+        let (b, m, x) = (c.base.views.get(n), c.schema.views.get(n), main.views.get(n));
+        part!(format!("views.{n}"), b, m, x, {
+            match m {
+                Some(v) => drop(out.views.insert(n.clone(), v.clone())),
+                None => drop(out.views.remove(n)),
+            }
+        });
+    }
     for n in c.base.tables.keys().chain(c.schema.tables.keys()) {
         let (b, m, x) = (c.base.tables.get(n), c.schema.tables.get(n), main.tables.get(n));
         let (Some(b), Some(m), Some(x)) = (b, m, x) else {

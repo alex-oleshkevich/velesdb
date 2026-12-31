@@ -229,6 +229,16 @@ impl Db {
         }
     }
 
+    /// A read with SQL a developer wrote inside: never as an administrator of Postgres, and on SQLite
+    /// without the tables of the server.
+    pub async fn read_written(&self, who: Who<'_>) -> Result<Tx> {
+        let who = if matches!(who, Who::Admin) { Who::Reader } else { who };
+        match self {
+            Db::Sqlite(_) => self.read(Who::Reader).await,
+            Db::Postgres(_) => self.read(who).await,
+        }
+    }
+
     pub async fn write(&self, who: Who<'_>) -> Result<Tx> {
         match self {
             Db::Sqlite(l) => {

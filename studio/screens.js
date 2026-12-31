@@ -135,12 +135,14 @@ screens.tables = async () => {
     const o = await get('/admin/overview');
     project.counts = Object.fromEntries(o.tables.map((t) => [t.name, t.rows]));
     const rows = Object.entries(schema().tables);
+    const views = Object.entries(schema().views || {});
     const mark = (n) => !project.schema.tables[n] && tag('New', 'b');
+    const fresh = (n) => !project.schema.views?.[n] && tag('New', 'b');
     return {
         title: 'Tables',
         acts: [can('developer') && btn('New table', { i: 'plus', k: 'p', do: 'new' })],
         on: { new: newTable },
-        main: grid(
+        main: html`${grid(
             [
                 { h: 'Name', m: 't', v: ([n]) => html`${n} ${mark(n)}` },
                 { h: 'Records', r: true, m: 'e', v: ([n]) => num(project.counts[n]) },
@@ -150,7 +152,74 @@ screens.tables = async () => {
             ],
             rows,
             { href: ([n]) => (project.schema.tables[n] ? `#data/${enc(n)}` : `#fields/${enc(n)}`) },
-        ),
+        )}${views.length > 0 && html`${sec('Views')}${grid(
+            [
+                { h: 'Name', m: 't', v: ([n]) => html`${n} ${fresh(n)}` },
+                { h: 'Fields', r: true, m: 'e', v: ([, v]) => Object.keys(v.fields || {}).length + 1 },
+                { h: 'Query', v: ([, v]) => mono(v.sql.replace(/\s+/g, ' ').trim()) },
+                { h: '', m: 's', v: ([, v]) => v.note },
+            ],
+            views,
+            { href: ([n]) => `#view/${enc(n)}` },
+        )}`}`,
+    };
+};
+/* views: read like a table, written by nobody */
+screens.view = async ([n, tab], q) => {
+    const def = schema().views?.[n];
+    if (!def) return { title: n, sec: 'data', main: none('No such view') };
+    const base = `view/${enc(n)}`;
+    const live = project.schema.views?.[n];
+    const tabs = [['Records', base, tab !== 'query'], ['Query', `${base}/query`, tab === 'query']];
+    const head = { title: n, sec: 'data', at: base, tabs, back: 'tables' };
+    if (tab === 'query') return { ...head, main: code(def.sql.trim(), 'sql') };
+    if (!live) return { ...head, main: none('Records come after the change is applied') };
+    const fields = { id: { type: 'text' }, ...live.fields };
+    const headers = q.as ? { 'x-velesdb-as': q.as } : {};
+    const args = { filter: q.filter, search: q.search, sort: q.sort, after: q.after, before: q.before, limit: 50, count: 'about' };
+    const keep = { filter: q.filter, search: q.search, sort: q.sort, as: q.as, after: q.after, before: q.before };
+    let page = { data: [] };
+    let row;
+    let wrong = '';
+    try {
+        page = await api('GET', `/api/${enc(n)}${query(args)}`, undefined, headers);
+        if (q.row) row = await api('GET', `/api/${enc(n)}/${enc(q.row)}`, undefined, headers);
+    } catch (e) {
+        if (![400, 403, 404].includes(e.status)) throw e;
+        wrong = e.message;
+    }
+    const sorted = q.sort || 'id';
+    const top = Object.keys(live.fields || {})[0] || 'id';
+    // The id of a view may be any text, not only one of ours.
+    const value = (f, v, name) => (name === 'id' && !/^[0-9a-f-]{36}$/.test(v) ? v : cell(f, v, name));
+    const cols = Object.entries(fields).map(([name, f]) => ({
+        h: name, sort: f.type === 'json' ? '' : name, r: RIGHT.includes(f.type), sorted: sorted === name ? 'asc' : sorted === `-${name}` ? 'desc' : '', m: name === top ? 't' : name === 'id' ? '' : 's', v: (r) => value(f, r[name], name),
+    }));
+    const asName = q.as && (q.as === 'visitor' ? 'visitor' : await person(q.as));
+    return {
+        ...head,
+        detail: !!row,
+        back: row ? base + query(keep) : 'tables',
+        w: 380,
+        side: row && html`${sec(mono(row.id), ib('x', 'Close', { href: `#${base}${query(keep)}` }))}${kv(Object.entries(fields).map(([name, f]) => [name, value(f, row[name], name)]))}`,
+        on: {
+            filter: (v) => turnTo({ ...v, after: '', before: '', row: '' }),
+            sort: (el) => turnTo({ sort: sorted === el.dataset.v ? `-${el.dataset.v}` : el.dataset.v, after: '', before: '', row: '' }),
+            next: () => turnTo({ after: page.next, before: '', row: '' }),
+            prev: () => turnTo({ before: page.prev, after: '', row: '' }),
+            as: () =>
+                ask('See as', [{ name: 'as', label: me.personal ? 'Email of a person, or visitor' : 'Id of a person, or visitor', value: 'visitor' }], 'Show', async (v) => {
+                    if (v.as === '' || v.as === 'visitor' || !me.personal) return turnTo({ as: v.as, after: '', before: '', row: '' });
+                    const l = await get('/admin/people', { filter: `email == ${JSON.stringify(v.as.toLowerCase())}` });
+                    if (!l.data[0]) throw { message: '', fields: { as: 'is not known' } };
+                    turnTo({ as: l.data[0].id, after: '', before: '', row: '' });
+                }),
+            unas: () => turnTo({ as: '', after: '', before: '', row: '' }),
+        },
+        bar: html`<form data-form="filter" class="expr ${wrong ? 'wrong' : ''}">${icon('list-filter')}<input name="filter" aria-label="Filter" value="${q.filter}" placeholder='id != null' spellcheck="false"></form><form data-form="filter" class="in" style="width:170px;flex:none">${icon('search')}<input name="search" aria-label="Search" placeholder="Search" value="${q.search}"></form>${btn(q.as ? `As ${asName}` : 'As admin', { i: 'eye', k: q.as ? 'a' : '', do: q.as ? 'unas' : 'as' })}`,
+        note: wrong && html`<div class="note bad page">${icon('circle-alert')}<span>${wrong}</span></div>`,
+        main: grid(cols, page.data, { cells: true, id: (r) => r.id, at: q.row, href: (r) => `#${base}${query({ ...keep, row: r.id })}`, none: wrong ? html`` : none(q.filter || q.search ? 'No records match' : q.as ? `${asName} sees no records` : 'No records') }),
+        foot: html`<span>${page.count_exact === false ? 'over ' : ''}${many(page.count, 'record')}</span><span class="sp"></span>${page.prev && btn('Previous', { do: 'prev' })}${page.next && btn('Next', { do: 'next' })}`,
     };
 };
 /* diagram */

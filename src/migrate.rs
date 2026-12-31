@@ -1,5 +1,6 @@
 use crate::db::{Db, Tx, Who};
 use crate::ddl;
+use crate::records::Scope;
 use crate::schema::{Channel, Field, Index, Kind, Options, Role, Rules, Schema, Table};
 use crate::sql::{Dialect, columns, ident, quote};
 use crate::value::{Val, decode, encode, now_ms};
@@ -45,6 +46,10 @@ pub struct Migration {
     pub options: Vec<SetOptions>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub describe: Vec<Describe>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub set_view: Vec<SetView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub drop_view: Vec<Name>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -146,6 +151,14 @@ pub struct SetOptions {
 pub struct Describe {
     pub table: String,
     pub note: String,
+}
+
+/// A new view, or one with another query.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetView {
+    pub name: String,
+    pub view: Table,
 }
 
 type Res<T> = anyhow::Result<T>;
@@ -264,6 +277,12 @@ impl Migration {
         for d in &self.describe {
             s.tables.get_mut(&d.table).with_context(|| format!("no table {}", d.table))?.note.clone_from(&d.note);
         }
+        for v in &self.set_view {
+            s.views.insert(v.name.clone(), v.view.clone());
+        }
+        for v in &self.drop_view {
+            s.views.remove(&v.name).with_context(|| format!("no view {}", v.name))?;
+        }
         Ok(s)
     }
 
@@ -316,6 +335,12 @@ impl Migration {
         }
         for n in old.tables.keys().filter(|n| !new.tables.contains_key(*n)) {
             m.drop_table.push(Name { name: n.clone() });
+        }
+        for (n, v) in new.views.iter().filter(|(n, v)| old.views.get(*n) != Some(v)) {
+            m.set_view.push(SetView { name: n.clone(), view: v.clone() });
+        }
+        for n in old.views.keys().filter(|n| !new.views.contains_key(*n)) {
+            m.drop_view.push(Name { name: n.clone() });
         }
         Ok(m)
     }
@@ -741,6 +766,17 @@ async fn need_pgvector(tx: &mut Tx) -> Res<()> {
     })
 }
 
+/// The database takes every view of the new schema, tried on no rows.
+async fn try_views(tx: &mut Tx, db: &Db, s: &Schema) -> Res<()> {
+    let scope = Scope { schema: s, db, person: None, staff: false, me: None, veil: false, can: None };
+    for name in s.views.keys() {
+        let mut params = Vec::new();
+        let from = scope.source(name, &mut params).map_err(|e| anyhow::anyhow!("view {name}: {e}"))?;
+        tx.query(&format!("select * from {from} t limit 0"), &params).await.with_context(|| format!("view {name}"))?;
+    }
+    Ok(())
+}
+
 pub async fn run(db: &Db, old: &Schema, name: &str, m: &Migration, trial: bool) -> Res<Outcome> {
     let new = m.apply_to(old)?;
     let problems = new.problems();
@@ -803,6 +839,7 @@ pub async fn run(db: &Db, old: &Schema, name: &str, m: &Migration, trial: bool) 
         }
     }
     after_tables(&mut tx, db, &new).await?;
+    try_views(&mut tx, db, &new).await?;
     save_schema(&mut tx, &new).await?;
     let took_ms = now_ms() - start;
     let body = m.to_toml();

@@ -406,7 +406,7 @@ impl<'a> Compiler<'a, '_> {
         let mut table = env.table.clone();
         for depth in 0.. {
             let Some(name) = rest.first() else { return Err("a field name is missing".into()) };
-            let t = self.schema.tables.get(&table).ok_or_else(|| format!("no table {table}"))?;
+            let t = self.schema.shape(&table).ok_or_else(|| format!("no table {table}"))?;
             let f = t.field(name).filter(|f| !(env.filter && !self.bypass && f.hidden));
             let f = f.ok_or_else(|| format!("no field {table}.{name}"))?;
             if env.filter && self.veil && f.personal {

@@ -36,6 +36,7 @@ mod studio;
 mod track;
 mod tus;
 mod value;
+mod views;
 
 #[cfg(test)]
 mod tests;
