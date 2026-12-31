@@ -169,6 +169,7 @@ impl Migration {
     pub fn is_risky(&self) -> bool {
         !(self.drop_field.is_empty() && self.drop_table.is_empty() && self.raw.is_empty() && self.rules.is_empty())
             || self.add_table.iter().any(|t| !t.table.rules.is_empty())
+            || self.channel.iter().any(|c| c.listen.is_some() || c.say.is_some())
             || self.change_field.iter().any(|f| f.replace)
             || !self.options.is_empty()
     }

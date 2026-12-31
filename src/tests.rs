@@ -3677,6 +3677,28 @@ both!(visitor_can_update_a_field_outside_a_closed_key, s, {
     probe().await;
 });
 
+both!(a_channel_is_opened_with_a_reason, s, {
+    let mut n = (*s.app.schema()).clone();
+    n.channels.get_mut("room").unwrap().listen = Some("true".into());
+    let d = s.ok("POST", "/admin/schema/diff", As::Admin, Some(json!({ "schema": n }))).await;
+    assert_eq!(d["risky"], true);
+    let (code, e) = s.send("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    assert_eq!((code, &e["error"]["code"]), (422, &json!("reason")), "{e}");
+    assert!(e["error"]["fields"]["channels.room.listen"].is_string(), "{e}");
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n, "reason": "test" }))).await;
+    let found = s.ok("GET", "/admin/advisor", As::Admin, None).await;
+    let open = json!({ "level": "warning", "kind": "open", "at": "channels.room", "action": "listen" });
+    assert!(found["data"].as_array().unwrap().contains(&open), "{found}");
+    let who = s.ok("GET", "/admin/access", As::Admin, None).await["channels"][0].clone();
+    assert_eq!(who["roles"][0], json!({ "role": null, "listen": "always", "say": "never" }));
+
+    // A bad name elsewhere does not hide a bad rule.
+    n.roles.insert("Bad".into(), Default::default());
+    n.channels.get_mut("room").unwrap().listen = Some("nope(".into());
+    let at: Vec<String> = n.problems().into_iter().map(|p| p.at).collect();
+    assert_eq!(at, ["roles.Bad", "channels.room.listen"]);
+});
+
 both!(access_is_seen_tried_and_shut, s, {
     let (anna, _) = s.person("anna", "user", "red").await;
     for title in ["a", "b"] {

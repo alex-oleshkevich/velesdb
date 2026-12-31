@@ -8,6 +8,7 @@ use crate::value::Row;
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -86,7 +87,7 @@ fn touches_auth(e: &Expr) -> bool {
     e.mentions("auth")
 }
 
-/// Who may do what: every table, action and role.
+/// Who may do what: every table and channel, action and role.
 pub fn matrix(s: &Schema) -> Json {
     let roles: Vec<Option<&str>> = std::iter::once(None).chain(s.roles.keys().map(|r| Some(r.as_str()))).collect();
     let tables: Vec<Json> = s
@@ -104,27 +105,45 @@ pub fn matrix(s: &Schema) -> Json {
             json!({ "table": tn, "roles": cells })
         })
         .collect();
-    json!({ "tables": tables })
+    let channels: Vec<Json> = s
+        .channels
+        .iter()
+        .map(|(n, c)| {
+            let of = |rule: &Option<String>, r| verdict(s, rule.as_deref(), r);
+            let cells: Vec<Json> = roles
+                .iter()
+                .map(|r| json!({ "role": r, "listen": of(&c.listen, *r), "say": of(&c.say, *r) }))
+                .collect();
+            json!({ "channel": n, "roles": cells })
+        })
+        .collect();
+    json!({ "tables": tables, "channels": channels })
+}
+
+/// Every rule by its place and action. A channel is `channels.room`, no table has a dot in its name.
+pub fn places(s: &Schema) -> Vec<((String, &'static str), Option<&str>)> {
+    let tables = s.tables.iter().flat_map(|(n, t)| Action::ALL.map(|a| ((n.clone(), a.name()), t.rules.get(a))));
+    let channels = s.channels.iter().flat_map(|(n, c)| {
+        [("listen", &c.listen), ("say", &c.say)].map(|(a, r)| ((format!("channels.{n}"), a), r.as_deref()))
+    });
+    tables.chain(channels).collect()
 }
 
 /// Places where a role gets more than before. `open` marks what a visitor gets.
 pub fn wider(old: &Schema, new: &Schema) -> Vec<Json> {
     let mut out = Vec::new();
-    for (tn, t) in &new.tables {
-        for a in Action::ALL {
-            let (was, now) = (old.tables.get(tn).and_then(|o| o.rules.get(a)), t.rules.get(a));
-            if was == now && old.roles == new.roles {
-                continue;
-            }
-            let roles = std::iter::once(None).chain(new.roles.keys().map(|r| Some(r.as_str())));
-            for r in roles {
-                let (x, y) = (verdict(old, was, r), verdict(new, now, r));
-                // A changed condition may let other rows through, so it counts as wider too.
-                if y > x || (y == Verdict::Some && x == y && was != now) {
-                    out.push(
-                        json!({ "table": tn, "action": a.name(), "role": r, "was": x, "now": y, "open": r.is_none() }),
-                    );
-                }
+    let before: BTreeMap<_, _> = places(old).into_iter().collect();
+    for ((at, action), now) in places(new) {
+        let was = before.get(&(at.clone(), action)).copied().flatten();
+        if was == now && old.roles == new.roles {
+            continue;
+        }
+        let roles = std::iter::once(None).chain(new.roles.keys().map(|r| Some(r.as_str())));
+        for r in roles {
+            let (x, y) = (verdict(old, was, r), verdict(new, now, r));
+            // A changed condition may let other rows through, so it counts as wider too.
+            if y > x || (y == Verdict::Some && x == y && was != now) {
+                out.push(json!({ "table": at, "action": action, "role": r, "was": x, "now": y, "open": r.is_none() }));
             }
         }
     }
@@ -395,6 +414,7 @@ pub async fn run_tests(scope: &Scope<'_>, suite: &Suite) -> Result<Vec<Json>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::Channel;
 
     #[test]
     fn verdicts() {
@@ -421,5 +441,11 @@ mod tests {
         let w = wider(&old, &new);
         assert!(w.iter().any(|w| w["open"] == true && w["now"] == "always"));
         assert!(wider(&new, &old).iter().all(|w| w["now"] != "always"));
+
+        let mut new = old.clone();
+        new.channels.insert("room".into(), Channel { listen: Some("true".into()), say: None });
+        let w = wider(&old, &new);
+        assert!(w.iter().any(|w| w["table"] == "channels.room" && w["action"] == "listen" && w["open"] == true));
+        assert!(w.iter().all(|w| w["action"] != "say"), "a channel without a rule is closed");
     }
 }
