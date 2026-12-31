@@ -3857,6 +3857,75 @@ both!(the_history_of_sql_forgets_every_address, s, {
     gone("two@x.de").await;
 });
 
+both!(the_history_of_sql_keeps_what_is_about_others, s, {
+    let run = async |e: &str| {
+        let b = json!({ "sql": format!("select 1 as a from users where email = '{e}'") });
+        s.ok("POST", "/admin/sql", As::Admin, Some(b)).await;
+    };
+    let texts = async || s.ok("GET", "/admin/sql/history", As::Admin, None).await.to_string();
+    let (n, _) = s.person("n", "user", "red").await;
+    let (old, _) = s.person("old", "user", "red").await;
+    for e in ["ann@x.de", "john@x.de", "n@x.de", "old@x.de"] {
+        run(e).await;
+    }
+    s.ok("DELETE", &format!("/admin/people/{n}"), As::Admin, None).await;
+    let left = texts().await;
+    assert!(!left.contains("'n@x.de'") && left.contains("ann@x.de") && left.contains("john@x.de"), "{left}");
+
+    let new = json!({ "email": "moved@x.de", "verified": true });
+    s.ok("PATCH", &format!("/api/users/{old}"), As::Admin, Some(new)).await;
+    for _ in 0..100 {
+        if !texts().await.contains("old@x.de") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    s.person("old", "user", "red").await;
+    run("old@x.de").await;
+    run("moved@x.de").await;
+    s.ok("DELETE", &format!("/admin/people/{old}"), As::Admin, None).await;
+    let left = texts().await;
+    assert!(!left.contains("moved@x.de") && left.contains("'old@x.de'"), "somebody else has it now: {left}");
+});
+
+both!(a_developer_is_deleted_while_their_sql_runs, s, {
+    let developer = async |name: &str| {
+        let (id, t) = s.person(name, "user", "red").await;
+        let b = json!({ "role": "developer", "personal": true });
+        s.ok("PUT", &format!("/admin/team/{id}"), As::Admin, Some(b)).await;
+        (id, t)
+    };
+    let run = async |t: &str, k: usize| {
+        let r = s.http.post(format!("{}/admin/sql", s.url)).bearer_auth(t).header("x-velesdb-admin", "1");
+        r.json(&json!({ "sql": format!("select {k} as k") })).send().await.unwrap().status().as_u16()
+    };
+    for name in ["dev", "eve", "fay"] {
+        let (id, t) = developer(name).await;
+        let path = format!("/admin/people/{id}");
+        let gone = async {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            s.send("DELETE", &path, As::Admin, None).await
+        };
+        let all = futures_util::future::join_all((0..24).map(|k| run(&t, k)));
+        let ((st, r), seen) = futures_util::future::join(gone, all).await;
+        assert!(st < 300, "{st} {r}");
+        assert!(seen.iter().all(|st| *st < 500), "{seen:?}");
+    }
+    if s.app.db.dialect() == crate::sql::Dialect::Sqlite {
+        return;
+    }
+    let (id, t) = developer("gus").await;
+    let mut tx = s.app.db.write(crate::db::Who::Admin).await.unwrap();
+    tx.query("select 1 from users where id = $1 for update", &[id.clone().into()]).await.unwrap();
+    let gone = async {
+        // Longer than deadlock_timeout: Postgres then ends the deletion, not the request.
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        tx.query("delete from users where id = $1", &[id.into()]).await.expect("no deadlock");
+        tx.commit().await.unwrap();
+    };
+    futures_util::future::join(gone, run(&t, 1)).await;
+});
+
 both!(the_history_of_sql_holds_a_text_once, s, {
     for k in 0..10 {
         let b = json!({ "sql": format!("select {k} as k") });

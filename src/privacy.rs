@@ -50,6 +50,26 @@ pub fn takes_people(schema: &Schema, table: &str) -> bool {
     }
 }
 
+/// Whether SQL holds this address and not only a longer one that ends or starts like it. Both are in lower case.
+fn names(sql: &str, email: &str) -> bool {
+    let quoted = [email.to_string(), email.replace('\'', "''"), email.replace('\'', "\\'")];
+    quoted.iter().any(|w| {
+        sql.match_indices(w.as_str()).any(|(n, _)| {
+            let mut head = &sql[..n];
+            // Signs that SQL puts around a text, such as = $ | * / and one quote, end an address here.
+            while let Some(h) = head
+                .strip_suffix("''")
+                .or_else(|| head.strip_suffix("\\'"))
+                .or_else(|| head.strip_suffix(|c| "!#%&+-.?^_`{}~".contains(c)))
+            {
+                head = h;
+            }
+            let tail = sql[n + w.len()..].trim_start_matches(['.', '-', '_']);
+            !head.ends_with(char::is_alphanumeric) && !tail.starts_with(char::is_alphanumeric)
+        })
+    })
+}
+
 /// Deletes what the history of SQL says about addresses the person no longer has, and about the person who is gone.
 /// SQL of a developer changes and deletes people too, so the events tell the addresses.
 pub async fn forget_sql(tx: &mut Tx, id: &str, email: &str) -> Result<()> {
@@ -60,15 +80,22 @@ pub async fn forget_sql(tx: &mut Tx, id: &str, email: &str) -> Result<()> {
         let row: Json = serde_json::from_str(&v.text()).unwrap_or_default();
         words.extend(row["email"].as_str().map(str::to_string));
     }
-    match tx.query("select \"email\" from \"users\" where \"id\" = $1", &[id.into()]).await?.first() {
-        Some(r) => drop(words.remove(&r[0].text())),
-        None => drop(words.insert(id.into())),
+    if tx.query("select 1 from \"users\" where \"id\" = $1", &[id.into()]).await?.is_empty() {
+        let sql = "delete from _sql_history where replace(lower(sql), lower($1), '') <> lower(sql)";
+        tx.query(sql, &[id.into()]).await?;
     }
-    for w in words.iter().filter(|w| !w.is_empty()) {
-        let quoted = [w.replace('\'', "''"), w.replace('\'', "\\'")];
-        for w in std::iter::once(w).chain(quoted.iter().filter(|_| w.contains('\''))) {
-            let sql = "delete from _sql_history where replace(lower(sql), lower($1), '') <> lower(sql)";
-            tx.query(sql, &[w.into()]).await?;
+    for w in words.iter().map(|w| w.to_lowercase()).filter(|w| !w.is_empty()) {
+        // The person still has it, or somebody else took it.
+        if !tx.query("select 1 from \"users\" where lower(\"email\") = $1", &[w.clone().into()]).await?.is_empty() {
+            continue;
+        }
+        // The part after the last apostrophe is the same however SQL writes them.
+        let part = w.rsplit('\'').next().unwrap_or(&w);
+        let sql = "select id, sql from _sql_history where replace(lower(sql), $1, '') <> lower(sql)";
+        for r in tx.query(sql, &[part.into()]).await? {
+            if names(&r[1].text().to_lowercase(), &w) {
+                tx.query("delete from _sql_history where id = $1", &[r[0].int().into()]).await?;
+            }
         }
     }
     Ok(())
@@ -272,5 +299,41 @@ mod tests {
             }
             assert!(mentioned(&ids, "я-67e55044-10b1-426f-9247-bb680e5fe0c9").is_empty());
         }
+    }
+
+    #[test]
+    fn only_a_whole_address_is_found() {
+        for sql in [
+            "n@x.de",
+            "email = 'n@x.de'",
+            "email=$$n@x.de$$",
+            "like '%n@x.de%'",
+            "/*n@x.de*/",
+            "--n@x.de",
+            "~ 'ann@x.de|n@x.de'",
+            "'{ann@x.de,n@x.de}'",
+            "execute 'select 1 where email=''n@x.de'''",
+            "-- ask n@x.de.",
+        ] {
+            assert!(names(sql, "n@x.de"), "{sql}");
+        }
+        for sql in [
+            "'ann@x.de'",
+            "'a.n@x.de'",
+            "'a+n@x.de'",
+            "'a-n@x.de'",
+            "'a_n@x.de'",
+            "'o''n@x.de'",
+            "e'o\\'n@x.de'",
+            "'n@x.dev'",
+            "'n@x.de.com'",
+            "'n@x.de-a.com'",
+        ] {
+            assert!(!names(sql, "n@x.de"), "{sql}");
+        }
+        for sql in ["'o''n@x.de'", "e'o\\'n@x.de'", "$$o'n@x.de$$"] {
+            assert!(names(sql, "o'n@x.de"), "{sql}");
+        }
+        assert!(!names("'bo''n@x.de'", "o'n@x.de"));
     }
 }

@@ -1703,8 +1703,11 @@ async fn remember(app: &App, user: &str, sql: &str, write: bool) -> Result<()> {
     }
     let mut tx = app.db.write(Who::Admin).await?;
     if tx.dialect() == crate::sql::Dialect::Postgres {
-        // One request of a person at a time, or two of them both add the same text.
-        tx.query("select 1 from _admins where user_id = $1 for update", &[user.into()]).await?;
+        // One request of a person at a time, or two of them both add the same text. A deletion locks this row first too.
+        let lock = "select 1 from \"users\" where \"id\" = $1 for no key update";
+        if tx.query(lock, &[user.into()]).await?.is_empty() {
+            return Ok(());
+        }
     }
     tx.query("delete from _sql_history where user_id = $1 and sql = $2", &[user.into(), sql.into()]).await?;
     tx.query(
