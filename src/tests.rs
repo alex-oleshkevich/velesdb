@@ -5252,7 +5252,8 @@ both!(views_come_with_migrations_and_change_sets, s, {
     ] {
         let (st, e) = s.send("POST", "/admin/schema/apply", As::Admin, Some(view(sql))).await;
         assert_eq!((st, code(&e)), (422, "migration"), "{sql}: {e}");
-        assert!(e["error"]["message"].as_str().unwrap().contains(word), "{sql}: {e}");
+        let message = e["error"]["message"].as_str().unwrap();
+        assert!(message.contains(word) && !message.contains("velesdbshadow_"), "{sql}: {e}");
     }
     assert!(s.app.schema().views.is_empty());
 

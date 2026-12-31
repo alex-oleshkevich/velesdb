@@ -37,6 +37,10 @@ impl From<rusqlite::Error> for DbError {
                 _ => DbError::Other(e.to_string()),
             };
         }
+        // It prints the whole statement, which holds the server's own SQL around what a person wrote.
+        if let rusqlite::Error::SqlInputError { msg, .. } = &e {
+            return DbError::Other(msg.clone());
+        }
         DbError::Other(e.to_string())
     }
 }
