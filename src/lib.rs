@@ -17,6 +17,7 @@ mod geo;
 mod history;
 mod hooks;
 mod http;
+mod introspect;
 mod jobs;
 mod live;
 mod logins;
@@ -33,6 +34,7 @@ mod services;
 mod sql;
 mod studio;
 mod track;
+mod tus;
 mod value;
 
 #[cfg(test)]

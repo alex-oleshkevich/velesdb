@@ -686,6 +686,301 @@ both!(outside_identity, s, {
     assert_eq!(post(Some(&s.url)).await.unwrap().status(), 204);
 });
 
+both!(files_of_a_person_have_a_quota, s, {
+    let (_, anna) = s.person("anna", "user", "red").await;
+    let (_, bob) = s.person("bob", "user", "red").await;
+    let body = |fill: u8| vec![fill; 600 * 1024];
+    let up = |t: &str, admin: bool, files: &[u8]| {
+        let mut form = reqwest::multipart::Form::new();
+        for fill in files {
+            let body = body(*fill);
+            form = form.part("file", reqwest::multipart::Part::bytes(body).file_name("a.bin"));
+        }
+        let mut r = s.http.post(format!("{}/files", s.url)).bearer_auth(t).multipart(form);
+        if admin {
+            r = r.header("x-velesdb-admin", "1");
+        }
+        async {
+            let r = r.send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        }
+    };
+    let kept = "select count(*) from _files";
+    let stored = |fill: u8| crate::files::blob_key(&crate::crypto::sha(body(fill)));
+    for bad in [json!(-1), json!(1_000_001)] {
+        let (st, e) = s.send("PATCH", "/admin/settings", As::Admin, Some(json!({ "file_quota_mb": bad }))).await;
+        assert!(st == 400 || st == 422, "{bad}: {e}");
+    }
+    s.ok("PATCH", "/admin/settings", As::Admin, Some(json!({ "file_quota_mb": 1 }))).await;
+
+    let (st, e) = up(&anna, false, b"12").await;
+    assert_eq!((st, &e["error"]["code"]), (413, &json!("quota")), "{e}");
+    assert_eq!(s.count(kept).await, 0, "no row of a refused form stays");
+    assert!(s.app.blobs.get(&stored(b'1')).await.unwrap().is_none(), "nor its content");
+    let all =
+        tokio::join!(up(&anna, false, b"a"), up(&anna, false, b"b"), up(&anna, false, b"c"), up(&anna, false, b"d"));
+    let all = [all.0, all.1, all.2, all.3];
+    assert_eq!(all.iter().filter(|r| r.0 == 201).count(), 1, "{all:?}");
+    assert_eq!(s.count(kept).await, 1);
+    let first = all.iter().find(|r| r.0 == 201).unwrap().1["data"][0]["id"].as_str().unwrap().to_string();
+
+    assert_eq!(up(&bob, false, b"e").await.0, 201, "every person has their own room");
+    assert_eq!(up(&s.owner, true, b"fg").await.0, 201, "the studio is not limited");
+    let k = s.ok("POST", "/admin/keys", As::Admin, Some(json!({ "name": "k", "can": ["files:write"] }))).await;
+    assert_eq!(up(k["key"].as_str().unwrap(), false, b"hi").await.0, 201, "nor is a key");
+
+    s.ok("DELETE", &format!("/files/{first}"), As::Token(&anna), None).await;
+    assert_eq!(up(&anna, false, b"j").await.0, 201, "a deleted file frees its room");
+    s.ok("PATCH", "/admin/settings", As::Admin, Some(json!({ "file_quota_mb": 0 }))).await;
+    assert_eq!(up(&anna, false, b"kl").await.0, 201, "0 is no limit");
+    let (st, two) = up(&bob, false, b"op").await;
+    assert_eq!(st, 201, "{two}");
+    for (f, fill) in two["data"].as_array().unwrap().iter().zip(*b"op") {
+        let at = format!("{}/files/{}", s.url, f["id"].as_str().unwrap());
+        let r = s.http.get(at).bearer_auth(&bob).send().await.unwrap();
+        assert!(r.bytes().await.unwrap() == body(fill), "each file of a form keeps its own content");
+    }
+    s.ok("PATCH", "/admin/settings", As::Admin, Some(json!({ "file_limit_mb": 1 }))).await;
+    let rows = s.count(kept).await;
+    // Over by one byte: the server cuts a longer body off, and the client may see only that.
+    let parts = [vec![b'm'; 10], vec![b'n'; 1024 * 1024 + 1]].into_iter();
+    let form = parts.fold(reqwest::multipart::Form::new(), |f, b| {
+        f.part("file", reqwest::multipart::Part::bytes(b).file_name("a.bin"))
+    });
+    let r = s.http.post(format!("{}/files", s.url)).bearer_auth(&anna).multipart(form).send().await.unwrap();
+    assert_eq!(r.status(), 413);
+    assert_eq!(s.count(kept).await, rows, "nor does a file beside one that is too large");
+});
+
+/// A request of the TUS protocol: status, headers and body.
+async fn tus(
+    s: &Server,
+    method: &str,
+    path: &str,
+    token: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+) -> (u16, reqwest::header::HeaderMap) {
+    let url = if path.starts_with("http") { path.to_string() } else { format!("{}{path}", s.url) };
+    let mut r = s.http.request(method.parse().unwrap(), url).bearer_auth(token).header("tus-resumable", "1.0.0");
+    if method == "PATCH" {
+        r = r.header("content-type", "application/offset+octet-stream");
+    }
+    for (k, v) in headers {
+        r = r.header(*k, *v);
+    }
+    let r = r.body(body).send().await.unwrap();
+    (r.status().as_u16(), r.headers().clone())
+}
+
+/// Begins an upload and gives its address.
+async fn begin(s: &Server, token: &str, length: usize) -> String {
+    let h = [("upload-length", &*length.to_string()), ("upload-metadata", "filename YmlnLmJpbg==")];
+    let (st, h) = tus(s, "POST", "/files/tus", token, &h, vec![]).await;
+    assert_eq!(st, 201);
+    h["location"].to_str().unwrap().to_string()
+}
+
+async fn offset(s: &Server, at: &str, token: &str) -> usize {
+    let (st, h) = tus(s, "HEAD", at, token, &[], vec![]).await;
+    assert_eq!(st, 200);
+    h["upload-offset"].to_str().unwrap().parse().unwrap()
+}
+
+/// Sends the head of a `PATCH` and a part of its body, then drops the connection.
+async fn break_off(s: &Server, at: &str, token: &str, from: usize, promised: usize, sent: &[u8]) {
+    use tokio::io::AsyncWriteExt;
+    let host = s.url.strip_prefix("http://").unwrap();
+    let path = at.strip_prefix(&s.url).unwrap();
+    let mut socket = tokio::net::TcpStream::connect(host).await.unwrap();
+    let head = format!(
+        "PATCH {path} HTTP/1.1\r\nhost: {host}\r\nauthorization: Bearer {token}\r\ntus-resumable: 1.0.0\r\n\
+         content-type: application/offset+octet-stream\r\nupload-offset: {from}\r\ncontent-length: {promised}\r\n\r\n"
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+    socket.write_all(sent).await.unwrap();
+    socket.shutdown().await.unwrap();
+}
+
+both!(uploads_go_on_after_a_break, s, {
+    let (anna, a) = s.person("anna", "user", "red").await;
+    let (_, b) = s.person("bob", "user", "red").await;
+    let body: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+
+    let at = begin(&s, &a, body.len()).await;
+    assert_eq!(offset(&s, &at, &a).await, 0);
+    let first = tus(&s, "PATCH", &at, &a, &[("upload-offset", "0")], body[..1_000_000].to_vec()).await;
+    assert_eq!((first.0, &first.1["upload-offset"]), (204, &"1000000".parse().unwrap()));
+    break_off(&s, &at, &a, 1_000_000, 1_000_000, &body[1_000_000..1_500_000]).await;
+    let mut got = 0;
+    for _ in 0..100 {
+        got = offset(&s, &at, &a).await;
+        if got == 1_500_000 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(got, 1_500_000, "what arrived before the break stays");
+    let early = tus(&s, "PATCH", &at, &a, &[("upload-offset", "1000000")], vec![1; 10]).await;
+    assert_eq!(early.0, 409);
+
+    for (method, headers) in [("HEAD", vec![]), ("PATCH", vec![("upload-offset", "1500000")]), ("DELETE", vec![])] {
+        assert_eq!(tus(&s, method, &at, &b, &headers, vec![]).await.0, 404, "{method} of somebody else");
+        assert_eq!(tus(&s, method, &at, "", &headers, vec![]).await.0, 401, "{method} of a visitor");
+    }
+    let r = s.http.head(&at).bearer_auth(&a).send().await.unwrap();
+    assert_eq!((r.status().as_u16(), &r.headers()["tus-version"]), (412, &"1.0.0".parse().unwrap()));
+    let r = s.http.patch(&at).bearer_auth(&a).header("tus-resumable", "1.0.0").header("upload-offset", "1500000");
+    assert_eq!(r.body("x").send().await.unwrap().status(), 415);
+    let small = begin(&s, &a, 10).await;
+    assert_eq!(tus(&s, "PATCH", &small, &a, &[("upload-offset", "0")], vec![0; 11]).await.0, 413);
+    assert_eq!(offset(&s, &small, &a).await, 0, "a request longer than announced leaves nothing");
+
+    let from = offset(&s, &at, &a).await;
+    let last = tus(&s, "PATCH", &at, &a, &[("upload-offset", &from.to_string())], body[from..].to_vec()).await;
+    assert_eq!((last.0, &last.1["upload-offset"]), (204, &"3000000".parse().unwrap()));
+    assert_eq!(offset(&s, &at, &a).await, 3_000_000, "a lost last answer is told again");
+    let id = at.rsplit('/').next().unwrap();
+    let r = s.http.get(format!("{}/files/{id}", s.url)).bearer_auth(&a).send().await.unwrap();
+    assert!(r.headers()["content-disposition"].to_str().unwrap().ends_with("big.bin"));
+    assert!(r.bytes().await.unwrap() == body, "byte for byte");
+    assert_eq!(s.send("GET", &format!("/files/{id}"), As::Token(&b), None).await.0, 404);
+    let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "assignee": anna }))).await;
+    s.ok("POST", "/api/photos", As::Token(&a), Some(json!({ "visit": v["id"], "file": [id] }))).await;
+
+    let jpeg = b"\xff\xd8\xff\xe1\x00\x0fExif\0\0SECRET!\xff\xda\x00\x02px";
+    let at = begin(&s, &a, jpeg.len()).await;
+    tus(&s, "PATCH", &at, &a, &[("upload-offset", "0")], jpeg[..9].to_vec()).await;
+    tus(&s, "PATCH", &at, &a, &[("upload-offset", "9")], jpeg[9..].to_vec()).await;
+    let url = format!("{}/files/{}", s.url, at.rsplit('/').next().unwrap());
+    let r = s.http.get(url).bearer_auth(&a).send().await.unwrap();
+    assert_eq!(r.headers()["content-type"], "image/jpeg");
+    assert!(!r.bytes().await.unwrap().windows(6).any(|w| w == b"SECRET"));
+    let (_, h) = tus(&s, "HEAD", &at, &a, &[], vec![]).await;
+    let announced: reqwest::header::HeaderValue = jpeg.len().into();
+    assert_eq!((&h["upload-length"], &h["upload-offset"]), (&announced, &announced), "not the size without EXIF");
+    assert_eq!(h["upload-metadata"], "filename YmlnLmJpbg==");
+
+    let at = begin(&s, &a, 0).await;
+    assert_eq!(s.send("GET", &at.replace("/tus", "").replace(&s.url, ""), As::Token(&a), None).await.0, 200);
+    let at = begin(&s, &a, 10).await;
+    assert_eq!(tus(&s, "DELETE", &at, &a, &[], vec![]).await.0, 204);
+    assert_eq!(tus(&s, "HEAD", &at, &a, &[], vec![]).await.0, 404);
+
+    let k = s.ok("POST", "/admin/keys", As::Admin, Some(json!({ "name": "k", "can": ["files:write"] }))).await;
+    let key = k["key"].as_str().unwrap();
+    let k = s.ok("POST", "/admin/keys", As::Admin, Some(json!({ "name": "l", "can": ["files:write"] }))).await;
+    let other = k["key"].as_str().unwrap();
+    let at = begin(&s, key, 3).await;
+    assert_eq!(tus(&s, "HEAD", &at, &a, &[], vec![]).await.0, 404);
+    assert_eq!(tus(&s, "PATCH", &at, key, &[("upload-offset", "0")], b"abc".to_vec()).await.0, 204);
+    assert_eq!(offset(&s, &at, key).await, 3);
+    assert_eq!(tus(&s, "HEAD", &at, other, &[], vec![]).await.0, 404, "a finished upload of another key");
+
+    let over = |m: &'static str| [("x-http-method-override", m), ("upload-offset", "0")];
+    let at = begin(&s, &a, 3).await;
+    let r = s
+        .http
+        .post(&at)
+        .bearer_auth(&a)
+        .header("tus-resumable", "1.0.0")
+        .header("content-type", "application/offset+octet-stream");
+    let r = r.header("x-http-method-override", "PATCH").header("upload-offset", "0").body("abc").send().await.unwrap();
+    assert_eq!(r.status(), 204);
+    assert_eq!(tus(&s, "DELETE", &at, &a, &[], vec![]).await.0, 409, "it is a file now");
+    s.ok("DELETE", &at.replace("/tus", "").replace(&s.url, ""), As::Token(&a), None).await;
+    assert_eq!(tus(&s, "HEAD", &at, &a, &[], vec![]).await.0, 404, "the file is deleted");
+    let at = begin(&s, &a, 3).await;
+    assert_eq!(tus(&s, "POST", &at, &a, &over("DELETE"), vec![]).await.0, 204);
+    assert_eq!(tus(&s, "HEAD", &at, &a, &[], vec![]).await.0, 404);
+});
+
+both!(an_upload_is_complete_only_with_its_file, s, {
+    let (_, a) = s.person("anna", "user", "red").await;
+    let set = |v: Value| s.ok("PATCH", "/admin/settings", As::Admin, Some(v));
+    let body = vec![7; 2 * 1024 * 1024];
+    let at = begin(&s, &a, body.len()).await;
+    let file = at.replace("/tus", "").replace(&s.url, "");
+    set(json!({ "file_limit_mb": 1 })).await;
+    assert_eq!(tus(&s, "PATCH", &at, &a, &[("upload-offset", "0")], body.clone()).await.0, 413);
+    assert_eq!(tus(&s, "HEAD", &at, &a, &[], vec![]).await.0, 413, "all bytes came, but there is no file");
+    assert_eq!(s.send("GET", &file, As::Token(&a), None).await.0, 404);
+    set(json!({ "file_limit_mb": 50, "read_only": true })).await;
+    assert_eq!(tus(&s, "HEAD", &at, &a, &[], vec![]).await.0, 503);
+    set(json!({ "read_only": false, "file_quota_mb": 3 })).await;
+    let ask = || tus(&s, "HEAD", &at, &a, &[], vec![]);
+    let all = tokio::join!(ask(), ask(), ask(), ask());
+    for r in [all.0, all.1, all.2, all.3] {
+        assert_eq!(r.0, 200, "the file is made once and counted once");
+    }
+    assert_eq!(s.count("select count(*) from _files").await, 1);
+    assert_eq!(s.send("GET", &file, As::Token(&a), None).await.0, 200);
+
+    // Its row went while the file was being made: nothing of it stays.
+    let mut form = crate::files::Form::new(&s.app).unwrap();
+    form.add(&s.app, "f.txt", b"of a gone upload".to_vec()).await.unwrap();
+    assert!(form.save(&s.app, None, false, Some("gone")).await.unwrap().is_empty());
+    let key = crate::files::blob_key(&crate::crypto::sha(b"of a gone upload"));
+    assert!(s.app.blobs.get(&key).await.unwrap().is_none());
+    assert_eq!(s.count("select count(*) from _files").await, 1);
+});
+
+both!(unfinished_uploads_are_limited_and_forgotten, s, {
+    let (anna, a) = s.person("anna", "user", "red").await;
+    let (_, b) = s.person("bob", "user", "red").await;
+    let mb = 1024 * 1024;
+    s.ok("PATCH", "/admin/settings", As::Admin, Some(json!({ "file_limit_mb": 1, "file_quota_mb": 1 }))).await;
+    let create = |token: &str, length: usize| {
+        let length = length.to_string();
+        let token = token.to_string();
+        let s = &s;
+        async move { tus(s, "POST", "/files/tus", &token, &[("upload-length", &length)], vec![]).await.0 }
+    };
+    assert_eq!(create(&a, mb + 1).await, 413);
+    let first = begin(&s, &a, 700 * 1024).await;
+    assert_eq!(create(&a, 700 * 1024).await, 413, "an unfinished upload holds its room");
+    let form = reqwest::multipart::Form::new()
+        .part("file", reqwest::multipart::Part::bytes(vec![1; 700 * 1024]).file_name("a.bin"));
+    let r = s.http.post(format!("{}/files", s.url)).bearer_auth(&a).multipart(form).send().await.unwrap();
+    assert_eq!(r.status(), 413, "from a form too");
+    let body = vec![7; 700 * 1024];
+    assert_eq!(tus(&s, "PATCH", &first, &a, &[("upload-offset", "0")], body).await.0, 204, "but not against itself");
+
+    let theirs = begin(&s, &b, 10).await;
+    let part = s.app.config.data.join("uploads").join(theirs.rsplit('/').next().unwrap());
+    let stray = s.app.config.data.join("uploads").join("stray");
+    std::fs::write(&stray, "x").unwrap();
+    crate::tus::sweep(&s.app).await.unwrap();
+    assert!(part.exists() && !stray.exists());
+    let sql = json!({ "sql": "select * from _uploads", "write": false });
+    assert_eq!(s.send("POST", "/admin/sql", As::Admin, Some(sql)).await.0, 422, "closed to SQL of the studio");
+    let other = begin(&s, &a, 10).await;
+    s.ok("DELETE", &format!("/admin/people/{anna}"), As::Admin, None).await;
+    let left = format!("select count(*) from _uploads where id = '{}'", other.rsplit('/').next().unwrap());
+    assert_eq!(s.count(&left).await, 0, "gone with the person");
+
+    s.app.db.admin("update _uploads set created_at = created_at - 90000000", &[]).await.unwrap();
+    crate::tus::sweep(&s.app).await.unwrap();
+    assert_eq!(tus(&s, "HEAD", &theirs, &b, &[], vec![]).await.0, 404);
+    assert!(!part.exists(), "a day old");
+});
+
+both!(uploads_from_a_browser, s, {
+    s.ok("PATCH", "/admin/settings", As::Admin, Some(json!({ "origins": ["https://app.example.com"] }))).await;
+    let ask = s.http.request(reqwest::Method::OPTIONS, format!("{}/files/tus", s.url));
+    let r = ask.header("origin", "https://app.example.com").send().await.unwrap();
+    let h = r.headers();
+    assert_eq!((r.status().as_u16(), &h["tus-version"]), (204, &"1.0.0".parse().unwrap()));
+    assert_eq!(h["tus-extension"], "creation,termination");
+    let listed = |name: &str| h[name].to_str().unwrap().to_string();
+    for header in ["tus-resumable", "upload-length", "upload-metadata", "upload-offset"] {
+        assert!(listed("access-control-allow-headers").contains(header), "{header}");
+    }
+    for header in ["location", "upload-offset", "upload-length"] {
+        assert!(listed("access-control-expose-headers").contains(header), "{header}");
+    }
+});
+
 both!(files_follow_their_row, s, {
     let (anna, a) = s.person("anna", "user", "red").await;
     let (_, b) = s.person("bob", "user", "red").await;
@@ -859,7 +1154,9 @@ both!(a_backup_restores, s, {
         Some(json!({ "title": "kept", "price": "1.10", "assignee": anna, "place": [1, 2], "tags": ["a"] })),
     )
     .await;
-    crate::files::upload(&s.app, Some(&anna), "f.txt", b"file body".to_vec()).await.unwrap();
+    let mut form = crate::files::Form::new(&s.app).unwrap();
+    form.add(&s.app, "f.txt", b"file body".to_vec()).await.unwrap();
+    form.save(&s.app, Some(&anna), true, None).await.unwrap();
     let name = s.ok("POST", "/admin/backups", As::Admin, Some(json!({}))).await["name"].as_str().unwrap().to_string();
     let c = s.ok("POST", &format!("/admin/backups/{name}/check"), As::Admin, Some(json!({}))).await;
     assert_eq!((&c["rows"]["visits"], &c["files"]), (&json!(1), &json!(1)));
@@ -1985,7 +2282,9 @@ both!(raw_sql_needs_proof_and_a_trial_leaves_nothing, s, {
 both!(renames_undo_and_index_names, s, {
     let (anna, a) = s.person("anna", "user", "red").await;
     let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "assignee": anna }))).await;
-    let id = crate::files::upload(&s.app, Some(&anna), "f.txt", b"body".to_vec()).await.unwrap();
+    let mut form = crate::files::Form::new(&s.app).unwrap();
+    form.add(&s.app, "f.txt", b"body".to_vec()).await.unwrap();
+    let id = form.save(&s.app, Some(&anna), true, None).await.unwrap().remove(0);
     let id = json!(id)["id"].as_str().unwrap().to_string();
     let p = s.ok("POST", "/api/photos", As::Token(&a), Some(json!({ "visit": v["id"], "file": [id] }))).await;
     let mut n = (*s.app.schema()).clone();
@@ -4499,3 +4798,289 @@ both!(the_history_of_sql_is_ones_own, s, {
     s.ok("DELETE", &format!("/admin/people/{dev}"), As::Admin, None).await;
     assert_eq!(s.count("select count(*) from _sql_history where sql = 'select 2 as b'").await, 0);
 });
+
+/// A schema read from elsewhere has to be one velesdb can make, on both databases.
+async fn takes(schema: &Schema) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut at = vec![dir.path().join("t.db").to_str().unwrap().to_string()];
+    if let Ok(u) = std::env::var("VELESDB_TEST_PG") {
+        at.push(fresh_database(&u).await);
+    }
+    for url in at {
+        let db = crate::db::Db::open(&url, &[0; 32]).await.unwrap();
+        let base = crate::migrate::prepare(&db).await.unwrap();
+        let m = crate::migrate::Migration::diff(&base, schema, vec![], vec![]).unwrap();
+        crate::migrate::run(&db, &base, "start", &m, false).await.unwrap();
+    }
+}
+
+fn says(notes: &[String], words: &[&str]) {
+    assert!(notes.iter().any(|n| words.iter().all(|w| n.contains(w))), "no note with {words:?} in {notes:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_schema_of_another_sqlite_file_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("other.db");
+    let at = file.to_str().unwrap();
+    assert!(crate::introspect::read(at).await.is_err());
+    assert!(!file.exists(), "a wrong path makes no database");
+    let c = rusqlite::Connection::open(&file).unwrap();
+    c.execute_batch(
+        r#"
+        create table users (id integer primary key, email text not null unique, password_hash text not null, nickname varchar(40));
+        create table "Projects" (id integer primary key, title text not null, ownerId integer not null references users (id) on delete cascade,
+            state text not null default 'new', budget numeric(10, 2) default 0, active boolean default 1, createdAt datetime default current_timestamp);
+        create table tasks (id text primary key, project integer references "Projects" (id) on delete set null,
+            parent text references tasks, code text, position integer, unique (project, code));
+        create index tasks_position on tasks (position);
+        create index tasks_open on tasks (code) where position > 0;
+        create table tags (name text primary key, icon blob, id text, updated_at integer);
+        create table pairs (a int, b int, primary key (a, b));
+        create table "x
+[roles.evil]" (n text);
+        create view open_tasks as select * from tasks;
+        create table _superusers (id text primary key, email text);
+        insert into users values (1, 'a@x.de', 'a-secret-hash', 'a');
+        "#,
+    )
+    .unwrap();
+    drop(c);
+    let before = std::fs::read(&file).unwrap();
+    let (s, notes) = crate::introspect::read(at).await.unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), before, "nothing is changed there");
+
+    use crate::schema::{Index, Kind, OnDelete};
+    let t = |n: &str| &s.tables[n];
+    let names: Vec<&str> = s.tables.keys().map(String::as_str).collect();
+    assert_eq!(names, ["pairs", "projects", "tags", "tasks", "users", "x__roles_evil_"]);
+    assert!(s.tables.iter().all(|(n, t)| n == "users" || t.rules.is_empty()), "every new table is closed");
+    assert_eq!(t("users").fields.keys().collect::<Vec<_>>(), ["email", "name", "role", "verified", "nickname"]);
+    let p = &t("projects").fields;
+    assert_eq!(p.keys().collect::<Vec<_>>(), ["title", "owner_id", "state", "budget", "active"]);
+    assert!(p["title"].required);
+    assert_eq!((p["owner_id"].kind, p["owner_id"].to.as_deref()), (Kind::Link, Some("users")));
+    assert_eq!((p["owner_id"].on_delete, p["owner_id"].required), (OnDelete::Cascade, true));
+    assert_eq!((p["state"].default.clone(), p["active"].default.clone()), (Some(json!("new")), Some(json!(true))));
+    assert_eq!(
+        (p["budget"].kind, p["budget"].scale, p["budget"].default.clone()),
+        (Kind::Decimal, Some(2), Some(json!("0")))
+    );
+    let k = &t("tasks").fields;
+    assert_eq!((k["project"].to.as_deref(), k["project"].on_delete), (Some("projects"), OnDelete::Clear));
+    assert_eq!(k["parent"].to.as_deref(), Some("tasks"));
+    let ix = |fields: &[&str], unique| Index { fields: fields.iter().map(ToString::to_string).collect(), unique };
+    assert!(t("tasks").indexes.contains(&ix(&["project", "code"], true)));
+    assert!(t("tasks").indexes.contains(&ix(&["position"], false)));
+    assert_eq!(t("tasks").indexes.len(), 2);
+    assert!(t("tags").fields["name"].unique && !t("tags").fields.contains_key("icon"));
+    assert_eq!(t("pairs").indexes, [ix(&["a", "b"], true)]);
+    assert_eq!(s.roles.keys().collect::<Vec<_>>(), ["admin", "user"]);
+    for words in [
+        &["users.password_hash", "passwords"][..],
+        &["tags.icon", "bytes"],
+        &["tags.id", "of its own"],
+        &["tags.updated_at", "server fills"],
+        &["open_tasks", "view"],
+        &["_superusers", "service"],
+        &["tasks_open", "partial"],
+        &["Projects.ownerId", "owner_id"],
+        &["uuid", "users", "Projects"],
+    ] {
+        says(&notes, words);
+    }
+    assert!(!format!("{notes:?}{}", s.to_toml()).contains("a-secret-hash"));
+    takes(&s).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_schema_of_another_postgres_database_is_read() {
+    let secret = "postgres://u:sekretpass@127.0.0.1:1/db";
+    // Kept out of the string below: a scanner of secrets takes that one for a real password.
+    let word = "sekretpass";
+    let other = [
+        "POSTGRES://u:sekretpass@127.0.0.1:1/db",
+        " postgres://u:sekretpass@127.0.0.1:1/db",
+        "postgresql+psycopg2://u:sekretpass@127.0.0.1:1/db",
+        &format!("host=127.0.0.1 user=u password={word}"),
+    ];
+    for bad in [secret, "postgres://u:sekretpass@127.0.0.1:port/db"].into_iter().chain(other) {
+        let e = crate::introspect::read(bad).await.unwrap_err();
+        assert!(!format!("{e:?}").contains("sekretpass"), "{e:?}");
+    }
+    let Ok(admin) = std::env::var("VELESDB_TEST_PG") else {
+        return eprintln!("skipped: VELESDB_TEST_PG is not set");
+    };
+    let url = fresh_database(&admin).await;
+    let (c, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    c.batch_execute(
+        "create schema auth; create table auth.users (id uuid primary key);
+        create type status as enum ('new', 'done');
+        create domain amount as numeric(12, 3);
+        create table users (id uuid primary key default gen_random_uuid(), email text not null unique, encrypted_password text);
+        create table projects (id bigserial primary key, title varchar(80) not null, owner uuid not null references users on delete cascade,
+            state status not null default 'new', tags status[], budget amount default 1.5, meta jsonb default '{}'::jsonb,
+            opened timestamptz default now(), labels text[], raw bytea);
+        create table tasks (id uuid primary key, project bigint references projects on delete set null,
+            position int generated always as identity, ref uuid default gen_random_uuid(), unique (project, position));
+        create index on tasks (position);
+        create index tasks_free on tasks (position) where ref is null;
+        create table profiles (id uuid primary key references auth.users, author uuid references auth.users);
+        create view recent as select 1 as a;
+        create schema app; create table app.orders (id int);
+        create table odd (word varchar(10) not null default '', theme jsonb default '{\"theme\": null}',
+            big float8 default 'Infinity', list text[] default '{}', total numeric(30, 2) check (total > 0),
+            spot circle, boss uuid references users on delete set default, exclude using gist (spot with &&));
+        create function nothing() returns trigger language plpgsql as 'begin return new; end';
+        create trigger odd_t before insert on odd for each row execute function nothing();
+        create extension citext; create domain mail as text check (value ~ '@');
+        alter table odd add contact mail, add handle citext unique;
+        create index odd_word on odd using hash (word);
+        create policy own_rows on odd using (true);
+        create table parted (id uuid primary key) partition by hash (id);
+        create table p1 partition of parted for values with (modulus 2, remainder 0);
+        create table p2 partition of parted for values with (modulus 2, remainder 1);
+        create table refs (id uuid primary key, part uuid references parted);
+        create domain work_mail as mail; alter table refs add many mail[], add work work_mail;
+        create trigger p1_t before insert on p1 for each row execute function nothing();",
+    )
+    .await
+    .unwrap();
+    let (s, notes) = crate::introspect::read(&url).await.unwrap();
+
+    use crate::schema::{Auto, Index, Kind, OnDelete};
+    let names: Vec<&str> = s.tables.keys().map(String::as_str).collect();
+    assert_eq!(names, ["odd", "parted", "profiles", "projects", "refs", "tasks", "users"]);
+    assert!(s.tables["odd"].indexes.is_empty(), "a hash index takes a text a B-tree refuses");
+    assert_eq!(s.tables["refs"].fields["part"].to.as_deref(), Some("parted"));
+    assert!(!notes.iter().any(|n| n.contains("points at p") || n.contains("of p1")), "{notes:#?}");
+    let o = &s.tables["odd"].fields;
+    assert_eq!((o["word"].max, o["word"].required), (Some(10.0), false));
+    assert_eq!(o["list"].default.clone(), Some(json!([])), "an empty array is not an empty object");
+    assert!(o["theme"].default.is_none() && o["big"].default.is_none());
+    assert_eq!(s.tables["projects"].fields["title"].max, Some(80.0));
+    assert!(s.tables.iter().all(|(n, t)| n == "users" || t.rules.is_empty()));
+    let p = &s.tables["projects"].fields;
+    assert_eq!(p.keys().collect::<Vec<_>>(), ["title", "owner", "state", "tags", "budget", "meta", "opened", "labels"]);
+    assert_eq!((p["owner"].to.as_deref(), p["owner"].on_delete), (Some("users"), OnDelete::Cascade));
+    assert_eq!(
+        (p["state"].kind, p["state"].choices.clone()),
+        (Kind::Choice, vec!["new".to_string(), "done".to_string()])
+    );
+    assert_eq!((p["state"].default.clone(), p["state"].required), (Some(json!("new")), true));
+    assert_eq!((p["tags"].kind, p["labels"].kind), (Kind::Choices, Kind::Json));
+    assert_eq!((p["budget"].scale, p["budget"].default.clone()), (Some(3), Some(json!("1.5"))));
+    assert_eq!(p["meta"].default.clone(), Some(json!({})));
+    assert_eq!(p["opened"].auto, Some(Auto::Create));
+    let k = &s.tables["tasks"].fields;
+    assert_eq!((k["project"].to.as_deref(), k["project"].on_delete), (Some("projects"), OnDelete::Clear));
+    assert_eq!((k["position"].kind, k["position"].required, k["ref"].auto), (Kind::Int, false, Some(Auto::Create)));
+    let ix = |fields: &[&str], unique| Index { fields: fields.iter().map(ToString::to_string).collect(), unique };
+    assert!(s.tables["tasks"].indexes.contains(&ix(&["project", "position"], true)));
+    assert!(s.tables["tasks"].indexes.contains(&ix(&["position"], false)));
+    assert_eq!(s.tables["profiles"].fields["author"].to.as_deref(), Some("users"));
+    for words in [
+        &["users.encrypted_password", "passwords"][..],
+        &["projects.raw", "bytes"],
+        &["recent", "view"],
+        &["tasks_free", "partial"],
+        &["tasks.position", "computes"],
+        &["profiles.id", "not a link"],
+        &["schema app", "not read"],
+        &["schema auth", "not read"],
+        &["CHECK constraint", "odd"],
+        &["exclusion constraint", "odd"],
+        &["trigger odd_t", "not kept"],
+        &["odd.boss", "no default"],
+        &["odd.theme", "not read"],
+        &["odd.big", "not read"],
+        &["odd.total", "18 digits"],
+        &["hash index odd_word", "not read"],
+        &["CHECK of the type mail", "contact"],
+        &["odd.handle", "letter case"],
+        &["policy own_rows", "not kept"],
+        &["CHECK of the type mail", "many of refs"],
+        &["CHECK of the type mail", "work of refs"],
+    ] {
+        says(&notes, words);
+    }
+    takes(&s).await;
+
+    let empty = fresh_database(&admin).await;
+    let (c, conn) = tokio_postgres::connect(&empty, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    c.batch_execute("create schema app; create table app.orders (id int)").await.unwrap();
+    let e = format!("{:#}", crate::introspect::read(&empty).await.unwrap_err());
+    assert!(e.contains("no tables") && e.contains("schema app"), "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_another_database_allows_and_velesdb_does_not_is_left_out_and_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("odd.db");
+    let c = rusqlite::Connection::open(&file).unwrap();
+    c.execute_batch(
+        r#"
+        create table roles (id text primary key, label text);
+        create table users (id text primary key, Email text not null unique, role text not null default 'member' references roles (id),
+            verified text unique default 'no', username text not null unique, code text unique default 'x', hash text);
+        create table boxes (xmin real, ymin real, "sqlite" text, passwd text, pwd_hash text, pass_hash text,
+            note text not null default '', name varchar(10) not null default 'a', total numeric(30, 2),
+            joined text default ('a' || 'b'), cast_like text default ('x' || '::b'), big real default 1e999,
+            extra json default 'null', owner text not null default 'root' references ROLES (ID),
+            createdAt datetime, created_at datetime);
+        create table pg_class (tenant text, doc blob, unique (tenant, doc), check (tenant <> ''));
+        create table "a
+b" (n text);
+        create trigger boxes_t after insert on BOXES begin select 1; end;
+        create table mails (a text unique collate nocase);
+        "#,
+    )
+    .unwrap();
+    drop(c);
+    let (s, notes) = crate::introspect::read(file.to_str().unwrap()).await.unwrap();
+    assert!(notes.iter().all(|n| !n.contains(char::is_control)), "{notes:?}");
+
+    use crate::schema::Kind;
+    let u = &s.tables["users"].fields;
+    assert_eq!(u.keys().collect::<Vec<_>>(), ["email", "name", "role", "verified", "username", "code"]);
+    assert_eq!((u["role"].kind, u["role"].unique, u["verified"].unique), (Kind::Text, false, false));
+    assert!(!u["username"].required && u["username"].unique && !u["code"].unique);
+    assert!(u.values().all(|f| !f.required || f.default.is_some()), "a person is made with an email only");
+    let b = &s.tables["boxes"].fields;
+    let names = ["xmin_", "ymin", "sqlite", "note", "name", "total", "joined", "cast_like", "big", "extra", "owner"];
+    assert_eq!(b.keys().collect::<Vec<_>>(), names);
+    assert!(!b["note"].required && b["name"].required);
+    assert_eq!(b["name"].max, Some(10.0));
+    assert!(["joined", "cast_like", "big", "extra"].iter().all(|n| b[*n].default.is_none()));
+    assert_eq!((b["owner"].to.as_deref(), b["owner"].required), (Some("roles"), false));
+    assert!(s.tables.contains_key("old_pg_class"));
+    for words in [
+        &["users.Email", "users.email"][..],
+        &["users.role", "'member'", "not kept"],
+        &["users.role", "not a link"],
+        &["users.verified", "type"],
+        &["users.username", "not required"],
+        &["users", "code", "same value"],
+        &["users.hash", "passwords"],
+        &["boxes.passwd", "passwords"],
+        &["boxes.pwd_hash", "passwords"],
+        &["boxes.pass_hash", "passwords"],
+        &["boxes.xmin", "xmin_"],
+        &["boxes.note", "not required"],
+        &["boxes.total", "18 digits"],
+        &["boxes.joined", "not read"],
+        &["boxes.extra", "not read"],
+        &["boxes.owner", "'root'", "link"],
+        &["created_at", "taken"],
+        &["pg_class", "old_pg_class"],
+        &["pg_class", "tenant, doc", "not all"],
+        &["pg_class", "CHECK"],
+        &["trigger", "boxes"],
+        &["mails", "letter case"],
+    ] {
+        says(&notes, words);
+    }
+    takes(&s).await;
+}

@@ -4,8 +4,7 @@ A backend server in one Rust binary, an alternative to PocketBase and Supabase: 
 
 | Read | When |
 |---|---|
-| `docs/status.md` | First, always: what is built, what is absent on purpose, where the code differs from the plan |
-| `docs/plan.md`, `docs/features.md` | Before a new feature: the intent and the decisions |
+| `docs/plan.md`, `docs/features.md` | Before a new feature: the intent and the decisions. Where they disagree with the code, the code is right |
 | `skill/` | Before a change to the API, rules or migrations: this is the public skill for agents that use velesdb, keep it true |
 | Denrei, project `VEL` | Before you plan, start or report work: the only backlog |
 | `dogfood-output/report.md` | Before you report a problem: the ones already fixed |
@@ -29,7 +28,7 @@ Load `karpathy-guidelines` before you change code, and also:
 
 ## Tracker
 
-Denrei, project `VEL`, app `velesdb` (the MCP server `denrei`, `https://denrei.dev/mcp/VEL`). Every epic, task, plan and decision lives there, not in markdown lists. A finding or leftover is fixed in the issue and pull request at hand, with an added acceptance criterion at most; a new issue only when the user asks for it or approved a plan that lists it.
+Denrei, project `VEL`, app `velesdb` (the MCP server `denrei`, `https://denrei.dev/mcp/VEL`). Every epic, task, plan and decision lives there, not in markdown lists: no status file says what is built or missing. A finding or leftover is fixed in the issue and pull request at hand, with an added acceptance criterion at most; a new issue only when the user asks for it or approved a plan that lists it.
 
 ## Work
 
@@ -41,7 +40,7 @@ Denrei, project `VEL`, app `velesdb` (the MCP server `denrei`, `https://denrei.d
 - A release is a tag: merge the new `version` of `Cargo.toml`, then push `vX.Y.Z` on `master`. GitHub builds, attests and publishes it. Before a tag without a `-rc` suffix, the release `X.Y.Z` exists in Denrei with its issues: the workflow marks it released.
 - Write a comment only for a fact the code cannot show, in one line: a vendor quirk, an order that matters, a security reason. Help texts of the command line stay.
 - Code, commits, this file and skills are in English. `README.md` and `docs/` are in Russian.
-- When a change makes `docs/status.md` or `skill/` false, correct it in the same change.
+- When a change makes `skill/` false, correct it in the same change.
 
 ## Skills
 

@@ -34,7 +34,7 @@ list, one row, linked rows in both directions, filter and sort by a closed field
 ## Personal data
 
 - Passwords, tokens and codes are stored as hashes; secrets and letters with keys are sealed. None of them reaches a log, an error, an address or an event.
-- Say where new personal data lands, who reads it and when it is deleted. Deleting a person must reach it: add a new place to `src/privacy.rs`, to `sweep` in `src/jobs.rs` and to the table in `docs/status.md`.
+- Say where new personal data lands, who reads it and when it is deleted. Deleting a person must reach it: add a new place to `src/privacy.rs` and to `sweep` in `src/jobs.rs`.
 - What takes a right away (a session, a role, a key, a block) wakes the open streams: `app.rights.send_replace(())`.
 - Limits count `Client::net()`, not the raw address. A limit on somebody's address must not let a stranger lock them out.
 

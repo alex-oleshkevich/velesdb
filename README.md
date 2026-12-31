@@ -10,6 +10,7 @@ velesdb dev                       сервер с тестовыми серви�
 velesdb migration diff first      записать миграцию из schema.toml
 velesdb migration apply
 velesdb migration pull            забрать в папку то, что применили в студии
+velesdb migration pull --from <база>   начать schema.toml со схемы чужой базы
 velesdb gen ts --out types.ts
 velesdb gen client --out client.ts
 ```
@@ -29,9 +30,8 @@ velesdb-panel serve --hosts docker,prod \
 
 В самом кластере Uncloud панель запускает [deploy/panel.yaml](deploy/panel.yaml), её образ: `ghcr.io/alex-oleshkevich/velesdb-panel`. Нужны `docker` или `uc` в `PATH` и образ сервера: `ghcr.io/alex-oleshkevich/velesdb`, свой собирает `just image`. Файлы лежат в `panel/instances/<имя>/compose.yaml`. Их можно править: Restart применит изменения.
 
-Свой сервер Postgres добавляют один раз кнопкой Postgres server в списке инстансов: дальше панель сама заводит на нём базу и роль для каждого нового инстанса. Подробности в [docs/status.md](docs/status.md).
+Свой сервер Postgres добавляют один раз кнопкой Postgres server в списке инстансов: дальше панель сама заводит на нём базу и роль для каждого нового инстанса.
 
-- [Что построено и чего нет](docs/status.md)
 - [План](docs/plan.md), [все функции](docs/features.md), [сравнение с Supabase](docs/compare-supabase.md)
 - [Для агентов](skill/SKILL.md)
 

@@ -25,6 +25,23 @@ Limits a minute for an address, a person, a key and a table are in the settings.
 
 The rights of the studio team need the header `x-velesdb-admin: 1`. Without it an owner is an ordinary person and the rules apply.
 
+## Files
+
+| Request | Does |
+|---|---|
+| `POST /files` | a `multipart/form-data` form; every part with a file name is saved, and the answer is `{"data":[{"id","name","mime","size","sha256",…}]}`. A visitor cannot upload |
+| `GET /files/{id}` | the content; `Range` works, `?download` saves instead of showing |
+| `POST /files/{id}/link` | `{"minutes":60}`, up to a week: `{"url"}` that works without signing in |
+| `DELETE /files/{id}` | a file that no row holds |
+| `POST /files/tus` | TUS 1.0.0, with creation and termination: an upload that goes on after a broken connection. Any TUS client works, such as `tus-js-client` with the header `Authorization`. `upload-metadata` may name `filename`; `upload-length` is required |
+| `HEAD`, `PATCH`, `DELETE /files/tus/{id}` | how much arrived, send from there, cancel. Only the person or the key that began it |
+
+A finished upload is an ordinary file with the `{id}` of its address, and `HEAD` says so for a day. The limit per file and `file_quota_mb` are the same, and an unfinished upload holds its `upload-length` of the quota. It is removed after a day.
+
+A row holds files by their ids in a `files` field: `{"photo":["…"]}`. A person gives a row only files they uploaded. Whoever reads that field reads the file; before that only its owner. A file that no row holds is removed a day after its upload, or later.
+
+`413` with `too_large` means one file is over the limit of the project, with `quota` that the files of the person would be over `file_quota_mb` together. Then nothing of the form is saved. A file of a deleted row still counts while the row waits in the trash or keeps its versions. The studio team, with `x-velesdb-admin: 1`, and server keys have no quota.
+
 ## Accounts
 
 | Request | Does |

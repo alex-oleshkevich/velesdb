@@ -43,6 +43,8 @@ pub struct Settings {
     pub event_days: i64,
     pub track_days: i64,
     pub file_limit_mb: u64,
+    /// All files of one person together. 0 is no limit.
+    pub file_quota_mb: u64,
     /// Requests a minute.
     pub requests_address: u32,
     pub requests_person: u32,
@@ -75,6 +77,7 @@ impl Default for Settings {
             event_days: 7,
             track_days: 90,
             file_limit_mb: 50,
+            file_quota_mb: 0,
             requests_address: 3600,
             requests_person: 3600,
             requests_key: 3600,
@@ -111,6 +114,10 @@ pub struct App {
     pub migrating: tokio::sync::Mutex<()>,
     /// Uploads share it, the sweep takes it alone: a blob must not vanish under a new file with the same content.
     pub files: tokio::sync::RwLock<()>,
+    /// Held from the count of a person's files to their new row, or two uploads at once would both fit.
+    pub quota: tokio::sync::Mutex<()>,
+    /// Taken by the id of a resumable upload.
+    pub finishing: [tokio::sync::Mutex<()>; 16],
     /// A backup in the making and the removal of unused backup files keep out of each other's way.
     pub backing: tokio::sync::Mutex<()>,
     /// One count of the size at a time, and what the last one found.
@@ -223,6 +230,8 @@ impl App {
             model: Arc::new(TestModel),
             migrating: tokio::sync::Mutex::new(()),
             files: tokio::sync::RwLock::new(()),
+            quota: tokio::sync::Mutex::new(()),
+            finishing: Default::default(),
             backing: tokio::sync::Mutex::new(()),
             sizing: tokio::sync::Mutex::new(()),
             size: Mutex::default(),
