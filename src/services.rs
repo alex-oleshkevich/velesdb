@@ -75,7 +75,11 @@ impl Disk {
             } else if let Some(key) = e.path().strip_prefix(root).ok().and_then(Path::to_str)
                 && !key.contains(".part")
             {
-                out.push((key.replace('\\', "/"), e.metadata()?.len()));
+                match e.metadata() {
+                    // An upload or a journal may go between the two looks.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    m => out.push((key.replace('\\', "/"), m?.len())),
+                }
             }
         }
         Ok(())

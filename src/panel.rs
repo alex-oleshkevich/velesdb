@@ -5,6 +5,7 @@ use crate::db::Who;
 use crate::error::{Error, Result};
 use crate::http::{Body2, Caller, St, redirect, set_cookie};
 use crate::jobs;
+use crate::services::{BlobStore, Disk};
 use crate::sql::Dialect;
 use crate::value::{Row, iso, now_ms};
 use anyhow::{Context, bail, ensure};
@@ -364,18 +365,22 @@ async fn enter(State(app): St, c: Client, Query(t): Query<Token>) -> Result<Resp
     }
 }
 
-/// Bytes of the database, the files and the backups.
+/// Bytes of everything in the data folder, and of a database kept elsewhere.
 async fn taken(app: &App) -> Result<i64> {
     let database: i64 = match app.db.dialect() {
-        // The readers of SQLite refuse the pragmas that would tell it.
-        Dialect::Sqlite => ["", "-wal"]
-            .iter()
-            .filter_map(|end| std::fs::metadata(format!("{}{end}", app.config.database)).ok())
-            .map(|m| m.len() as i64)
-            .sum(),
+        Dialect::Sqlite => {
+            let real = |p: &File| std::fs::canonicalize(p).unwrap_or_default();
+            let outside = !real(File::new(&app.config.database)).starts_with(real(&app.config.data));
+            ["", "-wal"]
+                .iter()
+                .filter(|_| outside)
+                .filter_map(|end| std::fs::metadata(format!("{}{end}", app.config.database)).ok())
+                .map(|m| m.len() as i64)
+                .sum()
+        }
         Dialect::Postgres => app.db.admin_read("select pg_database_size(current_database())", &[]).await?[0][0].int(),
     };
-    let stored = [app.blobs.list("").await?, app.backups.list("").await?].concat();
+    let stored = Disk(app.config.data.clone()).list("").await?;
     Ok(database + stored.iter().map(|f| f.1 as i64).sum::<i64>())
 }
 

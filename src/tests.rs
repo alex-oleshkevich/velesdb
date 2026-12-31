@@ -1981,12 +1981,17 @@ both!(the_panel_learns_the_size_of_an_instance, s, {
     let saved = size().await;
     assert!(saved >= filled + 8_000_000, "{filled} {saved}");
 
+    let at = begin(&s, &s.owner, 8_000_000).await;
+    assert_eq!(tus(&s, "PATCH", &at, &s.owner, &[("upload-offset", "0")], vec![9; 4_000_000]).await.0, 204);
+    let begun = size().await;
+    assert!(begun >= saved + 4_000_000, "an unfinished upload takes space too: {saved} {begun}");
+
     // While one count runs, the answer carries what the last one found.
     let busy = s.app.sizing.lock().await;
     upload(8).await;
-    assert_eq!(size().await, saved);
+    assert_eq!(size().await, begun);
     drop(busy);
-    assert!(size().await >= saved + 8_000_000);
+    assert!(size().await >= begun + 8_000_000);
 });
 
 #[tokio::test(flavor = "multi_thread")]
