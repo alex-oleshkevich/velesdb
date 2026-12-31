@@ -135,10 +135,15 @@ impl BlobStore for Disk {
     }
     fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<(String, u64)>>> {
         Box::pin(async move {
-            let mut out = Vec::new();
-            if self.0.is_dir() {
-                Self::walk(&self.0, &self.0, &mut out)?;
-            }
+            let root = self.0.clone();
+            let mut out = tokio::task::spawn_blocking(move || -> Result<_> {
+                let mut out = Vec::new();
+                if root.is_dir() {
+                    Self::walk(&root, &root, &mut out)?;
+                }
+                Ok(out)
+            })
+            .await??;
             out.retain(|(k, _)| k.starts_with(prefix));
             out.sort();
             Ok(out)

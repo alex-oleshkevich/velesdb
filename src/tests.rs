@@ -1659,6 +1659,29 @@ async fn only_a_new_project_is_adopted() {
     assert_ne!(crate::panel::code(&app).await.unwrap(), "a.key", "the file must not undo `panel leave`");
 }
 
+both!(the_panel_learns_the_size_of_an_instance, s, {
+    let p = Server::start_as(None, Some(setup())).await;
+    let code = crate::panel::code(&s.app).await.unwrap();
+    p.ok("POST", "/panel/instances", As::Admin, Some(json!({ "name": "shop", "url": s.url, "code": code }))).await;
+    let size = async || {
+        let l = p.ok("GET", "/panel/instances", As::Admin, None).await;
+        l["data"][0]["state"]["size"].as_i64().unwrap_or_else(|| panic!("no size in {l}"))
+    };
+    let empty = size().await;
+    assert!(empty > 0);
+
+    let part = reqwest::multipart::Part::bytes(vec![7; 8_000_000]).file_name("big.bin");
+    let form = reqwest::multipart::Form::new().part("file", part);
+    let r = s.http.post(format!("{}/files", s.url)).bearer_auth(&s.owner).multipart(form).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let filled = size().await;
+    assert!(filled >= empty + 8_000_000, "{empty} {filled}");
+
+    s.ok("POST", "/admin/backups", As::Admin, None).await;
+    let saved = size().await;
+    assert!(saved >= filled + 8_000_000, "{filled} {saved}");
+});
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_panel_opens_its_instances() {
     let a = Server::start(None).await;

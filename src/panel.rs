@@ -5,6 +5,7 @@ use crate::db::Who;
 use crate::error::{Error, Result};
 use crate::http::{Body2, Caller, St, redirect, set_cookie};
 use crate::jobs;
+use crate::sql::Dialect;
 use crate::value::{Row, iso, now_ms};
 use anyhow::{Context, bail, ensure};
 use axum::extract::{Path, Query, State};
@@ -363,6 +364,21 @@ async fn enter(State(app): St, c: Client, Query(t): Query<Token>) -> Result<Resp
     }
 }
 
+/// Bytes of the database, the files and the backups.
+async fn taken(app: &App) -> Result<i64> {
+    let database: i64 = match app.db.dialect() {
+        // The readers of SQLite refuse the pragmas that would tell it.
+        Dialect::Sqlite => ["", "-wal"]
+            .iter()
+            .filter_map(|end| std::fs::metadata(format!("{}{end}", app.config.database)).ok())
+            .map(|m| m.len() as i64)
+            .sum(),
+        Dialect::Postgres => app.db.admin_read("select pg_database_size(current_database())", &[]).await?[0][0].int(),
+    };
+    let stored = [app.blobs.list("").await?, app.backups.list("").await?].concat();
+    Ok(database + stored.iter().map(|f| f.1 as i64).sum::<i64>())
+}
+
 async fn obey(State(app): St, Body2(t): Body2<Token>) -> Out {
     let o = take(&app, &t.token).await?;
     match o.what.as_str() {
@@ -380,6 +396,8 @@ async fn obey(State(app): St, Body2(t): Body2<Token>) -> Out {
             Ok(Json(json!({
                 "name": app.settings().name, "version": env!("CARGO_PKG_VERSION"), "requests": r[0][0].int(), "errors": r[0][1].int(),
                 "failed_jobs": r[0][2].int(), "people": r[0][3].int(), "backup": backup,
+                // A walk over files that come and go may fail, and the rest of the state still counts.
+                "size": taken(&app).await.ok(),
             })))
         }
         "drop" => {
