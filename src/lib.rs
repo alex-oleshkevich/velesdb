@@ -8,6 +8,7 @@ mod codegen;
 mod crypto;
 mod db;
 mod ddl;
+mod drift;
 mod error;
 mod events;
 mod expr;

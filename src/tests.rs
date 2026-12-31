@@ -5051,3 +5051,92 @@ b" (n text);
     }
     takes(&s).await;
 }
+
+async fn by_hand(s: &Server, sql: &str) {
+    let mut tx = s.app.db.write(crate::db::Who::Admin).await.unwrap();
+    tx.batch(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    tx.commit().await.unwrap();
+}
+
+async fn drift(s: &Server) -> (Vec<String>, Value) {
+    let v = s.ok("GET", "/admin/drift", As::Admin, None).await;
+    (v["data"].as_array().unwrap().iter().map(|c| c["text"].as_str().unwrap().to_string()).collect(), v)
+}
+
+async fn with_parts(s: &Server, name: &str, fields: &str) {
+    let toml = format!("{SCHEMA}\n[tables.parts.fields]\n{fields}");
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "name": name, "toml": toml }))).await;
+}
+
+both!(changes_by_hand_are_seen_recorded_and_reverted, s, {
+    with_parts(&s, "parts", "label = { type = \"text\", unique = true }\nsize = { type = \"int\" }").await;
+    with_parts(&s, "wider", "label = { type = \"text\" }\nsize = { type = \"float\" }\nold = { type = \"text\" }")
+        .await;
+    with_parts(&s, "narrower", "label = { type = \"text\", unique = true }\nsize = { type = \"int\" }").await;
+    s.undo().await;
+    assert_eq!(drift(&s).await.0, [""; 0], "what a migration does is no change by hand");
+    s.ok("POST", "/api/parts", As::Admin, Some(json!({ "label": "bolt", "size": 3.0 }))).await;
+    s.undo().await;
+
+    by_hand(&s, "alter table parts add column sku text; create index by_sku on parts (sku);").await;
+    let (seen, v) = drift(&s).await;
+    assert_eq!(seen, ["column parts.sku added", "index by_sku of parts added"]);
+    assert!(v["migration"].as_str().unwrap().contains("sku"), "{v:#}");
+    let stale = Some(json!({ "hash": "old" }));
+    assert_eq!(s.send("POST", "/admin/drift/record", As::Admin, stale).await.0, 409);
+    // A migration of ours in between does not take the change by hand for its own.
+    with_parts(
+        &s,
+        "more",
+        "label = { type = \"text\", unique = true }\nsize = { type = \"int\" }\nnote = { type = \"text\" }",
+    )
+    .await;
+    assert_eq!(drift(&s).await.0, seen);
+    let hash = drift(&s).await.1["hash"].clone();
+    s.ok("POST", "/admin/drift/record", As::Admin, Some(json!({ "hash": hash }))).await;
+    assert_eq!(drift(&s).await.0, [""; 0]);
+    assert_eq!(s.app.schema().tables["parts"].indexes[0].fields, ["sku"]);
+    s.ok("POST", "/api/parts", As::Admin, Some(json!({ "label": "nut", "sku": "n-1" }))).await;
+    s.undo().await;
+    assert!(!s.app.schema().tables["parts"].fields.contains_key("sku"), "a recorded step is undone like any other");
+    assert_eq!(drift(&s).await.0, [""; 0]);
+
+    let sqlite = matches!(s.app.db, crate::db::Db::Sqlite(_));
+    // SQLite drops no column while a trigger of ours reads it.
+    if sqlite {
+        for t in ["insert", "update", "delete"] {
+            by_hand(&s, &format!("drop trigger if exists velesdb_parts_{t};")).await;
+        }
+    }
+    let sql = "alter table parts add column x text; alter table parts drop column note; create table stray (a text);";
+    by_hand(&s, sql).await;
+    if !sqlite {
+        by_hand(&s, "alter table parts alter column size type integer").await;
+    }
+    let (seen, v) = drift(&s).await;
+    assert!(
+        seen.contains(&"table stray added".into()) && seen.contains(&"column parts.note removed".into()),
+        "{seen:?}"
+    );
+    assert!(v["cannot_record"].as_str().unwrap().contains("stray"), "{v:#}");
+    let hash = Some(json!({ "hash": v["hash"] }));
+    assert_eq!(s.send("POST", "/admin/drift/record", As::Admin, hash.clone()).await.0, 422);
+    s.ok("POST", "/admin/drift/revert", As::Admin, hash).await;
+    assert_eq!(drift(&s).await.0, [""; 0]);
+    assert_eq!(s.count("select count(*) from parts where label = 'bolt' and size = 3 and note is null").await, 1);
+    assert_eq!(s.count("select count(*) from parts where label = 'nut'").await, 1, "the rows stay");
+    s.ok("POST", "/api/parts", As::Admin, Some(json!({ "label": "pin", "note": "back" }))).await;
+    assert_eq!(s.send("POST", "/api/parts", As::Admin, Some(json!({ "label": "pin" }))).await.0, 409);
+});
+
+both!(a_float_becomes_an_int_when_every_value_is_whole, s, {
+    with_parts(&s, "parts", "size = { type = \"float\" }").await;
+    let id = s.ok("POST", "/api/parts", As::Admin, Some(json!({ "size": 3.5 }))).await["id"].clone();
+    let toml = format!("{SCHEMA}\n[tables.parts.fields]\nsize = {{ type = \"int\" }}");
+    let body = Some(json!({ "name": "whole", "toml": toml }));
+    assert_eq!(s.send("POST", "/admin/schema/apply", As::Admin, body.clone()).await.0, 422);
+    let one = format!("/api/parts/{}", id.as_str().unwrap());
+    s.ok("PATCH", &one, As::Admin, Some(json!({ "size": 4.0 }))).await;
+    s.ok("POST", "/admin/schema/apply", As::Admin, body).await;
+    assert_eq!(s.count("select size from parts").await, 4);
+});

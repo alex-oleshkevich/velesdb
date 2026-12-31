@@ -357,7 +357,8 @@ fn cast(from: &Field, to: &Field, col: &str) -> Res<String> {
     };
     Ok(match to.kind {
         Kind::Int if from.kind == Kind::Float || from.kind == Kind::Decimal => {
-            format!("(case when {c} = trunc({c}) then {c} else 'not whole'::text::numeric end)::bigint")
+            // The broken number holds the column: Postgres works out a constant one before it looks at any row.
+            format!("(case when {c} = trunc({c}) then {c} else ({c}::text || ' is not whole')::numeric end)::bigint")
         }
         Kind::Int => format!("({text})::bigint"),
         Kind::Float => format!("({text})::float8"),
@@ -626,11 +627,13 @@ pub async fn prepare(db: &Db) -> Res<Schema> {
                 }
             }
         }
+        let before = crate::drift::read(&mut tx, db.dialect()).await?;
         for (_, sql) in s.tables.iter().flat_map(|(n, t)| ddl::indexes(n, t)) {
             tx.batch(&sql.replacen("index ", "index if not exists ", 1)).await?;
         }
         crate::files::mark(&mut tx, &s).await?;
         after_tables(&mut tx, db, &s).await?;
+        crate::drift::keep(&mut tx, db.dialect(), &before).await?;
         tx.commit().await?;
         return Ok(s);
     }
@@ -642,6 +645,7 @@ pub async fn prepare(db: &Db) -> Res<Schema> {
     tx.batch(&ddl::system(db.dialect(), app_role(db))).await?;
     after_tables(&mut tx, db, &s).await?;
     save_schema(&mut tx, &s).await?;
+    crate::drift::accept(&mut tx, db.dialect()).await?;
     tx.commit().await?;
     Ok(s)
 }
@@ -741,28 +745,65 @@ async fn need_pgvector(tx: &mut Tx) -> Res<()> {
     })
 }
 
+/// Makes way for changes to the tables. `guard` puts back what is taken away here.
+pub async fn unguard(tx: &mut Tx, db: &Db) -> Res<()> {
+    tx.without_links().await?;
+    if db.dialect() == Dialect::Postgres {
+        // A migration waits for its locks a little and gives up, instead of stopping everybody behind it.
+        tx.batch("set local lock_timeout = '10s'; set local statement_timeout = 0").await?;
+        crate::logins::hang_up(tx).await?;
+        // Policies hold on to columns, so they go first and come back in `guard`.
+        tx.batch(&ddl::policies(&Schema::default(), app_role(db))?).await?;
+    } else {
+        drop_triggers(tx).await?;
+    }
+    Ok(())
+}
+
+pub async fn guard(tx: &mut Tx, db: &Db, s: &Schema) -> Res<()> {
+    if db.dialect() == Dialect::Sqlite {
+        let broken = tx.query("select \"table\", count(*) from pragma_foreign_key_check group by 1", &[]).await?;
+        if let Some(r) = broken.first() {
+            bail!("{} rows of {} link to rows that do not exist", r[1].int(), r[0].text());
+        }
+    }
+    after_tables(tx, db, s).await
+}
+
 pub async fn run(db: &Db, old: &Schema, name: &str, m: &Migration, trial: bool) -> Res<Outcome> {
+    step(db, old, name, m, None, trial).await
+}
+
+/// A migration for what the database already has: only `sql` runs, and the database is taken as it then is.
+pub async fn record(db: &Db, old: &Schema, name: &str, m: &Migration, sql: Vec<String>) -> Res<Outcome> {
+    step(db, old, name, m, Some(sql), false).await
+}
+
+async fn step(
+    db: &Db,
+    old: &Schema,
+    name: &str,
+    m: &Migration,
+    given: Option<Vec<String>>,
+    trial: bool,
+) -> Res<Outcome> {
     let new = m.apply_to(old)?;
     let problems = new.problems();
     if !problems.is_empty() {
         let list: Vec<String> = problems.iter().map(|p| format!("{}: {}", p.at, p.problem)).collect();
         bail!("{}", list.join("\n"));
     }
-    let sql = plan(old, m, &new, db.dialect())?;
+    let by_hand = given.is_some();
+    let sql = match given {
+        Some(sql) => sql,
+        None => plan(old, m, &new, db.dialect())?,
+    };
     let start = now_ms();
     let mut tx = db.write(Who::Admin).await?;
-    tx.without_links().await?;
-    if db.dialect() == Dialect::Postgres {
-        // A migration waits for its locks a little and gives up, instead of stopping everybody behind it.
-        tx.batch("set local lock_timeout = '10s'; set local statement_timeout = 0").await?;
-        crate::logins::hang_up(&mut tx).await?;
-        // Policies hold on to columns, so they go first and come back in `after_tables`.
-        tx.batch(&ddl::policies(&Schema::default(), app_role(db))?).await?;
-        if new.has_vectors() {
-            need_pgvector(&mut tx).await?;
-        }
-    } else {
-        drop_triggers(&mut tx).await?;
+    let before = crate::drift::read(&mut tx, db.dialect()).await?;
+    unguard(&mut tx, db).await?;
+    if db.dialect() == Dialect::Postgres && new.has_vectors() {
+        need_pgvector(&mut tx).await?;
     }
     let raw: Vec<String> = m.raw.iter().filter_map(|r| r.sql(db.dialect())).collect();
     for s in &sql {
@@ -796,14 +837,13 @@ pub async fn run(db: &Db, old: &Schema, name: &str, m: &Migration, trial: bool) 
     if db.dialect() == Dialect::Postgres {
         check_text(&mut tx, old, m).await?;
     }
-    if db.dialect() == Dialect::Sqlite {
-        let broken = tx.query("select \"table\", count(*) from pragma_foreign_key_check group by 1", &[]).await?;
-        if let Some(r) = broken.first() {
-            bail!("{} rows of {} link to rows that do not exist", r[1].int(), r[0].text());
-        }
-    }
-    after_tables(&mut tx, db, &new).await?;
+    guard(&mut tx, db, &new).await?;
     save_schema(&mut tx, &new).await?;
+    if by_hand {
+        crate::drift::accept(&mut tx, db.dialect()).await?;
+    } else {
+        crate::drift::keep(&mut tx, db.dialect(), &before).await?;
+    }
     let took_ms = now_ms() - start;
     let body = m.to_toml();
     tx.query(

@@ -919,14 +919,30 @@ screens.api = async ([t], q) => {
 /* changes */
 const kept = (t, r) => (r.backup ? `${t}, backup ${r.backup}` : t);
 const wider = (l) => grid([{ h: 'Table', m: 't', v: (w) => w.table }, { h: 'Action', m: 's', v: (w) => w.action }, { h: 'Role', m: 's', v: (w) => w.role || html`<b class="attn">visitor</b>` }, { h: 'Before', v: (w) => cellWord(w.was) }, { h: 'After', m: 'e', v: (w) => (w.open ? html`<b class="attn">${cellWord(w.now)}</b>` : cellWord(w.now)) }], l);
+/* What was changed in the database past the migrations, shown where the next one is applied. */
+async function driftNote() {
+    const d = await get('/admin/drift');
+    if (!d.data.length) return { note: '', on: {} };
+    const list = d.data.map((c) => html`<div>${c.text}</div>`);
+    const tables = [...new Set(d.data.map((c) => c.table))].join(', ');
+    const done = (word) => async (r) => r && (toast(word), await loadSchema(), draw());
+    return {
+        note: html`<div class="note">${icon('triangle-alert')}<span><div>${tables} changed outside migrations</div>${list}${d.cannot_record && html`<div class="faint">Cannot record: ${d.cannot_record}</div>`}</span><span class="sp"></span>${can('owner') && btn('Revert', { do: 'revert' })}${can('developer') && d.migration && btn('Record', { do: 'record' })}</div>`,
+        on: {
+            record: () => ask('Record as a migration', [code(d.migration, 'toml')], 'Record', () => post('/admin/drift/record', { hash: d.hash })).then(done('Recorded')),
+            revert: () => ask('Revert the changes by hand', [kv(d.data.map((c) => [c.table, c.text])), lack('What was added is dropped with its values, and no backup holds them')], 'Revert', () => post('/admin/drift/revert', { hash: d.hash }), { danger: true }).then(done('Reverted')),
+        },
+    };
+}
 screens.changes = async ([n]) => {
     if (!n) {
-        const [l, m] = await Promise.all([get('/admin/changes'), get('/admin/migrations')]);
+        const [l, m, drift] = await Promise.all([get('/admin/changes'), get('/admin/migrations'), driftNote()]);
         const open = l.data.filter((c) => c.status === 'open');
         return {
             title: 'Changes',
             acts: [can('developer') && m.data.length > 0 && btn('Undo last', { i: 'undo-2', do: 'undo' })],
-            on: { undo: () => ask(`Undo ${m.data[0].name}`, [code(m.data[0].body, 'toml')], 'Undo', () => post('/admin/migrations/undo', { name: m.data[0].name }), { danger: true }).then(async (r) => r && (toast(kept('Undone', r)), await loadSchema(), draw())) },
+            note: drift.note,
+            on: { ...drift.on, undo: () => ask(`Undo ${m.data[0].name}`, [code(m.data[0].body, 'toml')], 'Undo', () => post('/admin/migrations/undo', { name: m.data[0].name }), { danger: true }).then(async (r) => r && (toast(kept('Undone', r)), await loadSchema(), draw())) },
             main: html`${sec('Open')}${grid([{ h: 'Name', m: 't', v: (c) => c.name }, { h: 'Description', m: 's', v: (c) => c.title }, { h: 'Updated', m: 'e', r: true, v: (c) => when(c.updated_at) }], open, { href: (c) => `#changes/${c.name}` })}${sec('Applied')}${grid(
                 [{ h: 'Migration', m: 't', v: (x) => mono(x.name) }, { h: 'Applied', m: 's', v: (x) => when(x.at) }, { h: 'Took', r: true, m: 'e', v: (x) => `${num(x.took_ms)} ms` }],
                 m.data,
@@ -934,7 +950,7 @@ screens.changes = async ([n]) => {
             )}`,
         };
     }
-    const c = await get(`/admin/changes/${enc(n)}`);
+    const [c, drift] = await Promise.all([get(`/admin/changes/${enc(n)}`), driftNote()]);
     const mine = project.change === n;
     const ready = c.status === 'open' && !c.problems.length && !c.conflicts.length && !c.empty;
     const opens = c.wider.some((w) => w.open && w.now === 'always');
@@ -942,6 +958,7 @@ screens.changes = async ([n]) => {
         title: n, sec: 'data', at: 'changes', back: 'changes', w: 420,
         acts: c.status === 'open' && can('developer') ? [btn(mine ? 'Stop editing' : 'Edit', { i: 'pencil', do: 'use' }), btn('Discard', { i: 'trash-2', k: 'd', do: 'drop' }), ready && btn('Check', { i: 'flask-conical', do: 'check' }), ready && btn('Apply', { i: 'check', k: 'p', do: 'apply' })] : [],
         on: {
+            ...drift.on,
             use: async () => (setChange(mine ? '' : n), await loadSchema(), draw()),
             drop: () => sure(`Discard ${n}`, 'Discard', () => api('DELETE', `/admin/changes/${enc(n)}`)).then(async (ok) => ok && (mine && setChange(''), await loadSchema(), go('changes'))),
             check: async () => {
@@ -953,7 +970,7 @@ screens.changes = async ([n]) => {
                     async (r) => r && (mine && setChange(''), await loadSchema(), toast(kept(`Applied in ${num(r.took_ms)} ms`, r)), go('changes')),
                 ),
         },
-        note: c.conflicts.length ? html`<div class="note bad">${icon('circle-alert')}<span>Also changed on main: ${c.conflicts.join(', ')}</span></div>` : c.problems.length ? html`<div class="note bad">${icon('circle-alert')}<span>${c.problems.map((p) => html`<div>${p.at}: ${p.problem}</div>`)}</span></div>` : opens ? html`<div class="note">${icon('shield-alert')}<span>Opens a table to everyone</span></div>` : '',
+        note: html`${drift.note}${c.conflicts.length ? html`<div class="note bad">${icon('circle-alert')}<span>Also changed on main: ${c.conflicts.join(', ')}</span></div>` : c.problems.length ? html`<div class="note bad">${icon('circle-alert')}<span>${c.problems.map((p) => html`<div>${p.at}: ${p.problem}</div>`)}</span></div>` : opens ? html`<div class="note">${icon('shield-alert')}<span>Opens a table to everyone</span></div>` : ''}`,
         main: c.empty ? none('No changes') : code(c.migration, 'toml', (l) => (/^\[?\[?drop_/.test(l) ? 'del' : '')),
         side: c.wider.length + c.narrower.length > 0 && html`${c.wider.length > 0 && html`${sec('More access')}${wider(c.wider)}`}${c.narrower.length > 0 && html`${sec('Less access')}${wider(c.narrower)}`}`,
     };

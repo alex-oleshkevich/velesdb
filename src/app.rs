@@ -190,6 +190,9 @@ impl App {
         let secret = secret(&config.data)?;
         let db = Db::open(&config.database, &secret).await?;
         let schema = crate::migrate::prepare(&db).await?;
+        for c in crate::drift::find(&db).await?.0 {
+            tracing::warn!("changed outside migrations: {}", c.text());
+        }
         let mark = db.admin_read("select value from _state where key = $1", &[crate::db::OWNER.into()]).await?;
         match mark.first() {
             Some(m) => crate::db::same_owner(&m[0].text(), &secret)?,
