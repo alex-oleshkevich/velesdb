@@ -1,6 +1,6 @@
 # Инструменты разработчика
 
-Командная строка, миграции, бэкап, генераторы, MCP и навык. Это замысел. Что уже работает: [status.md](status.md), точный список команд: `velesdb --help`. Этапы описаны в [plan.md](plan.md), экраны: [командная строка](design/studio.html#cli), [генераторы](design/studio.html#codegen), [MCP и навык](design/studio.html#mcp), [миграция](design/studio.html#migration), [место бэкапа](design/studio.html#backupto).
+Командная строка, миграции, бэкап, генераторы, MCP и навык. Это замысел. Чего ещё нет, записано задачами в Denrei, проект VEL; точный список команд: `velesdb --help`. Этапы описаны в [plan.md](plan.md), экраны: [командная строка](design/studio.html#cli), [генераторы](design/studio.html#codegen), [MCP и навык](design/studio.html#mcp), [миграция](design/studio.html#migration), [место бэкапа](design/studio.html#backupto).
 
 ## Файлы проекта
 
