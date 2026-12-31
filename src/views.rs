@@ -1,9 +1,9 @@
 //! The SQL of a view. It is checked, and every table it names is pointed at what the reader may see.
 use crate::schema::{Field, Kind, Schema};
-use crate::sql::Dialect;
+use crate::sql::{Dialect, columns};
 use sqlparser::ast::{
-    Expr, Ident, ObjectName, ObjectNamePart, Query, Select, SetExpr, Statement, TableAlias, TableFactor, VisitMut,
-    VisitorMut,
+    BinaryOperator, DataType, Expr, Ident, ObjectName, ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement,
+    TableAlias, TableFactor, VisitMut, VisitorMut,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -42,6 +42,38 @@ const FUNCTIONS: [&str; 24] = [
     "first_value",
 ];
 
+/// What a cast may name: any other type can be a table or a part of the catalog.
+const TYPES: [&str; 24] = [
+    "text",
+    "varchar",
+    "character varying",
+    "char",
+    "character",
+    "int",
+    "integer",
+    "bigint",
+    "smallint",
+    "numeric",
+    "decimal",
+    "real",
+    "float",
+    "double precision",
+    "boolean",
+    "bool",
+    "date",
+    "time",
+    "timestamp",
+    "timestamp with time zone",
+    "timestamptz",
+    "uuid",
+    "json",
+    "jsonb",
+];
+
+/// Words that Postgres answers about the session even without brackets.
+const SESSION: [&str; 7] =
+    ["current_catalog", "current_role", "current_schema", "current_user", "session_user", "system_user", "user"];
+
 #[derive(Debug)]
 pub struct Parsed {
     /// The query as the parser read it, so that no database reads it another way.
@@ -49,7 +81,7 @@ pub struct Parsed {
     pub tables: BTreeSet<String>,
 }
 
-pub fn parse(s: &Schema, src: &str) -> Result<Parsed, String> {
+pub fn parse(s: &Schema, src: &str, d: Dialect) -> Result<Parsed, String> {
     let dialect = PostgreSqlDialect {};
     for t in Tokenizer::new(&dialect, src).tokenize().map_err(|e| e.to_string())? {
         plain(&t)?;
@@ -58,9 +90,17 @@ pub fn parse(s: &Schema, src: &str) -> Result<Parsed, String> {
     let [statement @ Statement::Query(_)] = list.as_mut_slice() else {
         return Err("write one select".into());
     };
-    let mut rewrite = Rewrite { schema: s, tables: BTreeSet::new() };
+    let mut rewrite =
+        Rewrite { schema: s, dialect: d, tables: BTreeSet::new(), asked: BTreeSet::new(), given: BTreeSet::new() };
     if let ControlFlow::Break(why) = statement.visit(&mut rewrite) {
         return Err(why);
+    }
+    // Postgres reads `row.name` as a call of the function `name` when the row has no such column.
+    for t in s.tables.values() {
+        rewrite.given.extend(t.all_fields().flat_map(|(n, f)| columns(&n, &f)));
+    }
+    if let Some(n) = rewrite.asked.difference(&rewrite.given).next() {
+        return Err(format!("{n} is not a field of a table nor a name given with `as`"));
     }
     Ok(Parsed { sql: statement.to_string(), tables: rewrite.tables })
 }
@@ -119,7 +159,16 @@ fn body_ok(e: &SetExpr) -> bool {
 
 struct Rewrite<'a> {
     schema: &'a Schema,
+    dialect: Dialect,
     tables: BTreeSet<String>,
+    /// Names written after a dot, and names the view gives with `as`.
+    asked: BTreeSet<String>,
+    given: BTreeSet<String>,
+}
+
+/// Postgres turns a name without quotes into small letters.
+fn name_of(i: &Ident) -> String {
+    if i.quote_style.is_none() { i.value.to_ascii_lowercase() } else { i.value.clone() }
 }
 
 fn stop<T>(why: impl Into<String>) -> ControlFlow<String, T> {
@@ -150,6 +199,11 @@ impl VisitorMut for Rewrite<'_> {
         if s.into.is_some() || !s.lateral_views.is_empty() || !s.connect_by.is_empty() {
             return stop("a view is a select that only reads");
         }
+        for item in &s.projection {
+            if let SelectItem::ExprWithAlias { alias, .. } = item {
+                self.given.insert(name_of(alias));
+            }
+        }
         ControlFlow::Continue(())
     }
 
@@ -170,8 +224,7 @@ impl VisitorMut for Rewrite<'_> {
             } if with_hints.is_empty() && partitions.is_empty() && index_directives.is_empty() => {
                 let written = name.to_string();
                 let found = single(name).and_then(|i| {
-                    // Postgres turns a name without quotes into small letters.
-                    let n = if i.quote_style.is_none() { i.value.to_ascii_lowercase() } else { i.value.clone() };
+                    let n = name_of(i);
                     self.schema.tables.contains_key(&n).then_some(n)
                 });
                 let Some(table) = found else {
@@ -186,12 +239,15 @@ impl VisitorMut for Rewrite<'_> {
                         at: None,
                     });
                 }
+                self.given.extend(alias.iter().flat_map(|a| &a.columns).map(|c| name_of(&c.name)));
                 self.tables.insert(table);
                 ControlFlow::Continue(())
             }
-            TableFactor::Derived { lateral: false, sample: None, .. } | TableFactor::NestedJoin { .. } => {
+            TableFactor::Derived { lateral: false, sample: None, alias, .. } => {
+                self.given.extend(alias.iter().flat_map(|a| &a.columns).map(|c| name_of(&c.name)));
                 ControlFlow::Continue(())
             }
+            TableFactor::NestedJoin { .. } => ControlFlow::Continue(()),
             other => stop(format!("{other} is not a table of the schema")),
         }
     }
@@ -205,8 +261,22 @@ impl VisitorMut for Rewrite<'_> {
         }
     }
 
+    /// Only the forms listed here: another one may reach the catalog or call a function by another way.
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<String> {
         match e {
+            Expr::Identifier(i) => {
+                if i.quote_style.is_none() && SESSION.contains(&name_of(i).as_str()) {
+                    return stop(format!("{i} is not for views"));
+                }
+                // SQLite reads "x" as a text when there is no column x, and `x` never.
+                if self.dialect == Dialect::Sqlite && i.quote_style.is_some() {
+                    i.quote_style = Some('`');
+                }
+            }
+            Expr::CompoundIdentifier(p) => match p.as_slice() {
+                [_, column] => drop(self.asked.insert(name_of(column))),
+                _ => return stop("write a column as table.column"),
+            },
             Expr::Function(f) => {
                 let known = single(&f.name).is_some_and(|i| {
                     i.quote_style.is_none() && FUNCTIONS.contains(&i.value.to_ascii_lowercase().as_str())
@@ -214,11 +284,57 @@ impl VisitorMut for Rewrite<'_> {
                 if !known || f.uses_odbc_syntax {
                     return stop(format!("the function {} is not for views: {}", f.name, FUNCTIONS.join(", ")));
                 }
-                ControlFlow::Continue(())
             }
-            Expr::CompoundIdentifier(p) if p.len() > 2 => stop("write a column as table.column"),
-            _ => ControlFlow::Continue(()),
+            Expr::Cast { data_type, format: None, .. } => return plain_type(data_type),
+            Expr::TypedString(t) => return plain_type(&t.data_type),
+            Expr::BinaryOp { op: BinaryOperator::Custom(_) | BinaryOperator::PGCustomBinaryOperator(_), .. } => {
+                return stop("this operator has no place in a view");
+            }
+            Expr::BinaryOp { .. }
+            | Expr::UnaryOp { .. }
+            | Expr::Nested(_)
+            | Expr::Value(_)
+            | Expr::Case { .. }
+            | Expr::Exists { .. }
+            | Expr::Subquery(_)
+            | Expr::Tuple(_)
+            | Expr::In { .. }
+            | Expr::Between { .. }
+            | Expr::Like { .. }
+            | Expr::ILike { .. }
+            | Expr::IsNull(_)
+            | Expr::IsNotNull(_)
+            | Expr::IsTrue(_)
+            | Expr::IsNotTrue(_)
+            | Expr::IsFalse(_)
+            | Expr::IsNotFalse(_)
+            | Expr::IsUnknown(_)
+            | Expr::IsNotUnknown(_)
+            | Expr::IsDistinctFrom(..)
+            | Expr::IsNotDistinctFrom(..)
+            | Expr::Extract { .. }
+            | Expr::Ceil { .. }
+            | Expr::Floor { .. }
+            | Expr::Position { .. }
+            | Expr::Substring { .. }
+            | Expr::Trim { .. }
+            | Expr::Collate { .. }
+            | Expr::Interval(_)
+            | Expr::AtTimeZone { .. } => {}
+            other => return stop(format!("{other} is not for views")),
         }
+        ControlFlow::Continue(())
+    }
+}
+
+fn plain_type(t: &DataType) -> ControlFlow<String> {
+    let written = t.to_string().to_ascii_lowercase();
+    // `numeric(10,2)` and `varchar(20)` are the types before the bracket.
+    let (name, rest) = written.split_once('(').unwrap_or((written.as_str(), ""));
+    if TYPES.contains(&name.trim()) && !rest.contains('[') {
+        ControlFlow::Continue(())
+    } else {
+        stop(format!("{t} is not a type for views"))
     }
 }
 
@@ -274,6 +390,7 @@ mod tests {
             "select v.id, count(*) as n from visits v join Users on users.id = v.id
              where v.id in (select id from \"visits\") and v.title <> '' /* a note */
              group by v.id union select id, 1 from users",
+            Dialect::Postgres,
         )
         .unwrap();
         assert_eq!(p.tables, BTreeSet::from(["users".to_string(), "visits".to_string()]));
@@ -330,10 +447,29 @@ mod tests {
             "update visits set title = 'x'",
             "insert into visits select * from visits returning *",
             "",
+            "select cast('_accounts' as regclass)",
+            "select cast(10 as regrole)",
+            "select cast(null as _accounts)",
+            "select '_accounts'::regclass::text",
+            "select cast('{1}' as regrole[])",
+            "select regclass '_accounts'",
+            "select system_user",
+            "select current_schema",
+            "select v.to_json from visits v",
+            "select v.pg_typeof from visits v",
+            "select (v).title from visits v",
+            "select 1 operator(pg_catalog.+) 1",
         ] {
-            let r = parse(&s, sql);
+            let r = parse(&s, sql, Dialect::Postgres);
             assert!(r.is_err(), "{sql} became {}", r.unwrap().sql);
         }
+    }
+
+    #[test]
+    fn a_quoted_column_is_never_a_text_on_sqlite() {
+        let p = parse(&schema(), "select \"title\" from visits where \"price\" > 1", Dialect::Sqlite).unwrap();
+        assert!(p.sql.starts_with("SELECT `title` FROM"), "{}", p.sql);
+        assert!(p.sql.ends_with("WHERE `price` > 1"), "{}", p.sql);
     }
 
     #[test]
@@ -351,8 +487,10 @@ mod tests {
             "select id, row_number() over (partition by title order by id) as n from visits",
             "select id, case when title = 'a' then 1 else cast(price as integer) end as x from (select * from visits) q",
             "select v.id from (visits v join visits w on v.id = w.id)",
+            "select q.n, q.id from (select id, count(*) as n from visits group by id) q",
+            "select cast(price as numeric(10, 2)), title::varchar(5), date '2026-01-01' from visits",
         ] {
-            let p = parse(&s, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let p = parse(&s, sql, Dialect::Postgres).unwrap_or_else(|e| panic!("{sql}: {e}"));
             assert!(!p.sql.contains("FROM visits"), "{}", p.sql);
         }
     }

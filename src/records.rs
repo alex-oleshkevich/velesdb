@@ -134,7 +134,7 @@ impl<'a> Scope<'a> {
         let Some(view) = self.schema.views.get(name) else { return Ok(ident(name)) };
         let d = self.db.dialect();
         let src = view.sql.as_deref().unwrap_or_default();
-        let parsed = views::parse(self.schema, src).map_err(Error::internal)?;
+        let parsed = views::parse(self.schema, src, d).map_err(Error::internal)?;
         let mut with = Vec::new();
         for tn in &parsed.tables {
             self.reach(tn)?;

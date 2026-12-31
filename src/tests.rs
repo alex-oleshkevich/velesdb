@@ -5234,6 +5234,8 @@ both!(views_come_with_migrations_and_change_sets, s, {
     for (sql, word) in [
         ("select id, password as title from _accounts", "no table _accounts"),
         ("select id, nothing as title from visits", "nothing"),
+        // SQLite would take a quoted name of no column for a text.
+        ("select id, \\\"nothing\\\" as title from visits", "nothing"),
         ("select title from visits", "id"),
         ("select id from visits", "title"),
         ("select id, load_extension(title) as title from visits", "load_extension"),
@@ -5259,6 +5261,13 @@ both!(views_come_with_migrations_and_change_sets, s, {
     n.tables.get_mut("visits").unwrap().fields.shift_remove("status");
     let (st, e) = s.send("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
     assert_eq!((st, code(&e)), (422, "migration"), "{e}");
+    let quoted = "select id, title from visits where \\\"status\\\" = 'open'";
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(view(quoted))).await;
+    let mut n = (*s.app.schema()).clone();
+    n.tables.get_mut("visits").unwrap().fields.shift_remove("status");
+    let (st, e) = s.send("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    assert_eq!((st, code(&e)), (422, "migration"), "{e}");
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(view(good))).await;
 
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(view("select id, title from visits"))).await;
     s.undo().await;

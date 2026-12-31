@@ -155,7 +155,7 @@ screens.tables = async () => {
         )}${views.length > 0 && html`${sec('Views')}${grid(
             [
                 { h: 'Name', m: 't', v: ([n]) => html`${n} ${fresh(n)}` },
-                { h: 'Fields', r: true, m: 'e', v: ([, v]) => Object.keys(v.fields || {}).length + 1 },
+                { h: 'Fields', r: true, v: ([, v]) => Object.keys(v.fields || {}).length + 1 },
                 { h: 'Query', v: ([, v]) => mono(v.sql.replace(/\s+/g, ' ').trim()) },
                 { h: '', m: 's', v: ([, v]) => v.note },
             ],

@@ -545,7 +545,7 @@ impl Schema {
             if !v.rules.is_empty() || !v.indexes.is_empty() || !v.options.is_empty() {
                 bad(at.clone(), "a view has `sql`, `fields` and `note`: the rules of its tables apply");
             }
-            match v.sql.as_deref().map(|src| crate::views::parse(self, src)) {
+            match v.sql.as_deref().map(|src| crate::views::parse(self, src, crate::sql::Dialect::Postgres)) {
                 None => bad(at.clone(), "a view needs `sql`"),
                 Some(Err(e)) => bad(format!("{at}.sql"), &e),
                 Some(Ok(_)) => {}
