@@ -4633,7 +4633,15 @@ async fn the_schema_of_another_sqlite_file_is_read() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_schema_of_another_postgres_database_is_read() {
     let secret = "postgres://u:sekretpass@127.0.0.1:1/db";
-    for bad in [secret, "postgres://u:sekretpass@127.0.0.1:port/db"] {
+    // Kept out of the string below: a scanner of secrets takes that one for a real password.
+    let word = "sekretpass";
+    let other = [
+        "POSTGRES://u:sekretpass@127.0.0.1:1/db",
+        " postgres://u:sekretpass@127.0.0.1:1/db",
+        "postgresql+psycopg2://u:sekretpass@127.0.0.1:1/db",
+        &format!("host=127.0.0.1 user=u password={word}"),
+    ];
+    for bad in [secret, "postgres://u:sekretpass@127.0.0.1:port/db"].into_iter().chain(other) {
         let e = crate::introspect::read(bad).await.unwrap_err();
         assert!(!format!("{e:?}").contains("sekretpass"), "{e:?}");
     }
@@ -4656,7 +4664,21 @@ async fn the_schema_of_another_postgres_database_is_read() {
         create index on tasks (position);
         create index tasks_free on tasks (position) where ref is null;
         create table profiles (id uuid primary key references auth.users, author uuid references auth.users);
-        create view recent as select 1 as a;",
+        create view recent as select 1 as a;
+        create schema app; create table app.orders (id int);
+        create table odd (word varchar(10) not null default '', theme jsonb default '{\"theme\": null}',
+            big float8 default 'Infinity', list text[] default '{}', total numeric(30, 2) check (total > 0),
+            spot circle, boss uuid references users on delete set default, exclude using gist (spot with &&));
+        create function nothing() returns trigger language plpgsql as 'begin return new; end';
+        create trigger odd_t before insert on odd for each row execute function nothing();
+        create extension citext; create domain mail as text check (value ~ '@');
+        alter table odd add contact mail, add handle citext unique;
+        create index odd_word on odd using hash (word);
+        create policy own_rows on odd using (true);
+        create table parted (id uuid primary key) partition by hash (id);
+        create table p1 partition of parted for values with (modulus 2, remainder 0);
+        create table p2 partition of parted for values with (modulus 2, remainder 1);
+        create table refs (id uuid primary key, part uuid references parted);",
     )
     .await
     .unwrap();
@@ -4664,7 +4686,15 @@ async fn the_schema_of_another_postgres_database_is_read() {
 
     use crate::schema::{Auto, Index, Kind, OnDelete};
     let names: Vec<&str> = s.tables.keys().map(String::as_str).collect();
-    assert_eq!(names, ["profiles", "projects", "tasks", "users"]);
+    assert_eq!(names, ["odd", "parted", "profiles", "projects", "refs", "tasks", "users"]);
+    assert!(s.tables["odd"].indexes.is_empty(), "a hash index takes a text a B-tree refuses");
+    assert_eq!(s.tables["refs"].fields["part"].to.as_deref(), Some("parted"));
+    assert!(!notes.iter().any(|n| n.contains("points at p")), "{notes:#?}");
+    let o = &s.tables["odd"].fields;
+    assert_eq!((o["word"].max, o["word"].required), (Some(10.0), false));
+    assert_eq!(o["list"].default.clone(), Some(json!([])), "an empty array is not an empty object");
+    assert!(o["theme"].default.is_none() && o["big"].default.is_none());
+    assert_eq!(s.tables["projects"].fields["title"].max, Some(80.0));
     assert!(s.tables.iter().all(|(n, t)| n == "users" || t.rules.is_empty()));
     let p = &s.tables["projects"].fields;
     assert_eq!(p.keys().collect::<Vec<_>>(), ["title", "owner", "state", "tags", "budget", "meta", "opened", "labels"]);
@@ -4690,8 +4720,96 @@ async fn the_schema_of_another_postgres_database_is_read() {
         &["projects.raw", "bytes"],
         &["recent", "view"],
         &["tasks_free", "partial"],
-        &["tasks.position", "filled"],
+        &["tasks.position", "computes"],
         &["profiles.id", "not a link"],
+        &["schema app", "not read"],
+        &["schema auth", "not read"],
+        &["CHECK constraint", "odd"],
+        &["exclusion constraint", "odd"],
+        &["trigger odd_t", "not kept"],
+        &["odd.boss", "no default"],
+        &["odd.theme", "not read"],
+        &["odd.big", "not read"],
+        &["odd.total", "18 digits"],
+        &["hash index odd_word", "not read"],
+        &["CHECK of the type mail", "contact"],
+        &["odd.handle", "letter case"],
+        &["policy own_rows", "not kept"],
+    ] {
+        says(&notes, words);
+    }
+    takes(&s).await;
+
+    let empty = fresh_database(&admin).await;
+    let (c, conn) = tokio_postgres::connect(&empty, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    c.batch_execute("create schema app; create table app.orders (id int)").await.unwrap();
+    let e = format!("{:#}", crate::introspect::read(&empty).await.unwrap_err());
+    assert!(e.contains("no tables") && e.contains("schema app"), "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_another_database_allows_and_velesdb_does_not_is_left_out_and_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("odd.db");
+    let c = rusqlite::Connection::open(&file).unwrap();
+    c.execute_batch(
+        r#"
+        create table roles (id text primary key, label text);
+        create table users (id text primary key, Email text not null unique, role text not null default 'member' references roles (id),
+            verified text unique default 'no', username text not null unique, code text unique default 'x', hash text);
+        create table boxes (xmin real, ymin real, "sqlite" text, passwd text, pwd_hash text, pass_hash text,
+            note text not null default '', name varchar(10) not null default 'a', total numeric(30, 2),
+            joined text default ('a' || 'b'), cast_like text default ('x' || '::b'), big real default 1e999,
+            extra json default 'null', owner text not null default 'root' references ROLES (ID),
+            createdAt datetime, created_at datetime);
+        create table pg_class (tenant text, doc blob, unique (tenant, doc), check (tenant <> ''));
+        create table "a
+b" (n text);
+        create trigger boxes_t after insert on boxes begin select 1; end;
+        "#,
+    )
+    .unwrap();
+    drop(c);
+    let (s, notes) = crate::introspect::read(file.to_str().unwrap()).await.unwrap();
+    assert!(notes.iter().all(|n| !n.contains(char::is_control)), "{notes:?}");
+
+    use crate::schema::Kind;
+    let u = &s.tables["users"].fields;
+    assert_eq!(u.keys().collect::<Vec<_>>(), ["email", "name", "role", "verified", "username", "code"]);
+    assert_eq!((u["role"].kind, u["role"].unique, u["verified"].unique), (Kind::Text, false, false));
+    assert!(!u["username"].required && u["username"].unique && !u["code"].unique);
+    assert!(u.values().all(|f| !f.required || f.default.is_some()), "a person is made with an email only");
+    let b = &s.tables["boxes"].fields;
+    let names = ["xmin_", "ymin", "sqlite", "note", "name", "total", "joined", "cast_like", "big", "extra", "owner"];
+    assert_eq!(b.keys().collect::<Vec<_>>(), names);
+    assert!(!b["note"].required && b["name"].required);
+    assert_eq!(b["name"].max, Some(10.0));
+    assert!(["joined", "cast_like", "big", "extra"].iter().all(|n| b[*n].default.is_none()));
+    assert_eq!((b["owner"].to.as_deref(), b["owner"].required), (Some("roles"), false));
+    assert!(s.tables.contains_key("old_pg_class"));
+    for words in [
+        &["users.Email", "users.email"][..],
+        &["users.role", "'member'", "not kept"],
+        &["users.role", "not a link"],
+        &["users.verified", "type"],
+        &["users.username", "not required"],
+        &["users", "code", "same value"],
+        &["users.hash", "passwords"],
+        &["boxes.passwd", "passwords"],
+        &["boxes.pwd_hash", "passwords"],
+        &["boxes.pass_hash", "passwords"],
+        &["boxes.xmin", "xmin_"],
+        &["boxes.note", "not required"],
+        &["boxes.total", "18 digits"],
+        &["boxes.joined", "not read"],
+        &["boxes.extra", "not read"],
+        &["boxes.owner", "'root'", "link"],
+        &["created_at", "taken"],
+        &["pg_class", "old_pg_class"],
+        &["pg_class", "tenant, doc", "not all"],
+        &["pg_class", "CHECK"],
+        &["trigger", "boxes"],
     ] {
         says(&notes, words);
     }

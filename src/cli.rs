@@ -833,7 +833,7 @@ async fn take_schema(from: &str, out: &Output) -> Result<()> {
     let free = !file.exists() || read_schema(file).is_ok_and(|s| s == Schema::base());
     ensure!(free, "schema.toml already describes tables, move it away first");
     let (schema, notes) = crate::introspect::read(from).await?;
-    let head: String = notes.iter().map(|n| format!("# {}\n", n.replace(char::is_control, " "))).collect();
+    let head: String = notes.iter().map(|n| format!("# {n}\n")).collect();
     let head = if head.is_empty() { head } else { format!("# Not carried over as it was:\n{head}\n") };
     std::fs::write(file, head + &schema.to_toml())?;
     for n in &notes {

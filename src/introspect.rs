@@ -48,10 +48,19 @@ pub async fn read(from: &str) -> Result<(Schema, Vec<String>)> {
     let tables = if from.starts_with("postgres://") || from.starts_with("postgresql://") {
         postgres(from, &mut notes).await?
     } else {
+        // The text is not repeated: an address written another way still holds its password.
+        ensure!(
+            std::path::Path::new(from).is_file(),
+            "there is no such file, and an address of Postgres starts with postgres://"
+        );
         sqlite(from, &mut notes)?
     };
-    ensure!(!tables.is_empty(), "this database has no tables");
-    Ok((build(tables, &mut notes)?, notes))
+    let schema = if tables.is_empty() { None } else { Some(build(tables, &mut notes)?) };
+    // Names come from the other side and go to the terminal.
+    notes.iter_mut().for_each(|n| *n = n.replace(char::is_control, " "));
+    let schema = schema
+        .with_context(|| [vec!["this database has no tables to read".into()], notes.clone()].concat().join("\n"))?;
+    Ok((schema, notes))
 }
 
 fn action(word: &str) -> OnDelete {
@@ -84,6 +93,15 @@ fn sqlite(path: &str, notes: &mut Vec<String>) -> Result<Vec<Source>> {
             continue;
         }
         let mut t = Source { name: name.clone(), ..Source::default() };
+        let sql =
+            "select type, coalesce(sql, '') from sqlite_schema where tbl_name = $1 and type in ('table', 'trigger')";
+        for (kind, text) in all(&c, sql, &name, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            if kind == "trigger" {
+                notes.push(format!("a trigger of {name} is not kept"));
+            } else if has_check(&text) {
+                notes.push(format!("the CHECK constraints of {name} are not kept"));
+            }
+        }
         let mut primary = BTreeMap::new();
         let sql = "select name, type, \"notnull\", dflt_value, pk, hidden from pragma_table_xinfo($1) order by cid";
         t.columns = all(&c, sql, &name, |r| {
@@ -126,6 +144,9 @@ fn sqlite(path: &str, notes: &mut Vec<String>) -> Result<Vec<Source>> {
         let mut last = None;
         for (id, table, column, to, on_delete) in links {
             if last != Some(id) {
+                if on_delete == "SET DEFAULT" {
+                    notes.push(format!("{name}.{column}: a delete sets no default here, it is refused"));
+                }
                 last = Some(id);
                 t.foreign.push(Foreign { columns: vec![], table, refs: vec![], on_delete: action(&on_delete) });
             }
@@ -136,7 +157,34 @@ fn sqlite(path: &str, notes: &mut Vec<String>) -> Result<Vec<Source>> {
         }
         out.push(t);
     }
+    // SQLite takes a name in any case.
+    let known: Vec<(String, Vec<String>)> =
+        out.iter().map(|t| (t.name.clone(), t.columns.iter().map(|c| c.name.clone()).collect())).collect();
+    let spelled = |names: &[String], n: &mut String| {
+        if let Some(x) = names.iter().find(|x| x.eq_ignore_ascii_case(n)) {
+            n.clone_from(x);
+        }
+    };
+    for t in &mut out {
+        let own: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
+        for f in &mut t.foreign {
+            f.columns.iter_mut().for_each(|c| spelled(&own, c));
+            if let Some((table, columns)) = known.iter().find(|x| x.0.eq_ignore_ascii_case(&f.table)) {
+                f.table.clone_from(table);
+                f.refs.iter_mut().for_each(|c| spelled(columns, c));
+            }
+        }
+    }
     Ok(out)
+}
+
+/// Whether the text that made a table has a `check (...)`.
+fn has_check(sql: &str) -> bool {
+    let low = sql.to_ascii_lowercase();
+    low.match_indices("check").any(|(k, _)| {
+        !low[..k].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            && low[k + 5..].trim_start().starts_with('(')
+    })
 }
 
 async fn postgres(url: &str, notes: &mut Vec<String>) -> Result<Vec<Source>> {
@@ -158,6 +206,37 @@ async fn postgres(url: &str, notes: &mut Vec<String>) -> Result<Vec<Source>> {
         } else {
             notes.push(format!("{name} is a view or a foreign table, not read"));
         }
+    }
+
+    let sql = "select n.nspname::text, count(*) from pg_class c join pg_namespace n on n.oid = c.relnamespace
+        where c.relkind in ('r', 'p', 'v', 'm', 'f') and not c.relispartition
+          and n.nspname not in ('public', 'information_schema') and n.nspname not like 'pg\\_%'
+          and not exists (select 1 from pg_depend d where d.objid = c.oid and d.deptype = 'e') group by 1 order by 1";
+    for r in tx.query(sql, &[]).await? {
+        let (space, n): (&str, i64) = (r.get(0), r.get(1));
+        notes.push(format!("the schema {space} is not read ({n} tables and views), only public is"));
+    }
+
+    let sql = "select c.relname::text, 'the CHECK constraint ' || k.conname
+        from pg_constraint k join pg_class c on c.oid = k.conrelid join pg_namespace n on n.oid = c.relnamespace
+        where n.nspname = 'public' and k.contype = 'c'
+        union all select c.relname::text, 'the exclusion constraint ' || k.conname
+        from pg_constraint k join pg_class c on c.oid = k.conrelid join pg_namespace n on n.oid = c.relnamespace
+        where n.nspname = 'public' and k.contype = 'x'
+        union all select c.relname::text, 'the trigger ' || g.tgname
+        from pg_trigger g join pg_class c on c.oid = g.tgrelid join pg_namespace n on n.oid = c.relnamespace
+        where n.nspname = 'public' and not g.tgisinternal
+        union all select c.relname::text, 'the CHECK of the type ' || t.typname || ' on ' || a.attname
+        from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace
+        join pg_type t on t.oid = a.atttypid join pg_constraint k on k.contypid = t.oid and k.contype = 'c'
+        where n.nspname = 'public' and c.relkind in ('r', 'p') and a.attnum > 0 and not a.attisdropped
+        union all select c.relname::text, 'the row level policy ' || p.polname
+        from pg_policy p join pg_class c on c.oid = p.polrelid join pg_namespace n on n.oid = c.relnamespace
+        where n.nspname = 'public'
+        order by 1, 2";
+    for r in tx.query(sql, &[]).await? {
+        let (table, what): (&str, &str) = (r.get(0), r.get(1));
+        notes.push(format!("{what} of {table} is not kept"));
     }
 
     // A domain is read as the type under it.
@@ -191,14 +270,25 @@ async fn postgres(url: &str, notes: &mut Vec<String>) -> Result<Vec<Source>> {
     let sql = "select c.relname::text, i.indisunique, i.indisprimary, i.indpred is not null or i.indexprs is not null,
           array(select a.attname::text from unnest(i.indkey::int2[]) with ordinality k(n, at)
                 join pg_attribute a on a.attrelid = c.oid and a.attnum = k.n where k.at <= i.indnkeyatts order by k.at),
-          x.relname::text
+          x.relname::text, i.indisexclusion, m.amname::text
         from pg_index i
         join pg_class c on c.oid = i.indrelid
         join pg_class x on x.oid = i.indexrelid
+        join pg_am m on m.oid = x.relam
         join pg_namespace n on n.oid = c.relnamespace
         where n.nspname = 'public' order by c.relname, x.relname";
     for r in tx.query(sql, &[]).await? {
         let Some(t) = out.get_mut(r.get::<_, &str>(0)) else { continue };
+        // Already named with the constraints.
+        if r.get(6) {
+            continue;
+        }
+        // A B-tree refuses a long value that a GIN or a hash index takes.
+        let way: &str = r.get(7);
+        if way != "btree" {
+            notes.push(format!("the {way} index {} of {} is not read", r.get::<_, &str>(5), t.name));
+            continue;
+        }
         if r.get(3) {
             notes.push(format!(
                 "the index {} of {} is partial or on an expression, not read",
@@ -220,7 +310,7 @@ async fn postgres(url: &str, notes: &mut Vec<String>) -> Result<Vec<Source>> {
         join pg_namespace n on n.oid = c.relnamespace
         join pg_class f on f.oid = k.confrelid
         join pg_namespace m on m.oid = f.relnamespace
-        where k.contype = 'f' and n.nspname = 'public' order by c.relname, k.conname";
+        where k.contype = 'f' and k.conparentid = 0 and n.nspname = 'public' order by c.relname, k.conname";
     for r in tx.query(sql, &[]).await? {
         let Some(t) = out.get_mut(r.get::<_, &str>(0)) else { continue };
         let (table, space): (String, String) = (r.get(1), r.get(2));
@@ -229,7 +319,11 @@ async fn postgres(url: &str, notes: &mut Vec<String>) -> Result<Vec<Source>> {
             "auth" if table == USERS => table,
             _ => format!("{space}.{table}"),
         };
-        t.foreign.push(Foreign { table, on_delete: action(r.get(3)), columns: r.get(4), refs: r.get(5) });
+        let columns: Vec<String> = r.get(4);
+        if r.get::<_, &str>(3) == "d" {
+            notes.push(format!("{}.{}: a delete sets no default here, it is refused", t.name, columns.join(",")));
+        }
+        t.foreign.push(Foreign { table, on_delete: action(r.get(3)), columns, refs: r.get(5) });
     }
     Ok(out.into_values().collect())
 }
@@ -269,8 +363,14 @@ fn field_of(c: &Column) -> Result<(Field, Option<String>), String> {
         | "bigserial" | "smallserial" => Field::of(Kind::Int),
         "real" | "float" | "float4" | "float8" | "double" | "double precision" => Field::of(Kind::Float),
         "numeric" | "decimal" => match args.get(1).and_then(|s| s.parse::<u32>().ok()) {
-            Some(scale) if scale <= 9 => Field { scale: Some(scale), ..Field::of(Kind::Decimal) },
-            None if args.len() == 1 => Field::of(Kind::Int),
+            Some(scale) if scale <= 9 => {
+                note = too_long(&whole, &args, 18);
+                Field { scale: Some(scale), ..Field::of(Kind::Decimal) }
+            }
+            None if args.len() == 1 => {
+                note = too_long(&whole, &args, 18);
+                Field::of(Kind::Int)
+            }
             _ => {
                 note = Some(format!("{whole} is float here, a decimal has at most 9 digits after the point"));
                 Field::of(Kind::Float)
@@ -279,7 +379,12 @@ fn field_of(c: &Column) -> Result<(Field, Option<String>), String> {
         "money" => Field { scale: Some(2), ..Field::of(Kind::Decimal) },
         "bool" | "boolean" => Field::of(Kind::Bool),
         "" | "text" | "varchar" | "char" | "bpchar" | "character" | "character varying" | "nvarchar" | "nchar"
-        | "clob" | "citext" | "name" => Field::of(Kind::Text),
+        | "clob" | "citext" | "name" => {
+            if base == "citext" {
+                note = Some("citext is text here, and letter case counts".into());
+            }
+            Field { max: args.first().and_then(|n| n.parse().ok()), ..Field::of(Kind::Text) }
+        }
         "datetime" | "timestamptz" => Field::of(Kind::Datetime),
         b if b.starts_with("timestamp") => Field::of(Kind::Datetime),
         "date" => Field::of(Kind::Date),
@@ -303,12 +408,47 @@ fn field_of(c: &Column) -> Result<(Field, Option<String>), String> {
     Ok((f, note))
 }
 
+/// What a column of `users` had that the field velesdb gives has not.
+fn lost_on_users(c: &Column, at: &str, n: &str, own: &Field) -> Vec<String> {
+    let mut out = Vec::new();
+    let kind = field_of(c).map(|(f, _)| f.kind);
+    let same = match own.kind {
+        Kind::Bool => matches!(kind, Ok(Kind::Bool | Kind::Int)),
+        _ => matches!(kind, Ok(Kind::Text | Kind::Email)),
+    };
+    if !same {
+        out.push(format!("{at} is {} there, users.{n} keeps the type velesdb gives it", c.kind));
+    }
+    if let Some(d) = &c.default {
+        let mut read = Field { default: None, ..own.clone() };
+        if !take_default(&mut read, c.array, d) || read.default.is_some() && read.default != own.default {
+            out.push(format!("{at}: the default {d} is not kept"));
+        }
+    }
+    if c.required && !own.required {
+        out.push(format!("{at} may be empty here"));
+    }
+    out
+}
+
+fn too_long(whole: &str, args: &[&str], most: u32) -> Option<String> {
+    let digits: u32 = args.first()?.parse().ok()?;
+    (digits > most).then(|| format!("{whole} has at most {most} digits here"))
+}
+
+/// The text of one string literal, not of an expression that starts and ends with one.
+fn literal(s: &str) -> Option<String> {
+    let inner = s.strip_prefix('\'')?.strip_suffix('\'')?;
+    (!inner.replace("''", "").contains('\'')).then(|| inner.replace("''", "'"))
+}
+
 /// The default of a column as a value or as `auto`. `false` when the field cannot keep it.
-fn take_default(f: &mut Field, sql: &str) -> bool {
+fn take_default(f: &mut Field, array: bool, sql: &str) -> bool {
     let mut s = sql.trim();
     // `'new'::status`, `(0)::numeric`, `((1))`
     loop {
-        let cut = if s.starts_with('\'') { s.rfind("'::").map(|k| k + 1) } else { s.rfind("::") };
+        let a_type = |t: &str| t.chars().all(|c| c.is_alphanumeric() || "_ (),.[]\"".contains(c));
+        let cut = s.rfind("::").filter(|k| a_type(&s[k + 2..]));
         let next = match cut {
             Some(k) => &s[..k],
             None => s.strip_prefix('(').and_then(|x| x.strip_suffix(')')).unwrap_or(s),
@@ -331,9 +471,11 @@ fn take_default(f: &mut Field, sql: &str) -> bool {
         f.auto = Some(Auto::Create);
         return true;
     }
-    let text = s.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).map(|x| x.replace("''", "'"));
+    let text = literal(s);
     let word = text.clone().unwrap_or_else(|| low.clone());
     let value: Option<Json> = match f.kind {
+        // `'{}'` is the empty array of Postgres, not an empty object.
+        _ if array => (word == "{}").then(|| json!([])),
         Kind::Int => word.parse::<i64>().ok().map(Into::into),
         Kind::Float => word.parse::<f64>().ok().map(Into::into),
         Kind::Decimal => word.parse::<f64>().ok().map(|_| word.clone().into()),
@@ -346,11 +488,16 @@ fn take_default(f: &mut Field, sql: &str) -> bool {
         Kind::Choices => (word == "{}").then(|| json!([])),
         _ => text.map(Into::into),
     };
-    let fits = value.filter(|v| crate::value::check(f, v).is_ok());
+    // TOML has no null and no infinity, however deep.
+    let writable = |v: &Json| toml::to_string(&BTreeMap::from([("d", v)])).is_ok();
+    let fits = value.filter(|v| crate::value::check(f, v).is_ok() && writable(v));
     let kept = fits.is_some();
     f.default = fits;
     kept
 }
+
+/// Columns every table of Postgres has, so no table can have them again.
+const PG_COLUMNS: [&str; 6] = ["tableoid", "cmin", "cmax", "xmin", "xmax", "ctid"];
 
 fn build(tables: Vec<Source>, notes: &mut Vec<String>) -> Result<Schema> {
     let mut schema = Schema::base();
@@ -362,7 +509,16 @@ fn build(tables: Vec<Source>, notes: &mut Vec<String>) -> Result<Schema> {
             notes.push(format!("the table {} is a service table, not read", t.name));
             continue;
         }
-        match called(&t.name) {
+        // SQLite keeps `sqlite_` for itself, and Postgres looks for `pg_` in its catalog first.
+        let free = |n: String| {
+            if !n.starts_with("sqlite_") && !n.starts_with("pg_") {
+                return n;
+            }
+            let mut n = format!("old_{n}");
+            n.truncate(crate::schema::MAX_NAME);
+            n
+        };
+        match called(&t.name).map(free) {
             Some(n) if !names.values().any(|x| *x == n) => {
                 if n != t.name {
                     notes.push(format!("the table {} is {n} here", t.name));
@@ -381,16 +537,22 @@ fn build(tables: Vec<Source>, notes: &mut Vec<String>) -> Result<Schema> {
         let mut fields: BTreeMap<&str, String> = BTreeMap::new();
         for c in &t.columns {
             let at = format!("{}.{}", t.name, c.name);
-            let Some(n) = called(&c.name) else {
-                notes.push(format!("{at} is skipped, its name has no latin letters"));
-                continue;
-            };
-            let low = c.name.to_ascii_lowercase();
-            if low.contains("password") || tn == USERS && ["token_key", "tokenkey", "salt"].contains(&low.as_str()) {
+            let bare: String = c.name.to_ascii_lowercase().chars().filter(char::is_ascii_alphanumeric).collect();
+            if ["password", "passwd", "pwd", "passhash"].iter().any(|w| bare.contains(w))
+                || tn == USERS && ["pass", "pw", "pwhash", "hash", "salt", "tokenkey"].contains(&bare.as_str())
+            {
                 notes.push(format!("{at} is skipped: passwords and their parts are not fields"));
                 continue;
             }
-            if SYSTEM_FIELDS.contains(&n.as_str()) {
+            let Some(mut n) = called(&c.name) else {
+                notes.push(format!("{at} is skipped, its name has no latin letters"));
+                continue;
+            };
+            if PG_COLUMNS.contains(&n.as_str()) {
+                n.push('_');
+            }
+            let system = SYSTEM_FIELDS.contains(&n.as_str());
+            if system || tn == USERS && USER_FIELDS.contains(&n.as_str()) {
                 let kind = field_of(c).map(|(f, _)| f.kind);
                 if n == "id" && primary(t) != [c.name.clone()] {
                     notes.push(format!("{at} is skipped: every row here has an `id` of its own"));
@@ -399,14 +561,20 @@ fn build(tables: Vec<Source>, notes: &mut Vec<String>) -> Result<Schema> {
                 if n == "id" && !matches!(kind, Ok(Kind::Uuid | Kind::Text)) {
                     numbered.push(t.name.clone());
                 }
-                if n != "id" && !matches!(kind, Ok(Kind::Datetime)) {
+                if system && n != "id" && !matches!(kind, Ok(Kind::Datetime)) {
                     notes.push(format!("{at} is skipped: {n} is a time the server fills here"));
                     continue;
                 }
-                fields.insert(&c.name, n);
-                continue;
-            }
-            if tn == USERS && USER_FIELDS.contains(&n.as_str()) {
+                if fields.values().any(|x| *x == n) {
+                    notes.push(format!("{at} is skipped, the name {n} is taken"));
+                    continue;
+                }
+                if n != c.name {
+                    notes.push(format!("{at} is {tn}.{n} here"));
+                }
+                if !system {
+                    notes.extend(lost_on_users(c, &at, &n, &table.fields[&n]));
+                }
                 fields.insert(&c.name, n);
                 continue;
             }
@@ -427,11 +595,15 @@ fn build(tables: Vec<Source>, notes: &mut Vec<String>) -> Result<Schema> {
             notes.extend(note.map(|n| format!("{at}: {n}")));
             let filled = match &c.default {
                 _ if c.made => false,
-                Some(d) => take_default(&mut f, d),
+                Some(d) => take_default(&mut f, c.array, d),
                 None => true,
             };
-            if !filled {
-                notes.push(format!("{at}: the database filled it itself, here the caller does"));
+            match &c.default {
+                _ if c.made => notes.push(format!("{at}: the database computes it, here the caller does")),
+                Some(d) if !filled => {
+                    notes.push(format!("{at}: the default {d} is not read, here the caller fills it"));
+                }
+                _ => {}
             }
             // A column the database fills must not become one the caller cannot leave out.
             f.required = c.required && (filled || !c.made && c.default.is_none());
@@ -446,15 +618,25 @@ fn build(tables: Vec<Source>, notes: &mut Vec<String>) -> Result<Schema> {
             let to = to.or_else(|| (link.table == USERS).then_some(USERS));
             let target = tables.iter().find(|x| x.name == link.table);
             let on_key = link.refs.is_empty() || link.refs == ["id"] || target.is_some_and(|x| link.refs == primary(x));
+            // The fields velesdb gives `users` stay as they are.
+            let taken =
+                |c: &String| tn == USERS && fields.get(c.as_str()).is_some_and(|n| USER_FIELDS.contains(&n.as_str()));
             let field = match (&link.columns[..], to, on_key) {
-                ([c], Some(to), true) => fields.get(c.as_str()).and_then(|n| table.fields.get_mut(n)).map(|f| (f, to)),
+                ([c], Some(to), true) if !taken(c) => {
+                    fields.get(c.as_str()).and_then(|n| table.fields.get_mut(n)).map(|f| (f, to))
+                }
                 _ => None,
             };
             let Some((f, to)) = field else {
                 notes.push(format!("{at} points at {}, here it is not a link", link.table));
                 continue;
             };
-            let required = f.required && link.on_delete != OnDelete::Clear;
+            let default = t.columns.iter().find(|c| c.name == link.columns[0]).and_then(|c| c.default.as_ref());
+            let default = default.filter(|d| !d.to_ascii_lowercase().starts_with("null"));
+            if let Some(d) = default {
+                notes.push(format!("{at}: the default {d} is not kept, a link has none here"));
+            }
+            let required = f.required && default.is_none() && link.on_delete != OnDelete::Clear;
             *f = Field {
                 required,
                 unique: f.unique,
@@ -466,7 +648,11 @@ fn build(tables: Vec<Source>, notes: &mut Vec<String>) -> Result<Schema> {
 
         for key in &t.keys {
             let here: Option<Vec<String>> = key.columns.iter().map(|c| fields.get(c.as_str()).cloned()).collect();
-            let Some(here) = here.filter(|h| !h.is_empty()) else { continue };
+            let Some(here) = here.filter(|h| !h.is_empty()) else {
+                let columns = key.columns.join(", ");
+                notes.push(format!("the key of {} on {columns} is skipped, not all of its columns came over", t.name));
+                continue;
+            };
             if here == ["id"] {
                 continue;
             }
@@ -484,6 +670,15 @@ fn build(tables: Vec<Source>, notes: &mut Vec<String>) -> Result<Schema> {
                 ));
                 continue;
             }
+            let starts_alike = |n: &String| table.fields.get(n).is_some_and(|f| f.default.is_some());
+            if tn == USERS && key.unique && here.iter().all(starts_alike) {
+                notes.push(format!(
+                    "the unique key of {} on {} is skipped: every new person starts with the same value",
+                    t.name,
+                    here.join(", ")
+                ));
+                continue;
+            }
             match (&here[..], key.unique) {
                 ([n], true) if table.fields.contains_key(n) => table.fields[n].unique = true,
                 _ => {
@@ -493,6 +688,18 @@ fn build(tables: Vec<Source>, notes: &mut Vec<String>) -> Result<Schema> {
                     }
                 }
             }
+        }
+        for (n, f) in &mut table.fields {
+            if !f.required {
+                continue;
+            }
+            let why = match &f.default {
+                Some(d) if crate::value::check(f, d).is_err() => "its default is empty",
+                None if tn == USERS && f.auto.is_none() => "a person is made with an email only",
+                _ => continue,
+            };
+            f.required = false;
+            notes.push(format!("{tn}.{n} is not required here: {why}"));
         }
         schema.tables.insert(tn.clone(), table);
     }
@@ -505,9 +712,12 @@ fn build(tables: Vec<Source>, notes: &mut Vec<String>) -> Result<Schema> {
     // What is left that velesdb refuses, as a point next to a column named like its parts.
     let bad: BTreeSet<(String, String)> = schema.problems().iter().map(|p| (p.at.clone(), p.problem.clone())).collect();
     for (at, problem) in bad {
-        let Some((t, f)) = at.split_once('.') else { continue };
-        if schema.tables.get_mut(t).is_some_and(|t| t.fields.shift_remove(f).is_some()) {
-            notes.push(format!("{at} is skipped: {problem}"));
+        let mut parts = at.split('.');
+        let (Some(t), Some(f)) = (parts.next(), parts.next()) else { continue };
+        let Some(table) = schema.tables.get_mut(t) else { continue };
+        if table.fields.shift_remove(f).is_some() {
+            table.indexes.retain(|ix| !ix.fields.iter().any(|x| x == f));
+            notes.push(format!("{t}.{f} is skipped: {problem}"));
         }
     }
     let left = schema.problems();
