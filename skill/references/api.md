@@ -13,6 +13,9 @@
 | `GET /api/{table}/group?by=status&show=count,sum(price)` | totals; `day(x)`, `week(x)`, `month(x)` |
 | `POST /api/batch` | `[{"do":"create","table":"visits","row":{}}]`, all or nothing |
 | `GET /events?sub=[{"table":"visits"}]` | changes as they happen; the stream ends when the caller loses the right to it |
+| `GET /q/{name}?day=2026-12-28` | a saved query: SQL a developer wrote in the studio, for whom its `who` allows: `anyone`, `user`, `key` or a role. The answer is `{"data":[...]}`, at most 1000 rows |
+
+The parameters of a saved query stand in the order of `$1`, `$2` and have a type after the name: `day:date`, or `text` (also without a type), `int`, `float`, `bool`, `datetime`. A missing value or one of another type answers `422` with the name in `fields`. `auth.id` and `auth.role` are filled by the server. The rules of tables do not apply to this SQL: it has to compare with `auth.id` itself. With `cache`, 1 to 86400 seconds, the same caller with the same values gets the same answer for that time, even if the rows changed or are deleted; the right to call is checked every time.
 
 A server key does only what its `can` list says: `visits:read`, `visits:write`, `visits:*`, `{function}:call`, `{saved query}:query`, `channels:read`, `channels:write`, `files:write`. A linked table in `select` or `filter` needs its own `:read`. A key may be tied to addresses and networks: from elsewhere it answers `401` like a wrong one.
 

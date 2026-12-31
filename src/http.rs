@@ -566,6 +566,7 @@ async fn change(app: &App, c: &Caller, steps: Vec<Step>) -> Result<Vec<Value>> {
     for s in steps.iter().filter(|s| takes_account(&s.table, s.row.as_ref(), s.what == "delete")) {
         gone.extend(crate::panel::address(app, s.id.as_deref().unwrap_or("")).await?);
     }
+    let people = steps.iter().any(|s| s.what == "delete" && crate::privacy::takes_people(&schema, &s.table));
     let mut tx = app.db.write(scope.who()).await?;
     tx.by(&c.name()).await?;
     let mut out = Vec::new();
@@ -576,6 +577,9 @@ async fn change(app: &App, c: &Caller, steps: Vec<Step>) -> Result<Vec<Value>> {
         })?);
     }
     tx.commit().await?;
+    if people {
+        app.answers.clear();
+    }
     app.written.notify_waiters();
     for e in gone {
         crate::panel::dismiss_address(app, &e).await?;
@@ -692,6 +696,9 @@ async fn many(app: &App, c: &Caller, table: String, filter: &str, row: Option<Ro
         apply(&scope, &mut tx, &step(what, table.clone(), Some(id.clone()), row.clone(), None)).await?;
     }
     tx.commit().await?;
+    if row.is_none() && crate::privacy::takes_people(&schema, &table) {
+        app.answers.clear();
+    }
     app.written.notify_waiters();
     for e in gone {
         crate::panel::dismiss_address(app, &e).await?;
@@ -863,6 +870,7 @@ pub async fn remove_user(app: &App, id: &str) -> Result<()> {
     let mut tx = app.db.write(Who::Admin).await?;
     Scope { staff: true, ..app.scope(&schema, None) }.delete_in(&mut tx, USERS, id, None).await?;
     tx.commit().await?;
+    app.answers.clear();
     app.written.notify_waiters();
     if let Some(e) = address {
         crate::panel::dismiss_address(app, &e).await?;

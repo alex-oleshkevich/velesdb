@@ -33,6 +33,79 @@ fn links(s: &Schema) -> impl Iterator<Item = (&String, &String, &String, OnDelet
     fields.filter(|(.., f)| f.kind == Kind::Link).filter_map(|(tn, n, f)| Some((tn, n, f.to.as_ref()?, f.on_delete)))
 }
 
+/// Whether deleting a row of this table can delete people.
+pub fn takes_people(schema: &Schema, table: &str) -> bool {
+    let mut from = BTreeSet::from([USERS]);
+    loop {
+        let more: Vec<&str> = links(schema)
+            .filter(|(tn, _, to, d)| {
+                *d == OnDelete::Cascade && from.contains(tn.as_str()) && !from.contains(to.as_str())
+            })
+            .map(|l| l.2.as_str())
+            .collect();
+        if more.is_empty() {
+            return from.contains(table);
+        }
+        from.extend(more);
+    }
+}
+
+/// Whether SQL holds this address and not only a longer one that ends or starts like it. Both are in lower case.
+fn names(sql: &str, email: &str) -> bool {
+    let quoted = [email.to_string(), email.replace('\'', "''"), email.replace('\'', "\\'")];
+    quoted.iter().any(|w| {
+        sql.match_indices(w.as_str()).any(|(n, _)| {
+            let mut head = &sql[..n];
+            // Signs that SQL puts around a text, such as = $ | * / -- and one quote, end an address here.
+            while !head.ends_with("--")
+                && let Some(h) = head
+                    .strip_suffix("''")
+                    .or_else(|| head.strip_suffix("\\'"))
+                    .or_else(|| head.strip_suffix(|c| "!#%&+-.?^_`{}~".contains(c)))
+            {
+                head = h;
+            }
+            // An escape such as \n, or \m in a pattern.
+            let escape = head.strip_suffix(|c: char| c.is_ascii_alphabetic()).is_some_and(|h| h.ends_with('\\'));
+            let after = &sql[n + w.len()..];
+            let tail = after.trim_start_matches(['.', '-', '_']);
+            let comment = after[..after.len() - tail.len()].contains("--");
+            (escape || !head.ends_with(char::is_alphanumeric)) && (comment || !tail.starts_with(char::is_alphanumeric))
+        })
+    })
+}
+
+/// Deletes what the history of SQL says about addresses the person no longer has, and about the person who is gone.
+/// SQL of a developer changes and deletes people too, so the events tell the addresses.
+pub async fn forget_sql(tx: &mut Tx, id: &str, email: &str) -> Result<()> {
+    let mut words = BTreeSet::from([email.to_string()]);
+    let sql =
+        "select cast(body as text), cast(before as text) from _events where table_name = 'users' and record_id = $1";
+    for v in tx.query(sql, &[id.into()]).await?.iter().flatten() {
+        let row: Json = serde_json::from_str(&v.text()).unwrap_or_default();
+        words.extend(row["email"].as_str().map(str::to_string));
+    }
+    if tx.query("select 1 from \"users\" where \"id\" = $1", &[id.into()]).await?.is_empty() {
+        let sql = "delete from _sql_history where replace(lower(sql), lower($1), '') <> lower(sql)";
+        tx.query(sql, &[id.into()]).await?;
+    }
+    for w in words.iter().map(|w| w.to_lowercase()).filter(|w| !w.is_empty()) {
+        // The person still has it, or somebody else took it.
+        if !tx.query("select 1 from \"users\" where lower(\"email\") = $1", &[w.clone().into()]).await?.is_empty() {
+            continue;
+        }
+        // The part after the last apostrophe is the same however SQL writes them.
+        let part = w.rsplit('\'').next().unwrap_or(&w);
+        let sql = "select id, sql from _sql_history where replace(lower(sql), $1, '') <> lower(sql)";
+        for r in tx.query(sql, &[part.into()]).await? {
+            if names(&r[1].text().to_lowercase(), &w) {
+                tx.query("delete from _sql_history where id = $1", &[r[0].int().into()]).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Rows of the trash that would have gone together with these, had they not been deleted before.
 async fn in_trash(tx: &mut Tx, schema: &Schema, gone: Vec<Vec<Val>>) -> Result<Rows> {
     let (mut found, mut new) = (Rows::new(), Rows::new());
@@ -85,6 +158,8 @@ impl Leaving {
         let pg = tx.dialect() == Dialect::Postgres;
         let gone = gone(tx.dialect());
         let (id, email, since) = (&self.id, &self.email, self.since);
+        // Before the events lose their bodies. The own history went with the account.
+        forget_sql(tx, id, email).await?;
         let now = tx.query(gone, &[since.into()]).await?;
         let ids =
             if pg { "select jsonb_array_elements_text($2::text::jsonb)" } else { "select value from json_each($2)" };
@@ -229,5 +304,48 @@ mod tests {
             }
             assert!(mentioned(&ids, "я-67e55044-10b1-426f-9247-bb680e5fe0c9").is_empty());
         }
+    }
+
+    #[test]
+    fn only_a_whole_address_is_found() {
+        for sql in [
+            "n@x.de",
+            "email = 'n@x.de'",
+            "email=$$n@x.de$$",
+            "like '%n@x.de%'",
+            "/*n@x.de*/",
+            "--n@x.de",
+            "~ 'ann@x.de|n@x.de'",
+            "'{ann@x.de,n@x.de}'",
+            "execute 'select 1 where email=''n@x.de'''",
+            "-- ask n@x.de.",
+            "select 6--n@x.de",
+            "select 6 --n@x.de--old",
+            r"e'a@x.de\nn@x.de'",
+            r"e'\nn@x.de'",
+            r"'\mn@x.de\m'",
+            r"'\yn@x.de\y'",
+        ] {
+            assert!(names(sql, "n@x.de"), "{sql}");
+        }
+        for sql in [
+            "'ann@x.de'",
+            r"e'\nann@x.de'",
+            "'a.n@x.de'",
+            "'a+n@x.de'",
+            "'a-n@x.de'",
+            "'a_n@x.de'",
+            "'o''n@x.de'",
+            "e'o\\'n@x.de'",
+            "'n@x.dev'",
+            "'n@x.de.com'",
+            "'n@x.de-a.com'",
+        ] {
+            assert!(!names(sql, "n@x.de"), "{sql}");
+        }
+        for sql in ["'o''n@x.de'", "e'o\\'n@x.de'", "$$o'n@x.de$$"] {
+            assert!(names(sql, "o'n@x.de"), "{sql}");
+        }
+        assert!(!names("'bo''n@x.de'", "o'n@x.de"));
     }
 }

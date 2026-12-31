@@ -27,6 +27,7 @@ mod panel;
 mod passkey;
 mod privacy;
 mod records;
+mod saved;
 mod schema;
 mod services;
 mod sql;

@@ -155,6 +155,9 @@ async fn serve(app: &App, name: &str, setup: &Setup, ask: &Json) -> Result<Json>
                 _ => scope.delete_in(&mut tx, table, id, None).await.map(|()| Json::Null)?,
             };
             tx.commit().await?;
+            if what == "delete" && crate::privacy::takes_people(&schema, table) {
+                app.answers.clear();
+            }
             app.written.notify_waiters();
             Ok(row)
         }
