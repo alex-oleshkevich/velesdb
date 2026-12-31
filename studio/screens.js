@@ -1333,7 +1333,7 @@ screens.instances = async ([id]) => {
             postgres: () => ask('Postgres server', [...(l.postgres ? [kv([['Now', mono(l.postgres)]])] : []), ...(l.vectors ? [lack(l.vectors)] : []), { name: 'url', label: 'Address with an administrator', type: 'password', ph: 'postgres://postgres:password@host:5432' }], 'Save', (v) => {
                 if (!v.url.trim()) throw { message: '', fields: { url: 'is required' } };
                 return post('/panel/postgres', v);
-            }, { extra: l.postgres && html`${btn('Forget', { k: 'd', do: 'forget' })}<span class="sp"></span>` }).then((r) => r && (draw(), r.vectors && show('Postgres server', lack(r.vectors)))),
+            }, { extra: l.postgres && html`${btn('Forget', { k: 'd', do: 'forget' })}<span class="sp"></span>` }).then(async (r) => r && (await draw(), r.vectors && show('Postgres server', lack(r.vectors)))),
             forget: async (el) => (await post('/panel/postgres', { url: '' }), el.closest('dialog').close(), draw()),
             open: async (el) => {
                 const tab = open('', '_blank');
