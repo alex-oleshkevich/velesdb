@@ -281,6 +281,19 @@ fn plain(f: &Field, v: &Json) -> Result<Vec<Val>, String> {
             }
             Ok(vec![Val::Float(lon), Val::Float(lat)])
         }
+        Kind::Vector => {
+            let l = v.as_array().ok_or("must be a list of numbers")?;
+            let size = f.dimensions.unwrap_or_default() as usize;
+            if l.len() != size {
+                return Err(format!("must hold {size} numbers, not {}", l.len()));
+            }
+            let each = l.iter().map(|n| {
+                // pgvector keeps four bytes, so SQLite does too.
+                let n = n.as_f64().ok_or("must hold only numbers")? as f32;
+                if n.is_finite() { Ok(n.to_string()) } else { Err("holds a number that is too large") }
+            });
+            one(format!("[{}]", each.collect::<Result<Vec<_>, _>>()?.join(",")).into())
+        }
     }
 }
 
@@ -319,6 +332,12 @@ pub fn decode(f: &Field, v: &[Val]) -> Json {
             let num = |v: &Val| if let Val::Float(n) = v { *n } else { v.int() as f64 };
             serde_json::json!({ "type": "Point", "coordinates": [num(&v[0]), num(&v[1])] })
         }
+        Kind::Vector => {
+            let l: Vec<f64> = serde_json::from_str(&v[0].text()).unwrap_or_default();
+            // Postgres writes 1e+10 and SQLite 10000000000, the answers have to be the same.
+            let one = |n: f64| if n.fract() == 0.0 && n.abs() < 9e15 { Json::from(n as i64) } else { n.into() };
+            l.into_iter().map(one).collect()
+        }
         _ => v[0].text().into(),
     }
 }
@@ -328,6 +347,20 @@ pub type Row = Map<String, Json>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vector_has_its_size_and_four_byte_numbers() {
+        let f = Field { dimensions: Some(3), ..Field::of(Kind::Vector) };
+        let v = encode(&f, &serde_json::json!([0.1, -2, 1e10])).unwrap();
+        assert_eq!(v, vec!["[0.1,-2,10000000000]".into()]);
+        assert_eq!(decode(&f, &v), serde_json::json!([0.1, -2, 10_000_000_000i64]));
+        assert_eq!(decode(&f, &["[0.1,-2,1e+10]".into()]), decode(&f, &v), "as Postgres writes it");
+        for bad in
+            [serde_json::json!([1, 2]), serde_json::json!([1, 2, "3"]), serde_json::json!([1, 2, 1e39]), "x".into()]
+        {
+            assert!(encode(&f, &bad).is_err(), "{bad}");
+        }
+    }
     use serde_json::json;
 
     #[test]

@@ -3,7 +3,7 @@ use crate::crypto;
 use crate::db::{Db, Pg, Tx, Who};
 use crate::error::{Error, Result};
 use crate::sql::ident;
-use crate::value::now_ms;
+use crate::value::{Val, now_ms};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 use std::sync::Arc;
@@ -78,27 +78,35 @@ pub async fn drop_one(app: &App, who: &str, login: &str) -> Result<()> {
         return Err(Error::not_found());
     }
     app.audit(who, "login.drop", login, json!({})).await?;
-    tidy(app).await
+    // Trouble with another login is for the log: this one is what the person asked about.
+    match sweep(app).await?.into_iter().find(|(l, _)| l == login) {
+        Some((_, e)) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Removes logins of people who are gone. Without its row in `_logins` a login already sees nothing of anybody.
 pub async fn tidy(app: &App) -> Result<()> {
-    let Ok(p) = pg(app) else { return Ok(()) };
+    sweep(app).await?.into_iter().next().map_or(Ok(()), |(_, e)| Err(e))
+}
+
+/// Gives the logins that are still open.
+async fn sweep(app: &App) -> Result<Vec<(String, Error)>> {
+    let Ok(p) = pg(app) else { return Ok(vec![]) };
     let start = prefix(p);
-    let sql = "select rolname::text from pg_roles where starts_with(rolname, $1) and length(rolname) = $2
-               and right(rolname, 8) !~ '[^0-9a-f]' and rolname::text not in (select login from _logins)";
+    // On a shared server a neighbour can make a role with such a name, but not a member of this one.
+    let sql = "select rolname::text from pg_roles r where starts_with(rolname, $1) and length(rolname) = $2
+               and right(rolname, 8) !~ '[^0-9a-f]' and rolname::text not in (select login from _logins)
+               and exists (select 1 from pg_auth_members m join pg_roles d on d.oid = m.roleid where m.member = r.oid and d.rolname::text = $3)";
     let size = i64::try_from(start.len() + 8).map_err(Error::internal)?;
-    let gone = app.db.admin_read(sql, &[start.into(), size.into()]).await?;
-    if gone.is_empty() {
-        return Ok(());
-    }
-    // Every door shuts first: a role that cannot be dropped must not keep the others open.
-    let shut: Vec<String> = gone.iter().map(|r| format!("alter role {} nologin", ident(&r[0].text()))).collect();
-    let mut tx = app.db.write(Who::Admin).await?;
-    tx.batch(&shut.join("; ")).await?;
-    tx.commit().await?;
+    let gone = app.db.admin_read(sql, &[start.into(), size.into(), crate::db::direct_of(&p.app_role).into()]).await?;
+    // Every door shuts first, each on its own: a role that cannot be shut or dropped must not keep the others open.
+    let mut open = Vec::new();
     for r in &gone {
-        app.db.admin("select pg_terminate_backend(pid) from pg_stat_activity where usename::text = $1", r).await?;
+        if let Err(e) = shut(app, r).await {
+            tracing::error!("{} is still open: {e}", r[0].text());
+            open.push((r[0].text(), e));
+        }
     }
     for r in &gone {
         let l = ident(&r[0].text());
@@ -108,9 +116,17 @@ pub async fn tidy(app: &App) -> Result<()> {
             Err(e) => Err(e),
         };
         if let Err(e) = done {
-            tracing::warn!("{l} is shut and could not be dropped: {e}");
+            tracing::warn!("{l} could not be dropped: {e}");
         }
     }
+    Ok(open)
+}
+
+async fn shut(app: &App, login: &[Val]) -> Result<()> {
+    let mut tx = app.db.write(Who::Admin).await?;
+    tx.batch(&format!("alter role {} nologin", ident(&login[0].text()))).await?;
+    tx.commit().await?;
+    app.db.admin("select pg_terminate_backend(pid) from pg_stat_activity where usename::text = $1", login).await?;
     Ok(())
 }
 

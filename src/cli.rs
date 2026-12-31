@@ -1062,7 +1062,7 @@ fn typed(kind: Option<crate::schema::Kind>, s: &str, comma: bool) -> Value {
             s.split([',', ';']).map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().into()
         }
         Some(Kind::Bool) => serde_json::from_str(&s.to_lowercase()).unwrap_or_else(|_| s.into()),
-        Some(Kind::Int | Kind::Float | Kind::Json | Kind::Choices | Kind::Files | Kind::Point) => {
+        Some(Kind::Int | Kind::Float | Kind::Json | Kind::Choices | Kind::Files | Kind::Point | Kind::Vector) => {
             serde_json::from_str(s).unwrap_or_else(|_| s.into())
         }
         _ => s.into(),

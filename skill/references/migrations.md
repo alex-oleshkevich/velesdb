@@ -30,7 +30,8 @@ ref = { type = "uuid", auto = "create" }
 touched = { type = "datetime", auto = "update" }
 ```
 
-- Types: `text`, `email`, `url`, `markdown`, `int`, `float`, `decimal`, `bool`, `datetime`, `date`, `time`, `uuid`, `choice`, `choices`, `link`, `point`, `files`, `json`. A `decimal` with more than 15 digits is sent as text.
+- Types: `text`, `email`, `url`, `markdown`, `int`, `float`, `decimal`, `bool`, `datetime`, `date`, `time`, `uuid`, `choice`, `choices`, `link`, `point`, `files`, `json`, `vector`. A `decimal` with more than 15 digits is sent as text.
+- `vector` needs `dimensions` from 1 to 16000: `{ type = "vector", dimensions = 1536 }`. A value is a list of exactly that many numbers, kept as four-byte floats. It cannot be sorted, indexed, unique or compared, only with null; there is no search by similarity yet. On Postgres the server needs the extension pgvector, in the schema `extensions`: without it the migration fails, changes nothing and says what to run. Raw SQL writes `::extensions.vector` and `operator(extensions.<->)`.
 - `pattern` fits the whole text. `check` reads fields of its own row without following links or using `auth`. A null result passes. Existing rows are checked when a source changes. A check may not compare a `hidden` field with an open one, including system fields.
 - Whoever cannot read a source of a check cannot change its other sources. This includes the inputs of computed fields.
 - Whoever cannot read a field of a unique key sets no field of that key, in a new row too: "already taken" would tell the value. Where people write rows, a unique key may not mix `hidden` fields with open ones.

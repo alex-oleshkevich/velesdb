@@ -43,7 +43,7 @@ pub struct Manifest {
     pub at: String,
     pub schema: String,
     pub settings: Option<String>,
-    /// Secrets of functions and the link to a panel, sealed as they are in the database.
+    /// Secrets of functions, the link to a panel and the Postgres server of a panel, sealed as they are in the database.
     #[serde(default)]
     state: BTreeMap<String, String>,
     secret: String,
@@ -169,7 +169,7 @@ pub async fn create(app: &App, store: &dyn BlobStore) -> Result<String> {
         }
     }
     rows.insert(HISTORY.into(), n);
-    let state = "select key, value from _state where key like 'secret %' or key = 'panel'";
+    let state = "select key, value from _state where key like 'secret %' or key in ('panel', 'postgres')";
     let state = tx.query(state, &[]).await?.into_iter().map(|r| (r[0].text(), r[1].text())).collect();
     drop(tx);
     w.flush().await?;

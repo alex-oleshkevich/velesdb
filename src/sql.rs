@@ -70,6 +70,7 @@ pub enum Ty {
     Json,
     List,
     Point,
+    Vector,
 }
 
 pub struct Compiler<'a, 'p> {
@@ -107,6 +108,7 @@ pub fn ty(f: &Field) -> Ty {
         Kind::Json => Ty::Json,
         Kind::Choices | Kind::Files => Ty::List,
         Kind::Point => Ty::Point,
+        Kind::Vector => Ty::Vector,
     }
 }
 
@@ -124,6 +126,7 @@ fn cast(t: Ty) -> &'static str {
         Ty::Time => "::text::timestamptz",
         Ty::Date => "::text::date",
         Ty::Json | Ty::List => "::text::jsonb",
+        Ty::Vector => "::text::extensions.vector",
         Ty::Text | Ty::Clock | Ty::Null => "::text",
     }
 }
@@ -304,7 +307,7 @@ impl<'a> Compiler<'a, '_> {
         };
         let numeric = |t| matches!(t, Ty::Int | Ty::Float | Ty::Dec(_));
         let (x, y) = match (ta, tb) {
-            (Ty::Point | Ty::List | Ty::Json, _) | (_, Ty::Point | Ty::List | Ty::Json) => {
+            (Ty::Point | Ty::List | Ty::Json | Ty::Vector, _) | (_, Ty::Point | Ty::List | Ty::Json | Ty::Vector) => {
                 return Err(format!("{ta:?} can only be compared with null").to_lowercase());
             }
             (Ty::Bool, Ty::Bool) if !matches!(op, Op::Eq | Op::Ne) => {
@@ -734,7 +737,7 @@ impl<'a> Compiler<'a, '_> {
 
     pub fn sort_key(&mut self, e: &Expr, env: &Env<'a>) -> Res<(String, Ty)> {
         let (sql, t) = self.expr(e, env, None)?;
-        if matches!(t, Ty::Json | Ty::List | Ty::Point | Ty::Null) {
+        if matches!(t, Ty::Json | Ty::List | Ty::Point | Ty::Vector | Ty::Null) {
             return Err("cannot sort by this".into());
         }
         Ok((sql, t))
