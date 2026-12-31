@@ -5,11 +5,14 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 const PASSWORD: &str = "long enough";
+/// Every panel gives its first instance the same port: one fake docker at a time.
+static DOCKER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Place {
     program: &'static str,
     dir: tempfile::TempDir,
     servers: Vec<Child>,
+    docker: Option<tokio::sync::MutexGuard<'static, ()>>,
 }
 
 impl Drop for Place {
@@ -28,7 +31,8 @@ impl Drop for Place {
 
 impl Place {
     fn new() -> Place {
-        let p = Place { program: env!("CARGO_BIN_EXE_velesdb"), dir: tempfile::tempdir().unwrap(), servers: vec![] };
+        let dir = tempfile::tempdir().unwrap();
+        let p = Place { program: env!("CARGO_BIN_EXE_velesdb"), dir, servers: vec![], docker: None };
         std::fs::create_dir(p.path("work")).unwrap();
         p
     }
@@ -41,6 +45,15 @@ impl Place {
         c.current_dir(self.path("work")).env("XDG_CONFIG_HOME", self.path("config")).env("PATH", path);
         c.env("FAKE", self.path("fake")).env("SERVER", env!("CARGO_BIN_EXE_velesdb"));
         c
+    }
+    /// A `docker` that runs the servers of compose files on this machine.
+    async fn fake_docker(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        self.docker = Some(DOCKER.lock().await);
+        std::fs::create_dir(self.path("fake")).unwrap();
+        let docker = self.path("fake/docker");
+        std::fs::write(&docker, FAKE).unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     fn run(&self, args: &[&str], input: &str) -> (i32, String) {
         let mut c = self
@@ -67,11 +80,17 @@ impl Place {
         assert_eq!(code, 0, "{args:?}");
         out
     }
-    async fn serve(&mut self, args: &[&str], data: &str) -> String {
+    async fn serve(&mut self, args: &[&str], data_name: &str) -> String {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let data = self.path(data);
+        let data = self.path(data_name);
         let data = data.to_str().unwrap();
         self.ok(&["owner", "o@x.de", "--data", data], PASSWORD);
+        self.start(args, data_name, port).await
+    }
+    /// A server on a data folder that has its owner.
+    async fn start(&mut self, args: &[&str], data: &str, port: u16) -> String {
+        let data = self.path(data);
+        let data = data.to_str().unwrap();
         let listen = format!("127.0.0.1:{port}");
         let none = self.path("none");
         let c = self
@@ -232,37 +251,35 @@ case " $* " in
 esac
 "#;
 
-#[tokio::test]
-async fn a_panel_makes_and_runs_instances() {
-    use std::os::unix::fs::PermissionsExt;
-    let mut p = Place::new();
-    std::fs::create_dir(p.path("fake")).unwrap();
-    let docker = p.path("fake/docker");
-    std::fs::write(&docker, FAKE).unwrap();
-    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
-    p.program = env!("CARGO_BIN_EXE_velesdb-panel");
-    let url = p.serve(&["serve"], "panel").await;
-    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
-    let r = http
-        .post(format!("{url}/auth/sign-in"))
-        .json(&json!({ "email": "o@x.de", "password": PASSWORD }))
-        .send()
-        .await
-        .unwrap();
-    let token = r.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
-    let call = async |method: &str, path: &str, body: Value| {
-        let r = http
-            .request(method.parse().unwrap(), format!("{url}{path}"))
-            .bearer_auth(&token)
-            .header("x-velesdb-admin", "1")
-            .json(&body);
-        let r = r.send().await.unwrap();
+fn browser() -> reqwest::Client {
+    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap()
+}
+
+/// The panel's address and one sign-in of its first owner: signing in again and again is limited.
+struct Owner {
+    url: String,
+    http: reqwest::Client,
+    token: String,
+}
+
+impl Owner {
+    async fn sign_in(url: String) -> Self {
+        let http = browser();
+        let sign = json!({ "email": "o@x.de", "password": PASSWORD });
+        let r = http.post(format!("{url}/auth/sign-in")).json(&sign).send().await.unwrap();
+        let token = r.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+        Self { url, http, token }
+    }
+    async fn call(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
+        let r = self.http.request(method.parse().unwrap(), format!("{}{path}", self.url)).bearer_auth(&self.token);
+        let r = r.header("x-velesdb-admin", "1").json(&body).send().await.unwrap();
         let (status, text) = (r.status().as_u16(), r.text().await.unwrap());
         (status, serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)))
-    };
-    let idle = async |id: &str| {
+    }
+    /// The instance once the panel is done with it.
+    async fn idle(&self, id: &str) -> Value {
         for _ in 0..200 {
-            let (_, l) = call("GET", "/panel/instances", json!({})).await;
+            let (_, l) = self.call("GET", "/panel/instances", json!({})).await;
             let it = l["data"].as_array().unwrap().iter().find(|i| i["id"] == id).cloned().unwrap_or_default();
             if it["busy"].is_null() {
                 return it;
@@ -270,7 +287,55 @@ async fn a_panel_makes_and_runs_instances() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("{id} is still busy");
-    };
+    }
+}
+
+#[tokio::test]
+async fn a_panel_comes_back_from_its_backup() {
+    let mut p = Place::new();
+    p.fake_docker().await;
+    p.program = env!("CARGO_BIN_EXE_velesdb-panel");
+    let owner = Owner::sign_in(p.serve(&["serve"], "panel").await).await;
+    let new = json!({ "name": "shop", "host": "docker", "database": "sqlite" });
+    let (status, made) = owner.call("POST", "/panel/instances", new).await;
+    assert_eq!(status, 200, "{made}");
+    let id = made["id"].as_str().unwrap();
+    owner.idle(id).await;
+    let (status, copy) = owner.call("POST", "/admin/backups", json!({})).await;
+    assert_eq!(status, 200, "{copy}");
+    let (status, key) = owner.call("GET", "/admin/backups/key", json!({})).await;
+    assert_eq!(status, 200, "{key}");
+    let mut lost = p.servers.pop().unwrap();
+    lost.kill().unwrap();
+    lost.wait().unwrap();
+
+    let (from, to) = (p.path("panel/backups"), p.path("restored"));
+    let (name, from, to) = (copy["name"].as_str().unwrap(), from.to_str().unwrap(), to.to_str().unwrap());
+    p.ok(&["restore", name, "--from", from, "--data", to], key["key"].as_str().unwrap());
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let owner = Owner::sign_in(p.start(&["serve"], "restored", port).await).await;
+    assert_eq!(owner.idle(id).await["state"]["name"], "shop", "the instance answers the restored panel");
+    let (status, open) = owner.call("POST", &format!("/panel/instances/{id}/open"), json!({})).await;
+    assert_eq!(status, 200, "{open}");
+    assert_eq!(browser().get(open["url"].as_str().unwrap()).send().await.unwrap().status(), 303);
+    assert_eq!(owner.call("POST", &format!("/panel/instances/{id}/stop"), json!({})).await.0, 204);
+    wait(&format!("{}/health", made["url"].as_str().unwrap()), false).await;
+    owner.idle(id).await;
+    assert_eq!(owner.call("POST", &format!("/panel/instances/{id}/start"), json!({})).await.0, 204);
+    assert_eq!(owner.idle(id).await["state"]["name"], "shop", "and its data is where it was");
+}
+
+#[tokio::test]
+async fn a_panel_makes_and_runs_instances() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut p = Place::new();
+    p.fake_docker().await;
+    p.program = env!("CARGO_BIN_EXE_velesdb-panel");
+    let url = p.serve(&["serve"], "panel").await;
+    let owner = Owner::sign_in(url).await;
+    let http = browser();
+    let call = async |method: &str, path: &str, body: Value| owner.call(method, path, body).await;
+    let idle = async |id: &str| owner.idle(id).await;
     let new = json!({ "name": "shop", "host": "docker", "database": "sqlite", "settings": { "name": "My $hop", "sign_up": false } });
     let (status, made) = call("POST", "/panel/instances", new.clone()).await;
     assert_eq!(status, 200, "{made}");

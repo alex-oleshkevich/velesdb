@@ -174,7 +174,8 @@ pub async fn create(app: &App, store: &dyn BlobStore) -> Result<String> {
         }
     }
     rows.insert(HISTORY.into(), n);
-    let state = "select key, value from _state where key like 'secret %' or key in ('panel', 'postgres')";
+    let state =
+        "select key, value from _state where key like 'secret %' or key in ('panel', 'postgres', 'postgres_vectors')";
     let state = tx.query(state, &[]).await?.into_iter().map(|r| (r[0].text(), r[1].text())).collect();
     drop(tx);
     w.flush().await?;

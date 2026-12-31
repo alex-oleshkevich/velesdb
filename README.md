@@ -28,7 +28,9 @@ velesdb-panel serve --hosts docker,prod \
   --instances 'https://{name}.apps.example.com'           ещё и кластер Uncloud из `uc ctx ls`
 ```
 
-В самом кластере Uncloud панель запускает [deploy/panel.yaml](deploy/panel.yaml), её образ: `ghcr.io/alex-oleshkevich/velesdb-panel`. Нужны `docker` или `uc` в `PATH` и образ сервера: `ghcr.io/alex-oleshkevich/velesdb`, свой собирает `just image`. Файлы лежат в `panel/instances/<имя>/compose.yaml`. Их можно править: Restart применит изменения. Бэкап панели берёт их с собой, зашифрованными вместе со всем остальным, а `velesdb backup restore` кладёт на место и не заменяет уже лежащие `compose.yaml`.
+В самом кластере Uncloud панель запускает [deploy/panel.yaml](deploy/panel.yaml), её образ: `ghcr.io/alex-oleshkevich/velesdb-panel`. Нужны `docker` или `uc` в `PATH` и образ сервера: `ghcr.io/alex-oleshkevich/velesdb`, свой собирает `just image`. Файлы лежат в `panel/instances/<имя>/compose.yaml`. Их можно править: Restart применит изменения. Бэкап панели берёт их с собой, зашифрованными вместе со всем остальным, а восстановление кладёт на место и не заменяет уже лежащие `compose.yaml`.
+
+Бэкапы панель хранит в своей папке, `panel/backups`: копируйте их в другое место и сохраните ключ восстановления со страницы Backups. Потерянную панель поднимает в новую папку `velesdb-panel restore <имя бэкапа> --from <папка с бэкапами> --data panel`, ключ из stdin. Инстансы всё это время работают, и новая панель управляет ими.
 
 Свой сервер Postgres добавляют один раз кнопкой Postgres server в списке инстансов: дальше панель сама заводит на нём базу и роль для каждого нового инстанса.
 

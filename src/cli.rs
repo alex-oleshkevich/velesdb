@@ -317,6 +317,19 @@ enum PanelOnly {
         #[command(flatten)]
         s: Run,
     },
+    /// Restore the panel from a backup into a new data folder. Reads the recovery key from stdin
+    Restore {
+        name: String,
+        /// Folder with backups
+        #[arg(long)]
+        from: PathBuf,
+        /// Postgres address or a SQLite file, empty
+        #[arg(long, env = "VELESDB_DATABASE")]
+        db: Option<String>,
+        /// New folder of the panel
+        #[arg(long, env = "VELESDB_DATA", default_value = "panel")]
+        data: PathBuf,
+    },
 }
 
 /// The files or the schema differ.
@@ -338,6 +351,9 @@ pub async fn panel_main() -> ExitCode {
             serve(s, Some(crate::panel::Setup { address: instances, hosts, image })).await
         }
         PanelOnly::Owner { email, s } => owner(&email, &s, false).await.map(|id| println!("{id}")),
+        PanelOnly::Restore { name, from, db, data } => {
+            backups(BackupCmd::Restore { name, from, db, data }, &Output { json: false }, false).await
+        }
     };
     finish(done)
 }
