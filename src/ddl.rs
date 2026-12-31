@@ -569,7 +569,8 @@ create index if not exists _files_sha on _files (sha256);
 create index if not exists _files_owner on _files (owner);
 create index if not exists _files_record on _files (table_name, record_id);
 create table if not exists _uploads (
-  id text primary key, creator text not null, name text not null, length bigint not null, created_at bigint not null);
+  id text primary key, creator text not null, meta text not null, length bigint not null,
+  done bigint not null default 0, created_at bigint not null);
 create table if not exists _inbox (
   id KEY, channel text not null, recipient text not null, subject text not null, body text not null, html text not null,
   template text, status text not null, error text, tries bigint not null default 0, at bigint not null, sent_at bigint);

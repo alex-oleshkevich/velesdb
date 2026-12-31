@@ -427,12 +427,12 @@ fn finish(app: &App, mut res: Response, origin: Option<HeaderValue>) -> Response
             header::ACCESS_CONTROL_ALLOW_HEADERS,
             HeaderValue::from_static(
                 "authorization, content-type, if-match, idempotency-key, last-event-id, \
-                 tus-resumable, upload-length, upload-metadata, upload-offset",
+                 tus-resumable, upload-length, upload-metadata, upload-offset, x-http-method-override",
             ),
         );
         h.insert(
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            HeaderValue::from_static("location, tus-resumable, upload-length, upload-offset"),
+            HeaderValue::from_static("location, tus-resumable, upload-length, upload-metadata, upload-offset"),
         );
         h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
     }

@@ -855,6 +855,10 @@ both!(uploads_go_on_after_a_break, s, {
     let r = s.http.get(url).bearer_auth(&a).send().await.unwrap();
     assert_eq!(r.headers()["content-type"], "image/jpeg");
     assert!(!r.bytes().await.unwrap().windows(6).any(|w| w == b"SECRET"));
+    let (_, h) = tus(&s, "HEAD", &at, &a, &[], vec![]).await;
+    let announced: reqwest::header::HeaderValue = jpeg.len().into();
+    assert_eq!((&h["upload-length"], &h["upload-offset"]), (&announced, &announced), "not the size without EXIF");
+    assert_eq!(h["upload-metadata"], "filename YmlnLmJpbg==");
 
     let at = begin(&s, &a, 0).await;
     assert_eq!(s.send("GET", &at.replace("/tus", "").replace(&s.url, ""), As::Token(&a), None).await.0, 200);
@@ -864,10 +868,52 @@ both!(uploads_go_on_after_a_break, s, {
 
     let k = s.ok("POST", "/admin/keys", As::Admin, Some(json!({ "name": "k", "can": ["files:write"] }))).await;
     let key = k["key"].as_str().unwrap();
+    let k = s.ok("POST", "/admin/keys", As::Admin, Some(json!({ "name": "l", "can": ["files:write"] }))).await;
+    let other = k["key"].as_str().unwrap();
     let at = begin(&s, key, 3).await;
     assert_eq!(tus(&s, "HEAD", &at, &a, &[], vec![]).await.0, 404);
     assert_eq!(tus(&s, "PATCH", &at, key, &[("upload-offset", "0")], b"abc".to_vec()).await.0, 204);
     assert_eq!(offset(&s, &at, key).await, 3);
+    assert_eq!(tus(&s, "HEAD", &at, other, &[], vec![]).await.0, 404, "a finished upload of another key");
+
+    let over = |m: &'static str| [("x-http-method-override", m), ("upload-offset", "0")];
+    let at = begin(&s, &a, 3).await;
+    let r = s
+        .http
+        .post(&at)
+        .bearer_auth(&a)
+        .header("tus-resumable", "1.0.0")
+        .header("content-type", "application/offset+octet-stream");
+    let r = r.header("x-http-method-override", "PATCH").header("upload-offset", "0").body("abc").send().await.unwrap();
+    assert_eq!(r.status(), 204);
+    assert_eq!(tus(&s, "DELETE", &at, &a, &[], vec![]).await.0, 409, "it is a file now");
+    s.ok("DELETE", &at.replace("/tus", "").replace(&s.url, ""), As::Token(&a), None).await;
+    assert_eq!(tus(&s, "HEAD", &at, &a, &[], vec![]).await.0, 404, "the file is deleted");
+    let at = begin(&s, &a, 3).await;
+    assert_eq!(tus(&s, "POST", &at, &a, &over("DELETE"), vec![]).await.0, 204);
+    assert_eq!(tus(&s, "HEAD", &at, &a, &[], vec![]).await.0, 404);
+});
+
+both!(an_upload_is_complete_only_with_its_file, s, {
+    let (_, a) = s.person("anna", "user", "red").await;
+    let set = |v: Value| s.ok("PATCH", "/admin/settings", As::Admin, Some(v));
+    let body = vec![7; 2 * 1024 * 1024];
+    let at = begin(&s, &a, body.len()).await;
+    let file = at.replace("/tus", "").replace(&s.url, "");
+    set(json!({ "file_limit_mb": 1 })).await;
+    assert_eq!(tus(&s, "PATCH", &at, &a, &[("upload-offset", "0")], body.clone()).await.0, 413);
+    assert_eq!(tus(&s, "HEAD", &at, &a, &[], vec![]).await.0, 413, "all bytes came, but there is no file");
+    assert_eq!(s.send("GET", &file, As::Token(&a), None).await.0, 404);
+    set(json!({ "file_limit_mb": 50, "read_only": true })).await;
+    assert_eq!(tus(&s, "HEAD", &at, &a, &[], vec![]).await.0, 503);
+    set(json!({ "read_only": false, "file_quota_mb": 3 })).await;
+    let ask = || tus(&s, "HEAD", &at, &a, &[], vec![]);
+    let all = tokio::join!(ask(), ask(), ask(), ask());
+    for r in [all.0, all.1, all.2, all.3] {
+        assert_eq!(r.0, 200, "the file is made once and counted once");
+    }
+    assert_eq!(s.count("select count(*) from _files").await, 1);
+    assert_eq!(s.send("GET", &file, As::Token(&a), None).await.0, 200);
 });
 
 both!(unfinished_uploads_are_limited_and_forgotten, s, {

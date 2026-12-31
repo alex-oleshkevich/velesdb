@@ -6,7 +6,7 @@ use crate::http::{Caller, St};
 use crate::value::now_ms;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path, Request};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -22,7 +22,7 @@ const VERSION: &str = "1.0.0";
 pub fn router() -> Router<Arc<App>> {
     Router::new()
         .route("/files/tus", post(create))
-        .route("/files/tus/{id}", head(progress).patch(append).delete(cancel))
+        .route("/files/tus/{id}", head(progress).patch(append).delete(cancel).post(overridden))
         .route_layer(middleware::from_fn(versioned))
 }
 
@@ -54,6 +54,7 @@ async fn versioned(req: Request, next: Next) -> Response {
 }
 
 /// Who may go on with an upload: the person or the key that began it.
+#[derive(Clone)]
 struct By {
     creator: String,
     owner: Option<String>,
@@ -74,23 +75,22 @@ fn folder(app: &App) -> PathBuf {
 }
 
 struct Upload {
-    name: String,
+    meta: String,
     length: u64,
+    /// Its file is made. The row stays for a day to tell so to who missed the answer.
+    done: bool,
 }
 
-async fn find(app: &App, id: &str, by: &By) -> Result<Option<Upload>> {
-    let sql = "select name, length from _uploads where id = $1 and creator = $2";
+async fn find(app: &App, id: &str, by: &By) -> Result<Upload> {
+    let sql = "select meta, length, done from _uploads where id = $1 and creator = $2";
     let rows = app.db.admin_read(sql, &[id.into(), by.creator.as_str().into()]).await?;
-    Ok(rows.first().map(|r| Upload { name: r[0].text(), length: r[1].int() as u64 }))
+    let r = rows.first().ok_or_else(Error::not_found)?;
+    Ok(Upload { meta: r[0].text(), length: r[1].int() as u64, done: r[2].int() != 0 })
 }
 
-/// The size of the file a finished upload became. Its answer may have been lost on the way.
-async fn finished(app: &App, id: &str, by: &By) -> Result<u64> {
-    let f = crate::files::find(app, id).await?;
-    if f.dropped || f.owner != by.owner {
-        return Err(Error::not_found());
-    }
-    Ok(f.size as u64)
+/// One at a time makes the file of an upload or cancels it.
+async fn turn<'a>(app: &'a App, id: &str) -> tokio::sync::MutexGuard<'a, ()> {
+    app.finishing[id.bytes().map(usize::from).sum::<usize>() % app.finishing.len()].lock().await
 }
 
 async fn received(app: &App, id: &str) -> u64 {
@@ -103,22 +103,24 @@ fn number(h: &HeaderMap, name: &str) -> Result<u64> {
 }
 
 /// `filename <base64>` among the pairs of `upload-metadata`.
-fn filename(h: &HeaderMap) -> String {
-    let pairs = h.get("upload-metadata").and_then(|v| v.to_str().ok()).unwrap_or_default();
-    let named = pairs.split(',').find_map(|p| p.trim().strip_prefix("filename "));
+fn filename(meta: &str) -> String {
+    let named = meta.split(',').find_map(|p| p.trim().strip_prefix("filename "));
     let bytes = named.and_then(|v| base64::engine::general_purpose::STANDARD.decode(v).ok());
     bytes.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
 }
 
-async fn create(axum::extract::State(app): St, c: Caller, h: HeaderMap) -> Result<Response> {
+async fn create(State(app): St, c: Caller, h: HeaderMap) -> Result<Response> {
     let by = by(&c)?;
     let length = number(&h, "upload-length")?;
     let limit = app.settings().file_limit_mb;
     if length > limit * 1024 * 1024 {
         return Err(Error::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", format!("a file is at most {limit} MB")));
     }
+    let meta = h.get("upload-metadata").and_then(|v| v.to_str().ok()).unwrap_or_default();
+    if meta.len() > 4096 {
+        return Err(Error::bad("upload-metadata is at most 4096 bytes"));
+    }
     let id = uuid::Uuid::now_v7().to_string();
-    let name: String = filename(&h).chars().take(200).collect();
     {
         let _turn = app.quota.lock().await;
         if let Some(me) = by.owner.as_deref().filter(|_| by.limited) {
@@ -126,8 +128,8 @@ async fn create(axum::extract::State(app): St, c: Caller, h: HeaderMap) -> Resul
         }
         app.db
             .admin(
-                "insert into _uploads (id, creator, name, length, created_at) values ($1, $2, $3, $4, $5)",
-                &[id.as_str().into(), by.creator.as_str().into(), name.into(), (length as i64).into(), now_ms().into()],
+                "insert into _uploads (id, creator, meta, length, created_at) values ($1, $2, $3, $4, $5)",
+                &[id.as_str().into(), by.creator.as_str().into(), meta.into(), (length as i64).into(), now_ms().into()],
             )
             .await?;
     }
@@ -141,41 +143,64 @@ async fn create(axum::extract::State(app): St, c: Caller, h: HeaderMap) -> Resul
     Ok((StatusCode::CREATED, [(header::LOCATION, at)]).into_response())
 }
 
-async fn progress(axum::extract::State(app): St, c: Caller, Path(id): Path<String>) -> Result<Response> {
+async fn progress(State(app): St, c: Caller, Path(id): Path<String>) -> Result<Response> {
     let by = by(&c)?;
-    let (offset, length) = match find(&app, &id, &by).await? {
-        Some(u) => (received(&app, &id).await, u.length),
-        None => {
-            let size = finished(&app, &id, &by).await?;
-            (size, size)
+    let u = find(&app, &id, &by).await?;
+    let offset = if u.done {
+        if crate::files::find(&app, &id).await?.dropped {
+            return Err(Error::not_found());
         }
+        u.length
+    } else {
+        let offset = received(&app, &id).await;
+        // All bytes are here but the file is not: it was interrupted or refused. Never say complete without one.
+        if offset >= u.length {
+            if app.settings().read_only {
+                return Err(Error::new(StatusCode::SERVICE_UNAVAILABLE, "read_only", "only reading works now"));
+            }
+            finish(&app, &id, &by).await?;
+        }
+        offset
     };
     let mut res = StatusCode::OK.into_response();
     set(&mut res, "upload-offset", offset);
-    set(&mut res, "upload-length", length);
+    set(&mut res, "upload-length", u.length);
+    if !u.meta.is_empty() {
+        set(&mut res, "upload-metadata", u.meta);
+    }
     Ok(res)
 }
 
-async fn append(
-    axum::extract::State(app): St,
-    c: Caller,
-    Path(id): Path<String>,
-    h: HeaderMap,
-    body: Body,
-) -> Result<Response> {
+async fn append(State(app): St, c: Caller, Path(id): Path<String>, h: HeaderMap, body: Body) -> Result<Response> {
     let by = by(&c)?;
     if h.get(header::CONTENT_TYPE).is_none_or(|v| v != "application/offset+octet-stream") {
         let problem = "send application/offset+octet-stream";
         return Err(Error::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "type", problem));
     }
     let offset = number(&h, "upload-offset")?;
-    let Some(u) = find(&app, &id, &by).await? else {
-        finished(&app, &id, &by).await?;
-        return Err(Error::conflict("complete", "this upload is complete"));
+    let u = find(&app, &id, &by).await?;
+    let at = if u.done {
+        if offset != u.length {
+            return Err(Error::conflict("complete", "this upload is complete"));
+        }
+        u.length
+    } else {
+        let at = write(&app, &id, offset, u.length, body).await?;
+        if at == u.length {
+            finish(&app, &id, &by).await?;
+        }
+        at
     };
+    let mut res = StatusCode::NO_CONTENT.into_response();
+    set(&mut res, "upload-offset", at);
+    Ok(res)
+}
+
+/// Puts the body after the `offset` bytes that are there, and gives how many there are then.
+async fn write(app: &App, id: &str, offset: u64, length: u64, body: Body) -> Result<u64> {
     // Written at its place, not appended: a request that outlived its connection writes the same bytes again.
     let mut file =
-        tokio::fs::OpenOptions::new().write(true).open(folder(&app).join(&id)).await.map_err(Error::internal)?;
+        tokio::fs::OpenOptions::new().write(true).open(folder(app).join(id)).await.map_err(Error::internal)?;
     if offset != file.metadata().await.map_err(Error::internal)?.len() {
         return Err(Error::conflict("offset", "ask for the offset with HEAD and go on from there"));
     }
@@ -185,7 +210,7 @@ async fn append(
     let mut broke = None;
     while let Some(part) = parts.next().await {
         let part = match part {
-            Ok(p) if at + p.len() as u64 <= u.length => p,
+            Ok(p) if at + p.len() as u64 <= length => p,
             Ok(_) => {
                 broke = Some(Error::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "more than upload-length"));
                 break;
@@ -206,38 +231,55 @@ async fn append(
         }
         return Err(e);
     }
-    if at == u.length {
-        finish(&app, &id, &by).await?;
-    }
-    let mut res = StatusCode::NO_CONTENT.into_response();
-    set(&mut res, "upload-offset", at);
-    Ok(res)
+    Ok(at)
 }
 
 /// Turns a whole upload into a file with the same id. After a refusal it stays, to be tried or cancelled.
-async fn finish(app: &App, id: &str, by: &By) -> Result<()> {
-    let Some(u) = find(app, id, by).await? else { return Ok(()) };
-    let path = folder(app).join(id);
-    let body = tokio::fs::read(&path).await.map_err(Error::internal)?;
-    let mut form = crate::files::Form::new(app)?;
-    form.add(app, &u.name, body).await?;
-    form.save(app, by.owner.as_deref(), by.limited, Some(id)).await?;
-    // The sweep takes what stays behind.
-    let _ = tokio::fs::remove_file(path).await;
-    Ok(())
+/// In its own task: a connection that closes must not stop it halfway.
+async fn finish(app: &Arc<App>, id: &str, by: &By) -> Result<()> {
+    let (app, id, by) = (app.clone(), id.to_string(), by.clone());
+    tokio::spawn(async move {
+        let _one = turn(&app, &id).await;
+        let u = find(&app, &id, &by).await?;
+        if u.done {
+            return Ok(());
+        }
+        let path = folder(&app).join(&id);
+        let body = tokio::fs::read(&path).await.map_err(Error::internal)?;
+        let mut form = crate::files::Form::new(&app)?;
+        form.add(&app, &filename(&u.meta), body).await?;
+        if form.save(&app, by.owner.as_deref(), by.limited, Some(&id)).await?.is_empty() {
+            return Err(Error::not_found());
+        }
+        // The sweep takes what stays behind.
+        let _ = tokio::fs::remove_file(path).await;
+        Ok(())
+    })
+    .await
+    .map_err(Error::internal)?
 }
 
-async fn cancel(axum::extract::State(app): St, c: Caller, Path(id): Path<String>) -> Result<StatusCode> {
+async fn cancel(State(app): St, c: Caller, Path(id): Path<String>) -> Result<StatusCode> {
     let by = by(&c)?;
-    let sql = "delete from _uploads where id = $1 and creator = $2 returning id";
-    if app.db.admin(sql, &[id.as_str().into(), by.creator.as_str().into()]).await?.is_empty() {
-        return Err(Error::not_found());
+    let _one = turn(&app, &id).await;
+    if find(&app, &id, &by).await?.done {
+        return Err(Error::conflict("complete", "this upload is a file now, delete it at /files/{id}"));
     }
+    app.db.admin("delete from _uploads where id = $1", &[id.as_str().into()]).await?;
     let _ = tokio::fs::remove_file(folder(&app).join(&id)).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Forgets uploads a day old, and every part without an upload.
+/// For clients that cannot send `PATCH` or `DELETE`, as the protocol asks.
+async fn overridden(app: St, c: Caller, id: Path<String>, h: HeaderMap, body: Body) -> Result<Response> {
+    match h.get("x-http-method-override").and_then(|v| v.to_str().ok()) {
+        Some("PATCH") => append(app, c, id, h, body).await,
+        Some("DELETE") => Ok(cancel(app, c, id).await?.into_response()),
+        _ => Err(Error::new(StatusCode::METHOD_NOT_ALLOWED, "method", "send PATCH or DELETE")),
+    }
+}
+
+/// Forgets uploads a day old, and every part that no unfinished upload has.
 pub async fn sweep(app: &App) -> Result<()> {
     let old = now_ms() - 86_400_000;
     app.db.admin("delete from _uploads where created_at < $1", &[old.into()]).await?;
@@ -247,11 +289,15 @@ pub async fn sweep(app: &App) -> Result<()> {
     while let Some(e) = entries.next_entry().await.map_err(Error::internal)? {
         parts.push(e);
     }
-    let rows = app.db.admin_read("select id from _uploads", &[]).await?;
+    let rows = app.db.admin_read("select id from _uploads where done = 0", &[]).await?;
     let kept: std::collections::HashSet<String> = rows.iter().map(|r| r[0].text()).collect();
     for e in parts {
         if !e.file_name().to_str().is_some_and(|n| kept.contains(n)) {
-            tokio::fs::remove_file(e.path()).await.map_err(Error::internal)?;
+            // A part that is finished or cancelled right now is gone already.
+            match tokio::fs::remove_file(e.path()).await {
+                Err(x) if x.kind() != std::io::ErrorKind::NotFound => return Err(Error::internal(x)),
+                _ => {}
+            }
         }
     }
     Ok(())

@@ -187,11 +187,12 @@ impl Form {
         }
         // One transaction, so a form never stays in part.
         let mut tx = app.db.write(Who::Admin).await?;
-        if let Some(id) = upload
-            && tx.query("delete from _uploads where id = $1 returning id", &[id.into()]).await?.is_empty()
-        {
-            // Another request finished or cancelled it.
-            return Ok(vec![]);
+        if let Some(id) = upload {
+            let sql = "update _uploads set done = 1 where id = $1 and done = 0 returning id";
+            if tx.query(sql, &[id.into()]).await?.is_empty() {
+                // It went with its person or with its day.
+                return Ok(vec![]);
+            }
         }
         let mut saved = Vec::new();
         for f in self.files {
@@ -226,7 +227,7 @@ pub async fn fits(app: &App, me: &str, size: u64, except: Option<&str>) -> Resul
         return Ok(());
     }
     let sql = "select cast(coalesce((select sum(size) from _files where owner = $1 and created_at > 0), 0)
-               + coalesce((select sum(length) from _uploads where creator = $1 and id <> $2), 0) as bigint)";
+               + coalesce((select sum(length) from _uploads where creator = $1 and id <> $2 and done = 0), 0) as bigint)";
     let used = app.db.admin_read(sql, &[me.into(), except.unwrap_or_default().into()]).await?[0][0].int() as u64;
     if used + size > most * 1024 * 1024 {
         let problem = format!("your files are at most {most} MB together, delete some first");

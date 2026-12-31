@@ -36,7 +36,7 @@ The rights of the studio team need the header `x-velesdb-admin: 1`. Without it a
 | `POST /files/tus` | TUS 1.0.0, with creation and termination: an upload that goes on after a broken connection. Any TUS client works, such as `tus-js-client` with the header `Authorization`. `upload-metadata` may name `filename`; `upload-length` is required |
 | `HEAD`, `PATCH`, `DELETE /files/tus/{id}` | how much arrived, send from there, cancel. Only the person or the key that began it |
 
-A finished upload is an ordinary file with the `{id}` of its address. The limit per file and `file_quota_mb` are the same, and an unfinished upload holds its `upload-length` of the quota. It is removed after a day.
+A finished upload is an ordinary file with the `{id}` of its address, and `HEAD` says so for a day. The limit per file and `file_quota_mb` are the same, and an unfinished upload holds its `upload-length` of the quota. It is removed after a day.
 
 A row holds files by their ids in a `files` field: `{"photo":["…"]}`. A person gives a row only files they uploaded. Whoever reads that field reads the file; before that only its owner. A file that no row holds is removed a day after its upload, or later.
 
