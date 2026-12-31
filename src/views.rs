@@ -1,14 +1,14 @@
 //! The SQL of a view. It is checked, and every table it names is pointed at what the reader may see.
 use crate::schema::{Field, Kind, Schema};
-use crate::sql::{Dialect, columns};
+use crate::sql::Dialect;
 use sqlparser::ast::{
-    BinaryOperator, DataType, Expr, Ident, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, Select,
-    SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, VisitMut, VisitorMut,
+    BinaryOperator, DataType, Expr, Ident, ObjectName, ObjectNamePart, Query, Select, SetExpr, Statement, TableAlias,
+    TableFactor, VisitMut, VisitorMut,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 /// The name a table gets inside a view: a query with the rows and fields of the caller.
@@ -61,6 +61,38 @@ const TYPES: [&str; 14] = [
     "double precision",
 ];
 
+/// Postgres reads `row.name` as `name(row)` when the row has no such column. These are all its plain
+/// functions that take a row, so none of them may follow a dot, however the row got its name.
+pub const ROW_FUNCTIONS: [&str; 27] = [
+    "any_out",
+    "anycompatible_out",
+    "anycompatiblenonarray_out",
+    "anyelement_out",
+    "anynonarray_out",
+    "concat",
+    "hash_record",
+    "json_build_array",
+    "json_build_object",
+    "jsonb_build_array",
+    "jsonb_build_object",
+    "num_nonnulls",
+    "num_nulls",
+    "pg_collation_for",
+    "pg_column_compression",
+    "pg_column_size",
+    "pg_column_toast_chunk_id",
+    "pg_restore_attribute_stats",
+    "pg_restore_relation_stats",
+    "pg_typeof",
+    "quote_literal",
+    "quote_nullable",
+    "record_out",
+    "record_send",
+    "row_to_json",
+    "to_json",
+    "to_jsonb",
+];
+
 /// Words that Postgres answers about the session even without brackets.
 const SESSION: [&str; 7] =
     ["current_catalog", "current_role", "current_schema", "current_user", "session_user", "system_user", "user"];
@@ -74,32 +106,33 @@ pub struct Parsed {
 
 pub fn parse(s: &Schema, src: &str, d: Dialect) -> Result<Parsed, String> {
     let dialect = PostgreSqlDialect {};
+    let mut dot = false;
     for t in Tokenizer::new(&dialect, src).tokenize().map_err(|e| e.to_string())? {
         plain(&t)?;
+        if let (true, Token::Word(w)) = (dot, &t) {
+            let name = if w.quote_style.is_none() { w.value.to_ascii_lowercase() } else { w.value.clone() };
+            if ROW_FUNCTIONS.contains(&name.as_str()) {
+                return Err(format!("{name} after a dot is a function of Postgres, name the column otherwise"));
+            }
+        }
+        if !matches!(t, Token::Whitespace(_)) {
+            dot = t == Token::Period;
+        }
     }
     let mut list = Parser::parse_sql(&dialect, src).map_err(|e| e.to_string())?;
     let [statement @ Statement::Query(_)] = list.as_mut_slice() else {
         return Err("write one select".into());
     };
-    let mut rewrite =
-        Rewrite { schema: s, dialect: d, tables: BTreeSet::new(), asked: BTreeSet::new(), named: BTreeMap::new() };
+    let mut rewrite = Rewrite { schema: s, dialect: d, tables: BTreeSet::new() };
     if let ControlFlow::Break(why) = statement.visit(&mut rewrite) {
         return Err(why);
-    }
-    // Postgres reads `row.name` as a call of the function `name` when the row has no such column.
-    if let Some((row, n)) = rewrite.asked.iter().find(|(row, n)| !rewrite.named.get(row).is_some_and(|c| c.contains(n)))
-    {
-        return Err(format!(
-            "{row}.{n} is not a column of {row}: list it with `as` in the subquery, and do not give one name to two things"
-        ));
     }
     Ok(Parsed { sql: statement.to_string(), tables: rewrite.tables })
 }
 
 /// Only what every database and the parser read the same way.
 fn plain(t: &Token) -> Result<(), String> {
-    // Postgres cuts a longer name, and two names would then be one to it and two here.
-    let name = |w: &str| (1..=63).contains(&w.len()) && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let name = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     match t {
         Token::Word(w) if !matches!(w.quote_style, None | Some('"')) || !name(&w.value) => {
             Err(format!("{} is not a name of letters, digits and _", w.value))
@@ -149,55 +182,10 @@ fn body_ok(e: &SetExpr) -> bool {
     }
 }
 
-/// `join ... using (a) as x` names rows outside of `from`, where their columns are not looked for.
-fn joins(t: &TableWithJoins) -> ControlFlow<String> {
-    use JoinOperator::{CrossJoin, FullOuter, Inner, Join, Left, LeftOuter, Right, RightOuter};
-    let plain = t.joins.iter().all(|j| {
-        matches!(&j.join_operator,
-            Join(c) | Inner(c) | Left(c) | LeftOuter(c) | Right(c) | RightOuter(c) | FullOuter(c) | CrossJoin(c)
-            if !matches!(c, JoinConstraint::UsingAlias(..)))
-    });
-    if plain { ControlFlow::Continue(()) } else { stop("a view joins with `on`, `using` without `as`, or `natural`") }
-}
-
 struct Rewrite<'a> {
     schema: &'a Schema,
     dialect: Dialect,
     tables: BTreeSet<String>,
-    /// Every `row.column` of the view.
-    asked: BTreeSet<(String, String)>,
-    /// The columns of everything in `from`, by its name. A name used twice has only the columns of both.
-    named: BTreeMap<String, BTreeSet<String>>,
-}
-
-impl Rewrite<'_> {
-    fn name(&mut self, row: String, columns: BTreeSet<String>) {
-        self.named.entry(row).and_modify(|c| c.retain(|n| columns.contains(n))).or_insert(columns);
-    }
-}
-
-/// The columns an alias names itself: `as q(a, b)`.
-fn listed(a: &TableAlias) -> BTreeSet<String> {
-    a.columns.iter().map(|c| name_of(&c.name)).collect()
-}
-
-/// The columns a subquery is known to give. `*` adds none.
-fn outputs(e: &SetExpr) -> BTreeSet<String> {
-    match e {
-        SetExpr::Select(s) => s
-            .projection
-            .iter()
-            .filter_map(|item| match item {
-                SelectItem::ExprWithAlias { alias, .. } => Some(name_of(alias)),
-                SelectItem::UnnamedExpr(Expr::Identifier(i)) => Some(name_of(i)),
-                SelectItem::UnnamedExpr(Expr::CompoundIdentifier(p)) => p.last().map(name_of),
-                _ => None,
-            })
-            .collect(),
-        SetExpr::Query(q) => outputs(&q.body),
-        SetExpr::SetOperation { left, .. } => outputs(left),
-        _ => BTreeSet::new(),
-    }
 }
 
 /// Postgres turns a name without quotes into small letters.
@@ -233,7 +221,7 @@ impl VisitorMut for Rewrite<'_> {
         if s.into.is_some() || !s.lateral_views.is_empty() || !s.connect_by.is_empty() {
             return stop("a view is a select that only reads");
         }
-        s.from.iter().try_for_each(joins)
+        ControlFlow::Continue(())
     }
 
     fn pre_visit_table_factor(&mut self, f: &mut TableFactor) -> ControlFlow<String> {
@@ -260,33 +248,19 @@ impl VisitorMut for Rewrite<'_> {
                     return stop(format!("no table {written}"));
                 };
                 *name = ObjectName::from(vec![Ident::with_quote('"', format!("{SHADOW}{table}"))]);
-                let alias = alias.get_or_insert_with(|| TableAlias {
-                    explicit: true,
-                    name: Ident::with_quote('"', table.clone()),
-                    columns: Vec::new(),
-                    at: None,
-                });
-                let mut own = listed(alias);
-                if own.is_empty() {
-                    let fields = self.schema.tables[&table].all_fields();
-                    own = fields.flat_map(|(n, f)| columns(&n, &f)).collect();
+                if alias.is_none() {
+                    *alias = Some(TableAlias {
+                        explicit: true,
+                        name: Ident::with_quote('"', table.clone()),
+                        columns: Vec::new(),
+                        at: None,
+                    });
                 }
-                self.name(name_of(&alias.name), own);
                 self.tables.insert(table);
                 ControlFlow::Continue(())
             }
-            TableFactor::Derived { lateral: false, sample: None, alias, subquery } => {
-                if let Some(a) = alias {
-                    let own = if a.columns.is_empty() { outputs(&subquery.body) } else { listed(a) };
-                    self.name(name_of(&a.name), own);
-                }
+            TableFactor::Derived { lateral: false, sample: None, .. } | TableFactor::NestedJoin { .. } => {
                 ControlFlow::Continue(())
-            }
-            TableFactor::NestedJoin { alias, table_with_joins } => {
-                if let Some(a) = alias {
-                    self.name(name_of(&a.name), BTreeSet::new());
-                }
-                joins(table_with_joins)
             }
             other => stop(format!("{other} is not a table of the schema")),
         }
@@ -313,10 +287,8 @@ impl VisitorMut for Rewrite<'_> {
                     i.quote_style = Some('`');
                 }
             }
-            Expr::CompoundIdentifier(p) => match p.as_slice() {
-                [row, column] => drop(self.asked.insert((name_of(row), name_of(column)))),
-                _ => return stop("write a column as table.column"),
-            },
+            Expr::CompoundIdentifier(p) if p.len() != 2 => return stop("write a column as table.column"),
+            Expr::CompoundIdentifier(_) => {}
             Expr::Function(f) => {
                 let known = single(&f.name).is_some_and(|i| {
                     i.quote_style.is_none() && FUNCTIONS.contains(&i.value.to_ascii_lowercase().as_str())
@@ -495,22 +467,21 @@ mod tests {
             "select regclass '_accounts'",
             "select system_user",
             "select current_schema",
-            "select v.to_json from visits v",
-            "select v.pg_typeof from visits v",
             "select (v).title from visits v",
             "select 1 operator(pg_catalog.+) 1",
-            // A name given somewhere else does not make it a column here.
+            // Postgres would call these on the row, under any name the row has.
+            "select v.to_json from visits v",
+            "select v.pg_typeof from visits v",
+            "select v . /* a note */ \"to_json\" from visits v",
             "select v.to_json, 1 as to_json from visits v",
-            "select v.pg_typeof from visits v, (select 1) q(pg_typeof)",
-            "select v.n from visits v where exists (select 1 from (select 1 as n) v)",
-            "select q.title from (select * from visits) q",
+            "select x.to_json from visits join visits w using (id) as x where exists (select 1 from (select 1 as to_json) x)",
+            "select global.to_json from (select 1 as a) global join users u on true",
+            "select qualify.to_json from users u, (select 1 as a) qualify (b)",
             "select cast(price as date) from visits",
             "select cast(title as uuid) from visits",
             "select cast(title as json) from visits",
             "select cast(title as boolean) from visits",
             "select date '2026-01-01'",
-            "select 1 as aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "select x.to_json from visits join visits w using (id) as x where exists (select 1 from (select 1 as to_json) x)",
             "select x.to_json from (visits join visits w using (id) as x) where exists (select 1 from (select 1 as to_json) x)",
         ] {
             let r = parse(&s, sql, Dialect::Postgres);

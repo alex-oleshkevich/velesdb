@@ -5277,3 +5277,18 @@ both!(views_come_with_migrations_and_change_sets, s, {
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
     assert_eq!(s.get("open", &[], As::Admin).await.0, 404);
 });
+
+#[tokio::test(flavor = "multi_thread")]
+async fn views_know_every_function_of_postgres_that_takes_a_row() {
+    let Ok(url) = std::env::var("VELESDB_TEST_PG") else { return eprintln!("skipped: VELESDB_TEST_PG is not set") };
+    let (c, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let sql = "select distinct proname::text from pg_proc where pronamespace = 'pg_catalog'::regnamespace
+        and prokind = 'f' and pronargs >= 1 and pronargs - pronargdefaults <= 1 and (provariadic = '\"any\"'::regtype
+        or proargtypes[0] = any(array['record', 'anyelement', '\"any\"', 'anynonarray', 'anycompatible',
+        'anycompatiblenonarray']::regtype[]))";
+    let found: Vec<String> = c.query(sql, &[]).await.unwrap().iter().map(|r| r.get(0)).collect();
+    assert!(found.len() > 10, "{found:?}");
+    let unknown: Vec<&String> = found.iter().filter(|n| !crate::views::ROW_FUNCTIONS.contains(&n.as_str())).collect();
+    assert!(unknown.is_empty(), "{unknown:?}");
+}
