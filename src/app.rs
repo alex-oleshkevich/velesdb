@@ -120,6 +120,9 @@ pub struct App {
     pub finishing: [tokio::sync::Mutex<()>; 16],
     /// A backup in the making and the removal of unused backup files keep out of each other's way.
     pub backing: tokio::sync::Mutex<()>,
+    /// One count of the size at a time, and what the last one found.
+    pub sizing: tokio::sync::Mutex<()>,
+    pub size: Mutex<Option<i64>>,
     pub job_ready: Notify,
     pub written: Notify,
     /// Somebody lost a session, a key or a place in the team: open streams ask again whether they may go on.
@@ -230,6 +233,8 @@ impl App {
             quota: tokio::sync::Mutex::new(()),
             finishing: Default::default(),
             backing: tokio::sync::Mutex::new(()),
+            sizing: tokio::sync::Mutex::new(()),
+            size: Mutex::default(),
             job_ready: Notify::new(),
             written: Notify::new(),
             rights: tokio::sync::watch::channel(()).0,
