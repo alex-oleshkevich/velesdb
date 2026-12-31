@@ -742,7 +742,8 @@ both!(files_of_a_person_have_a_quota, s, {
     }
     s.ok("PATCH", "/admin/settings", As::Admin, Some(json!({ "file_limit_mb": 1 }))).await;
     let rows = s.count(kept).await;
-    let parts = [vec![b'm'; 10], vec![b'n'; 2 * 1024 * 1024]].into_iter();
+    // Over by one byte: the server cuts a longer body off, and the client may see only that.
+    let parts = [vec![b'm'; 10], vec![b'n'; 1024 * 1024 + 1]].into_iter();
     let form = parts.fold(reqwest::multipart::Form::new(), |f, b| {
         f.part("file", reqwest::multipart::Part::bytes(b).file_name("a.bin"))
     });
