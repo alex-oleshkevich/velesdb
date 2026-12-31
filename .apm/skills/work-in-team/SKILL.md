@@ -18,7 +18,7 @@ You plan, brief, read every diff and decide. A finding goes back to the worker t
 
 - Who can read, change or learn of data they could not before? (`data-isolation`)
 - Does it behave the same on SQLite, where the server adds the rules, and on Postgres, where row level security does?
-- Did `docs/status.md` and `skill/` stay true?
+- Did `skill/` stay true?
 
 Use the skills `spec-precision` for the brief and `adversarial-review` for the reviewer.
 

@@ -420,7 +420,7 @@ deployments:
   owners:
   - .
   active_owner: .
-  content_hash: sha256:7bd19ab1e70009e58ad87bbf535ff6fbd13f0c586362ca52c1f115a824a92be2
+  content_hash: sha256:1390c193938a47b8e82f40d15428d40d6e9362ee5c99a147134e246e4a41c3a5
 - kind: project-relative
   target: agent-skills
   value: .agents/skills/dogfood
@@ -519,7 +519,7 @@ deployments:
   owners:
   - .
   active_owner: .
-  content_hash: sha256:050e5cd4a0f67babbf737bc7e8f6d024e0edf723b7a868e834deda46be6f51ec
+  content_hash: sha256:2451c1c649595ae28fabb6866e84da3990734d5620bdcac2fb685417e4a98308
 - kind: project-relative
   target: agent-skills
   value: .agents/skills/rust-best-practices
@@ -924,7 +924,7 @@ deployments:
   owners:
   - .
   active_owner: .
-  content_hash: sha256:d651f241752e04b89ef9cd089595458d876ae44fcde9f3a6569d644af9357dfa
+  content_hash: sha256:65f5772bd8fec9fb5a432038dff8cc2b8a7507d05e0fcf19a3bfeac1f128c534
 - kind: project-relative
   target: agent-skills
   value: .agents/skills/tokio-patterns
@@ -969,7 +969,7 @@ deployments:
   owners:
   - .
   active_owner: .
-  content_hash: sha256:220822e756c3e273a0b89b994bbc4feb62e89f2bb8ce5ae680a6347c14ce2b84
+  content_hash: sha256:906b6f12add9499ba8ac61d1c4d358fca20c499eca779f18d8156941b3ddb101
 - kind: project-relative
   target: claude
   value: .claude/skills/accept-work
@@ -1023,7 +1023,7 @@ deployments:
   owners:
   - .
   active_owner: .
-  content_hash: sha256:7bd19ab1e70009e58ad87bbf535ff6fbd13f0c586362ca52c1f115a824a92be2
+  content_hash: sha256:1390c193938a47b8e82f40d15428d40d6e9362ee5c99a147134e246e4a41c3a5
 - kind: project-relative
   target: claude
   value: .claude/skills/dogfood
@@ -1122,7 +1122,7 @@ deployments:
   owners:
   - .
   active_owner: .
-  content_hash: sha256:050e5cd4a0f67babbf737bc7e8f6d024e0edf723b7a868e834deda46be6f51ec
+  content_hash: sha256:2451c1c649595ae28fabb6866e84da3990734d5620bdcac2fb685417e4a98308
 - kind: project-relative
   target: claude
   value: .claude/skills/rust-best-practices
@@ -1527,7 +1527,7 @@ deployments:
   owners:
   - .
   active_owner: .
-  content_hash: sha256:d651f241752e04b89ef9cd089595458d876ae44fcde9f3a6569d644af9357dfa
+  content_hash: sha256:65f5772bd8fec9fb5a432038dff8cc2b8a7507d05e0fcf19a3bfeac1f128c534
 - kind: project-relative
   target: claude
   value: .claude/skills/tokio-patterns
@@ -1572,7 +1572,7 @@ deployments:
   owners:
   - .
   active_owner: .
-  content_hash: sha256:220822e756c3e273a0b89b994bbc4feb62e89f2bb8ce5ae680a6347c14ce2b84
+  content_hash: sha256:906b6f12add9499ba8ac61d1c4d358fca20c499eca779f18d8156941b3ddb101
 local_deployed_files:
 - .agents/skills/data-isolation
 - .agents/skills/data-isolation/SKILL.md
@@ -1595,13 +1595,13 @@ local_deployed_files:
 - .claude/skills/work-in-team
 - .claude/skills/work-in-team/SKILL.md
 local_deployed_file_hashes:
-  .agents/skills/data-isolation/SKILL.md: sha256:7bd19ab1e70009e58ad87bbf535ff6fbd13f0c586362ca52c1f115a824a92be2
-  .agents/skills/live-testing/SKILL.md: sha256:050e5cd4a0f67babbf737bc7e8f6d024e0edf723b7a868e834deda46be6f51ec
+  .agents/skills/data-isolation/SKILL.md: sha256:1390c193938a47b8e82f40d15428d40d6e9362ee5c99a147134e246e4a41c3a5
+  .agents/skills/live-testing/SKILL.md: sha256:2451c1c649595ae28fabb6866e84da3990734d5620bdcac2fb685417e4a98308
   .agents/skills/studio-ui/SKILL.md: sha256:3e27378e9a361721398a6524bae209a81e2211821c4596b0265ad5a752acc75c
-  .agents/skills/testing/SKILL.md: sha256:d651f241752e04b89ef9cd089595458d876ae44fcde9f3a6569d644af9357dfa
-  .agents/skills/work-in-team/SKILL.md: sha256:220822e756c3e273a0b89b994bbc4feb62e89f2bb8ce5ae680a6347c14ce2b84
-  .claude/skills/data-isolation/SKILL.md: sha256:7bd19ab1e70009e58ad87bbf535ff6fbd13f0c586362ca52c1f115a824a92be2
-  .claude/skills/live-testing/SKILL.md: sha256:050e5cd4a0f67babbf737bc7e8f6d024e0edf723b7a868e834deda46be6f51ec
+  .agents/skills/testing/SKILL.md: sha256:65f5772bd8fec9fb5a432038dff8cc2b8a7507d05e0fcf19a3bfeac1f128c534
+  .agents/skills/work-in-team/SKILL.md: sha256:906b6f12add9499ba8ac61d1c4d358fca20c499eca779f18d8156941b3ddb101
+  .claude/skills/data-isolation/SKILL.md: sha256:1390c193938a47b8e82f40d15428d40d6e9362ee5c99a147134e246e4a41c3a5
+  .claude/skills/live-testing/SKILL.md: sha256:2451c1c649595ae28fabb6866e84da3990734d5620bdcac2fb685417e4a98308
   .claude/skills/studio-ui/SKILL.md: sha256:3e27378e9a361721398a6524bae209a81e2211821c4596b0265ad5a752acc75c
-  .claude/skills/testing/SKILL.md: sha256:d651f241752e04b89ef9cd089595458d876ae44fcde9f3a6569d644af9357dfa
-  .claude/skills/work-in-team/SKILL.md: sha256:220822e756c3e273a0b89b994bbc4feb62e89f2bb8ce5ae680a6347c14ce2b84
+  .claude/skills/testing/SKILL.md: sha256:65f5772bd8fec9fb5a432038dff8cc2b8a7507d05e0fcf19a3bfeac1f128c534
+  .claude/skills/work-in-team/SKILL.md: sha256:906b6f12add9499ba8ac61d1c4d358fca20c499eca779f18d8156941b3ddb101
