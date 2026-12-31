@@ -153,6 +153,64 @@ screens.tables = async () => {
         ),
     };
 };
+/* diagram */
+const BOX = { w: 200, head: 28, row: 21, gap: 90, tall: 900 };
+/** A table stands right of the tables it links to, and a column that grows too tall goes on in the next one. */
+const arrange = (tables) => {
+    const names = Object.keys(tables);
+    const links = names.flatMap((t) => Object.values(tables[t].fields).flatMap((f, row) => (tables[f.to] ? [{ from: t, to: f.to, row }] : [])));
+    const depths = new Map();
+    const depth = (t, path = new Set()) => {
+        if (depths.has(t)) return depths.get(t);
+        if (path.has(t)) return -1;
+        path.add(t);
+        const d = Math.max(0, ...links.filter((l) => l.from === t && l.to !== t).map((l) => depth(l.to, path) + 1));
+        path.delete(t);
+        depths.set(t, d);
+        return d;
+    };
+    for (const t of names) depth(t);
+    const at = {};
+    let x = 24;
+    for (const d of [...new Set(depths.values())].sort((a, b) => a - b)) {
+        // Level with the tables it links to, so that fewer lines cross.
+        const near = (t) => {
+            const l = links.filter((l) => l.from === t && at[l.to]);
+            return l.length ? l.reduce((a, l) => a + at[l.to].y, 0) / l.length : 1e9;
+        };
+        let y = 24;
+        for (const t of names.filter((t) => depths.get(t) === d).sort((a, b) => near(a) - near(b))) {
+            const h = BOX.head + Math.max(1, Object.keys(tables[t].fields).length) * BOX.row + 5;
+            if (y > 24 && y + h > BOX.tall) [x, y] = [x + BOX.w + BOX.gap, 24];
+            at[t] = { x, y, h };
+            y += h + 24;
+        }
+        x += BOX.w + BOX.gap;
+    }
+    const lines = links.map((l) => {
+        const [a, b] = [at[l.from], at[l.to]];
+        const [y1, y2] = [a.y + BOX.head + (l.row + 0.5) * BOX.row, b.y + BOX.head / 2];
+        // Each end leaves by the side that faces the other box. In one column both turn right.
+        const [x1, c1] = b.x < a.x ? [a.x, -45] : [a.x + BOX.w, 45];
+        const [x2, c2] = b.x > a.x ? [b.x, -45] : [b.x + BOX.w, 45];
+        return { ...l, x: x1, y: y1, d: `M${x1} ${y1}C${x1 + c1} ${y1} ${x2 + c2} ${y2} ${x2} ${y2}` };
+    });
+    const max = (f) => Math.max(0, ...Object.values(at).map(f));
+    return { at, lines, width: max((a) => a.x + BOX.w) + 50, height: max((a) => a.y + a.h) + 24 };
+};
+screens.diagram = async () => {
+    const tables = schema().tables;
+    const { at, lines, width, height } = arrange(tables);
+    const box = ([t, def]) => html`<a href="#fields/${enc(t)}" style="left:${at[t].x}px;top:${at[t].y}px;height:${at[t].h}px"><header><span class="cut">${t}</span>${!project.schema.tables[t] && tag('New', 'b')}</header>${Object.entries(def.fields).map(([n, f]) => html`<p title="${f.to ? `${n} to ${f.to}` : n}"><span class="cut">${n}</span><span class="faint">${f.type}</span></p>`)}</a>`;
+    return {
+        title: 'Diagram', sec: 'data', fill: true,
+        acts: [can('developer') && btn('New table', { i: 'plus', k: 'p', do: 'new' })],
+        on: { new: newTable },
+        main: html`<div class="erd" style="width:${width}px;height:${height}px"><svg width="${width}" height="${height}" aria-hidden="true">${lines.map((l) => html`<path d="${l.d}"/><circle cx="${l.x}" cy="${l.y}" r="2.5"/>`)}</svg>${Object.entries(tables).map(box)}</div>`,
+        foot: html`<span>${many(Object.keys(tables).length, 'table')}, ${many(lines.length, 'link')}</span>`,
+    };
+};
+
 const tabs = (t, at, q = {}) => [['Records', `data/${enc(t)}`, 'data'], ['Fields', `fields/${enc(t)}`, 'fields'], ['Access', `rules/${enc(t)}`, 'rules'], ['API', `api/${enc(t)}${query({ filter: q.filter, search: q.search, sort: q.sort })}`, 'api']].map((x) => [x[0], x[1], x[2] === at]);
 
 /* records */
