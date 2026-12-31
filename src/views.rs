@@ -8,7 +8,7 @@ use sqlparser::ast::{
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 /// The name a table gets inside a view: a query with the rows and fields of the caller.
@@ -42,8 +42,9 @@ const FUNCTIONS: [&str; 24] = [
     "first_value",
 ];
 
-/// What a cast may name: any other type can be a table or a part of the catalog.
-const TYPES: [&str; 24] = [
+/// What a cast may name. Another type can be a table or a part of the catalog, and SQLite turns a cast
+/// to a date, a uuid, json or a boolean into a number.
+const TYPES: [&str; 14] = [
     "text",
     "varchar",
     "character varying",
@@ -58,16 +59,6 @@ const TYPES: [&str; 24] = [
     "real",
     "float",
     "double precision",
-    "boolean",
-    "bool",
-    "date",
-    "time",
-    "timestamp",
-    "timestamp with time zone",
-    "timestamptz",
-    "uuid",
-    "json",
-    "jsonb",
 ];
 
 /// Words that Postgres answers about the session even without brackets.
@@ -91,23 +82,22 @@ pub fn parse(s: &Schema, src: &str, d: Dialect) -> Result<Parsed, String> {
         return Err("write one select".into());
     };
     let mut rewrite =
-        Rewrite { schema: s, dialect: d, tables: BTreeSet::new(), asked: BTreeSet::new(), given: BTreeSet::new() };
+        Rewrite { schema: s, dialect: d, tables: BTreeSet::new(), asked: BTreeSet::new(), named: BTreeMap::new() };
     if let ControlFlow::Break(why) = statement.visit(&mut rewrite) {
         return Err(why);
     }
     // Postgres reads `row.name` as a call of the function `name` when the row has no such column.
-    for t in s.tables.values() {
-        rewrite.given.extend(t.all_fields().flat_map(|(n, f)| columns(&n, &f)));
-    }
-    if let Some(n) = rewrite.asked.difference(&rewrite.given).next() {
-        return Err(format!("{n} is not a field of a table nor a name given with `as`"));
+    if let Some((row, n)) = rewrite.asked.iter().find(|(row, n)| !rewrite.named.get(row).is_some_and(|c| c.contains(n)))
+    {
+        return Err(format!("{row}.{n} is not a column of {row}: name it with `as` in the subquery"));
     }
     Ok(Parsed { sql: statement.to_string(), tables: rewrite.tables })
 }
 
 /// Only what every database and the parser read the same way.
 fn plain(t: &Token) -> Result<(), String> {
-    let name = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    // Postgres cuts a longer name, and two names would then be one to it and two here.
+    let name = |w: &str| (1..=63).contains(&w.len()) && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     match t {
         Token::Word(w) if !matches!(w.quote_style, None | Some('"')) || !name(&w.value) => {
             Err(format!("{} is not a name of letters, digits and _", w.value))
@@ -161,9 +151,40 @@ struct Rewrite<'a> {
     schema: &'a Schema,
     dialect: Dialect,
     tables: BTreeSet<String>,
-    /// Names written after a dot, and names the view gives with `as`.
-    asked: BTreeSet<String>,
-    given: BTreeSet<String>,
+    /// Every `row.column` of the view.
+    asked: BTreeSet<(String, String)>,
+    /// The columns of everything in `from`, by its name. A name used twice has only the columns of both.
+    named: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Rewrite<'_> {
+    fn name(&mut self, row: String, columns: BTreeSet<String>) {
+        self.named.entry(row).and_modify(|c| c.retain(|n| columns.contains(n))).or_insert(columns);
+    }
+}
+
+/// The columns an alias names itself: `as q(a, b)`.
+fn listed(a: &TableAlias) -> BTreeSet<String> {
+    a.columns.iter().map(|c| name_of(&c.name)).collect()
+}
+
+/// The columns a subquery is known to give. `*` adds none.
+fn outputs(e: &SetExpr) -> BTreeSet<String> {
+    match e {
+        SetExpr::Select(s) => s
+            .projection
+            .iter()
+            .filter_map(|item| match item {
+                SelectItem::ExprWithAlias { alias, .. } => Some(name_of(alias)),
+                SelectItem::UnnamedExpr(Expr::Identifier(i)) => Some(name_of(i)),
+                SelectItem::UnnamedExpr(Expr::CompoundIdentifier(p)) => p.last().map(name_of),
+                _ => None,
+            })
+            .collect(),
+        SetExpr::Query(q) => outputs(&q.body),
+        SetExpr::SetOperation { left, .. } => outputs(left),
+        _ => BTreeSet::new(),
+    }
 }
 
 /// Postgres turns a name without quotes into small letters.
@@ -199,11 +220,6 @@ impl VisitorMut for Rewrite<'_> {
         if s.into.is_some() || !s.lateral_views.is_empty() || !s.connect_by.is_empty() {
             return stop("a view is a select that only reads");
         }
-        for item in &s.projection {
-            if let SelectItem::ExprWithAlias { alias, .. } = item {
-                self.given.insert(name_of(alias));
-            }
-        }
         ControlFlow::Continue(())
     }
 
@@ -231,23 +247,34 @@ impl VisitorMut for Rewrite<'_> {
                     return stop(format!("no table {written}"));
                 };
                 *name = ObjectName::from(vec![Ident::with_quote('"', format!("{SHADOW}{table}"))]);
-                if alias.is_none() {
-                    *alias = Some(TableAlias {
-                        explicit: true,
-                        name: Ident::with_quote('"', table.clone()),
-                        columns: Vec::new(),
-                        at: None,
-                    });
+                let alias = alias.get_or_insert_with(|| TableAlias {
+                    explicit: true,
+                    name: Ident::with_quote('"', table.clone()),
+                    columns: Vec::new(),
+                    at: None,
+                });
+                let mut own = listed(alias);
+                if own.is_empty() {
+                    let fields = self.schema.tables[&table].all_fields();
+                    own = fields.flat_map(|(n, f)| columns(&n, &f)).collect();
                 }
-                self.given.extend(alias.iter().flat_map(|a| &a.columns).map(|c| name_of(&c.name)));
+                self.name(name_of(&alias.name), own);
                 self.tables.insert(table);
                 ControlFlow::Continue(())
             }
-            TableFactor::Derived { lateral: false, sample: None, alias, .. } => {
-                self.given.extend(alias.iter().flat_map(|a| &a.columns).map(|c| name_of(&c.name)));
+            TableFactor::Derived { lateral: false, sample: None, alias, subquery } => {
+                if let Some(a) = alias {
+                    let own = if a.columns.is_empty() { outputs(&subquery.body) } else { listed(a) };
+                    self.name(name_of(&a.name), own);
+                }
                 ControlFlow::Continue(())
             }
-            TableFactor::NestedJoin { .. } => ControlFlow::Continue(()),
+            TableFactor::NestedJoin { alias, .. } => {
+                if let Some(a) = alias {
+                    self.name(name_of(&a.name), BTreeSet::new());
+                }
+                ControlFlow::Continue(())
+            }
             other => stop(format!("{other} is not a table of the schema")),
         }
     }
@@ -274,7 +301,7 @@ impl VisitorMut for Rewrite<'_> {
                 }
             }
             Expr::CompoundIdentifier(p) => match p.as_slice() {
-                [_, column] => drop(self.asked.insert(name_of(column))),
+                [row, column] => drop(self.asked.insert((name_of(row), name_of(column)))),
                 _ => return stop("write a column as table.column"),
             },
             Expr::Function(f) => {
@@ -459,6 +486,17 @@ mod tests {
             "select v.pg_typeof from visits v",
             "select (v).title from visits v",
             "select 1 operator(pg_catalog.+) 1",
+            // A name given somewhere else does not make it a column here.
+            "select v.to_json, 1 as to_json from visits v",
+            "select v.pg_typeof from visits v, (select 1) q(pg_typeof)",
+            "select v.n from visits v where exists (select 1 from (select 1 as n) v)",
+            "select q.title from (select * from visits) q",
+            "select cast(price as date) from visits",
+            "select cast(title as uuid) from visits",
+            "select cast(title as json) from visits",
+            "select cast(title as boolean) from visits",
+            "select date '2026-01-01'",
+            "select 1 as aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ] {
             let r = parse(&s, sql, Dialect::Postgres);
             assert!(r.is_err(), "{sql} became {}", r.unwrap().sql);
@@ -488,7 +526,9 @@ mod tests {
             "select id, case when title = 'a' then 1 else cast(price as integer) end as x from (select * from visits) q",
             "select v.id from (visits v join visits w on v.id = w.id)",
             "select q.n, q.id from (select id, count(*) as n from visits group by id) q",
-            "select cast(price as numeric(10, 2)), title::varchar(5), date '2026-01-01' from visits",
+            "select cast(price as numeric(10, 2)), title::varchar(5), date(created_at) from visits",
+            "select q.n, q.price from (select count(*) as n, price from visits group by price union select 1, 2) q",
+            "select users.id from users where exists (select 1 from visits where visits.id = users.id)",
         ] {
             let p = parse(&s, sql, Dialect::Postgres).unwrap_or_else(|e| panic!("{sql}: {e}"));
             assert!(!p.sql.contains("FROM visits"), "{}", p.sql);

@@ -21,8 +21,8 @@ total = { type = "decimal", scale = 2 }
 - A field takes only `type`, `scale` of a decimal (up to 9) and `note`. The types are those of a table without `choice`, `choices`, `link`, `point`, `files` and `vector`: give a link as `uuid`, a choice as `text`. Give a decimal the `scale` of its source, or it is rounded.
 - One `select`, with joins, subqueries, `group by`, window functions and `union`. No `with`, no schema before a name, no parameters and no `auth`.
 - Only tables of the schema are read, not other views. A table is named as in the schema.
-- After a dot write a field of a table, or a name the view gives with `as`: `select count(*) as n`, then `q.n`.
-- Functions: `count`, `sum`, `avg`, `min`, `max`, `coalesce`, `nullif`, `abs`, `round`, `lower`, `upper`, `length`, `trim`, `ltrim`, `rtrim`, `replace`, `substr`, `date`, `row_number`, `rank`, `dense_rank`, `lag`, `lead`, `first_value`. `case` works too, and `cast` to a plain type: text, a number, `boolean`, `date`, `time`, `timestamp`, `uuid`, `json`.
+- After `name.` write a field of that table, or a column that the subquery of that name lists: `(select count(*) as n from visits) q`, then `q.n`. A `*` in a subquery lists none.
+- Functions: `count`, `sum`, `avg`, `min`, `max`, `coalesce`, `nullif`, `abs`, `round`, `lower`, `upper`, `length`, `trim`, `ltrim`, `rtrim`, `replace`, `substr`, `date`, `row_number`, `rank`, `dense_rank`, `lag`, `lead`, `first_value`. `case` works too, and `cast` to text or a number. SQLite has no other types to cast to: for a day write `date(x)`, and leave the rest to the type of the field.
 - Write what both databases read the same way. The migration tries the query with no rows, on the database it runs on: it finds a table or a column that is not there, not a field of a wrong type. Give a field the type of its column, or cast it: a wrong type fails or gives odd values when read.
 - A view and a table cannot have the same name. A view has no rules, indexes or options.
 
