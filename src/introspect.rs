@@ -83,7 +83,7 @@ fn sqlite(path: &str, notes: &mut Vec<String>) -> Result<Vec<Source>> {
     }
     let sql = "select name, type from pragma_table_list where schema = 'main' and name not like 'sqlite\\_%' escape '\\' order by name";
     let names = all(&c, sql, "", |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .with_context(|| format!("{path} is not a SQLite database"))?;
+        .with_context(|| format!("cannot read {path} as a SQLite database"))?;
     let mut out = Vec::new();
     for (name, kind) in names {
         if kind != "table" {
@@ -93,8 +93,7 @@ fn sqlite(path: &str, notes: &mut Vec<String>) -> Result<Vec<Source>> {
             continue;
         }
         let mut t = Source { name: name.clone(), ..Source::default() };
-        let sql =
-            "select type, coalesce(sql, '') from sqlite_schema where tbl_name = $1 and type in ('table', 'trigger')";
+        let sql = "select type, coalesce(sql, '') from sqlite_schema where tbl_name = $1 collate nocase and type in ('table', 'trigger')";
         for (kind, text) in all(&c, sql, &name, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             if kind == "trigger" {
                 notes.push(format!("a trigger of {name} is not kept"));
@@ -130,9 +129,12 @@ fn sqlite(path: &str, notes: &mut Vec<String>) -> Result<Vec<Source>> {
             if origin == "pk" {
                 continue;
             }
-            let sql = "select name from pragma_index_xinfo($1) where key = 1 order by seqno";
-            let columns = all(&c, sql, &index, |r| r.get::<_, Option<String>>(0))?;
-            match columns.into_iter().collect::<Option<Vec<_>>>() {
+            let sql = "select name, coll from pragma_index_xinfo($1) where key = 1 order by seqno";
+            let columns = all(&c, sql, &index, |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)))?;
+            if unique && columns.iter().any(|(_, coll)| coll != "BINARY") {
+                notes.push(format!("the unique key {index} of {name} ignores letter case or spaces, here it does not"));
+            }
+            match columns.into_iter().map(|(column, _)| column).collect::<Option<Vec<_>>>() {
                 Some(columns) if !partial => t.keys.push(Key { columns, unique, primary: false }),
                 _ => notes.push(format!("the index {index} of {name} is partial or on an expression, not read")),
             }
@@ -217,7 +219,12 @@ async fn postgres(url: &str, notes: &mut Vec<String>) -> Result<Vec<Source>> {
         notes.push(format!("the schema {space} is not read ({n} tables and views), only public is"));
     }
 
-    let sql = "select c.relname::text, 'the CHECK constraint ' || k.conname
+    // A type may be a domain over a domain, or an array of one.
+    let sql = "with recursive under(rel, att, typ) as (
+          select attrelid, attname, atttypid from pg_attribute where attnum > 0 and not attisdropped
+          union select u.rel, u.att, case when t.typtype = 'd' then t.typbasetype else t.typelem end
+          from under u join pg_type t on t.oid = u.typ where t.typtype = 'd' or t.typcategory = 'A')
+        select c.relname::text, 'the CHECK constraint ' || k.conname
         from pg_constraint k join pg_class c on c.oid = k.conrelid join pg_namespace n on n.oid = c.relnamespace
         where n.nspname = 'public' and k.contype = 'c'
         union all select c.relname::text, 'the exclusion constraint ' || k.conname
@@ -226,17 +233,20 @@ async fn postgres(url: &str, notes: &mut Vec<String>) -> Result<Vec<Source>> {
         union all select c.relname::text, 'the trigger ' || g.tgname
         from pg_trigger g join pg_class c on c.oid = g.tgrelid join pg_namespace n on n.oid = c.relnamespace
         where n.nspname = 'public' and not g.tgisinternal
-        union all select c.relname::text, 'the CHECK of the type ' || t.typname || ' on ' || a.attname
-        from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace
-        join pg_type t on t.oid = a.atttypid join pg_constraint k on k.contypid = t.oid and k.contype = 'c'
-        where n.nspname = 'public' and c.relkind in ('r', 'p') and a.attnum > 0 and not a.attisdropped
+        union all select c.relname::text, 'the CHECK of the type ' || t.typname || ' on ' || u.att
+        from under u join pg_class c on c.oid = u.rel join pg_namespace n on n.oid = c.relnamespace
+        join pg_type t on t.oid = u.typ join pg_constraint k on k.contypid = t.oid and k.contype = 'c'
+        where n.nspname = 'public'
         union all select c.relname::text, 'the row level policy ' || p.polname
         from pg_policy p join pg_class c on c.oid = p.polrelid join pg_namespace n on n.oid = c.relnamespace
         where n.nspname = 'public'
         order by 1, 2";
     for r in tx.query(sql, &[]).await? {
         let (table, what): (&str, &str) = (r.get(0), r.get(1));
-        notes.push(format!("{what} of {table} is not kept"));
+        // Views and partitions are not read, so they are not named again.
+        if out.contains_key(table) {
+            notes.push(format!("{what} of {table} is not kept"));
+        }
     }
 
     // A domain is read as the type under it.

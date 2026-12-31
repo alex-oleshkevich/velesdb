@@ -208,6 +208,9 @@ fn a_schema_starts_from_another_database() {
     assert!(written.starts_with("# Not carried over as it was:\n") && written.contains("[tables.notes.fields.body]"));
     assert_eq!(p.run(&["migration", "pull", "--from", "other.db"], "").0, 1);
     assert_eq!(std::fs::read_to_string(p.path("work/schema.toml")).unwrap(), written, "own tables stay");
+    let o = p.command().args(["migration", "pull", "postgres://u:sekretpass@h/db"]).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && said.contains("--from") && !said.contains("sekretpass"), "{said}");
 }
 
 /// Stands in for `docker compose` and `uc`: runs what the compose file says as a process.

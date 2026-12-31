@@ -138,6 +138,9 @@ enum MigrationCmd {
         /// Write schema.toml from another database instead: a Postgres address or a SQLite file, only read
         #[arg(long, env = "VELESDB_FROM", hide_env_values = true)]
         from: Option<String>,
+        /// Taken only to refuse it: clap would repeat an address with its password
+        #[arg(hide = true)]
+        stray: Option<String>,
     },
     /// Show which migrations the server has
     List,
@@ -770,8 +773,9 @@ async fn migration(c: MigrationCmd, out: &Output) -> Result<()> {
             let p = write_migration(&name, &m)?;
             out.show(&json!({ "file": p, "risky": m.is_risky() }), || p.display().to_string())
         }
-        MigrationCmd::Pull { from: Some(from) } => take_schema(&from, out).await,
-        MigrationCmd::Pull { from: None } => {
+        MigrationCmd::Pull { stray: Some(_), .. } => bail!("give the address of the other database with --from"),
+        MigrationCmd::Pull { from: Some(from), .. } => take_schema(&from, out).await,
+        MigrationCmd::Pull { from: None, .. } => {
             let got = pull(&Server::saved()?).await?;
             out.show(&json!({ "new": got }), || got.join("\n"))
         }

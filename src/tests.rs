@@ -4678,7 +4678,9 @@ async fn the_schema_of_another_postgres_database_is_read() {
         create table parted (id uuid primary key) partition by hash (id);
         create table p1 partition of parted for values with (modulus 2, remainder 0);
         create table p2 partition of parted for values with (modulus 2, remainder 1);
-        create table refs (id uuid primary key, part uuid references parted);",
+        create table refs (id uuid primary key, part uuid references parted);
+        create domain work_mail as mail; alter table refs add many mail[], add work work_mail;
+        create trigger p1_t before insert on p1 for each row execute function nothing();",
     )
     .await
     .unwrap();
@@ -4689,7 +4691,7 @@ async fn the_schema_of_another_postgres_database_is_read() {
     assert_eq!(names, ["odd", "parted", "profiles", "projects", "refs", "tasks", "users"]);
     assert!(s.tables["odd"].indexes.is_empty(), "a hash index takes a text a B-tree refuses");
     assert_eq!(s.tables["refs"].fields["part"].to.as_deref(), Some("parted"));
-    assert!(!notes.iter().any(|n| n.contains("points at p")), "{notes:#?}");
+    assert!(!notes.iter().any(|n| n.contains("points at p") || n.contains("of p1")), "{notes:#?}");
     let o = &s.tables["odd"].fields;
     assert_eq!((o["word"].max, o["word"].required), (Some(10.0), false));
     assert_eq!(o["list"].default.clone(), Some(json!([])), "an empty array is not an empty object");
@@ -4735,6 +4737,8 @@ async fn the_schema_of_another_postgres_database_is_read() {
         &["CHECK of the type mail", "contact"],
         &["odd.handle", "letter case"],
         &["policy own_rows", "not kept"],
+        &["CHECK of the type mail", "many of refs"],
+        &["CHECK of the type mail", "work of refs"],
     ] {
         says(&notes, words);
     }
@@ -4766,7 +4770,8 @@ async fn what_another_database_allows_and_velesdb_does_not_is_left_out_and_named
         create table pg_class (tenant text, doc blob, unique (tenant, doc), check (tenant <> ''));
         create table "a
 b" (n text);
-        create trigger boxes_t after insert on boxes begin select 1; end;
+        create trigger boxes_t after insert on BOXES begin select 1; end;
+        create table mails (a text unique collate nocase);
         "#,
     )
     .unwrap();
@@ -4810,6 +4815,7 @@ b" (n text);
         &["pg_class", "tenant, doc", "not all"],
         &["pg_class", "CHECK"],
         &["trigger", "boxes"],
+        &["mails", "letter case"],
     ] {
         says(&notes, words);
     }
