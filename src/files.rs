@@ -163,18 +163,19 @@ impl Form {
 
     /// Saves every file, or none when the quota refuses the form.
     /// `person` is an owner whose files count against it: not the studio team, not a key.
-    pub async fn save(mut self, app: &App, owner: Option<&str>, person: bool) -> Result<Vec<File>> {
+    /// `upload` is the resumable upload that becomes the one file of this form and gives it its id.
+    pub async fn save(
+        mut self,
+        app: &App,
+        owner: Option<&str>,
+        person: bool,
+        upload: Option<&str>,
+    ) -> Result<Vec<File>> {
         let _shared = app.files.read().await;
-        let most = app.settings().file_quota_mb;
         let mut _turn = None;
-        if let Some(me) = owner.filter(|_| person && most > 0) {
+        if let Some(me) = owner.filter(|_| person) {
             _turn = Some(app.quota.lock().await);
-            let sql = "select cast(coalesce(sum(size), 0) as bigint) from _files where owner = $1 and created_at > 0";
-            let used = app.db.admin_read(sql, &[me.into()]).await?[0][0].int() as u64;
-            if used + self.files.iter().map(|f| f.size as u64).sum::<u64>() > most * 1024 * 1024 {
-                let problem = format!("your files are at most {most} MB together, delete some first");
-                return Err(Error::new(StatusCode::PAYLOAD_TOO_LARGE, "quota", problem));
-            }
+            fits(app, me, self.files.iter().map(|f| f.size as u64).sum(), upload).await?;
         }
         // A write of tokio fails late: without this a full disk goes unnoticed.
         self.spool.flush().await.map_err(Error::internal)?;
@@ -186,6 +187,12 @@ impl Form {
         }
         // One transaction, so a form never stays in part.
         let mut tx = app.db.write(Who::Admin).await?;
+        if let Some(id) = upload
+            && tx.query("delete from _uploads where id = $1 returning id", &[id.into()]).await?.is_empty()
+        {
+            // Another request finished or cancelled it.
+            return Ok(vec![]);
+        }
         let mut saved = Vec::new();
         for f in self.files {
             let rows = tx
@@ -194,7 +201,7 @@ impl Form {
                         "insert into _files (id, bucket, name, mime, size, sha256, owner, created_at) values ($1, 'main', $2, $3, $4, $5, $6, $7) returning {COLUMNS}"
                     ),
                     &[
-                        uuid::Uuid::now_v7().to_string().into(),
+                        upload.map_or_else(|| uuid::Uuid::now_v7().to_string(), str::to_string).into(),
                         f.name.into(),
                         f.mime.into(),
                         (f.size as i64).into(),
@@ -209,6 +216,23 @@ impl Form {
         tx.commit().await?;
         Ok(saved)
     }
+}
+
+/// Refuses when the files of a person and their unfinished uploads, but `except`, leave no room for `size` bytes.
+/// The caller holds `app.quota` until what it adds is written.
+pub async fn fits(app: &App, me: &str, size: u64, except: Option<&str>) -> Result<()> {
+    let most = app.settings().file_quota_mb;
+    if most == 0 {
+        return Ok(());
+    }
+    let sql = "select cast(coalesce((select sum(size) from _files where owner = $1 and created_at > 0), 0)
+               + coalesce((select sum(length) from _uploads where creator = $1 and id <> $2), 0) as bigint)";
+    let used = app.db.admin_read(sql, &[me.into(), except.unwrap_or_default().into()]).await?[0][0].int() as u64;
+    if used + size > most * 1024 * 1024 {
+        let problem = format!("your files are at most {most} MB together, delete some first");
+        return Err(Error::new(StatusCode::PAYLOAD_TOO_LARGE, "quota", problem));
+    }
+    Ok(())
 }
 
 /// Ties files to the row that names them. Only the one who uploaded a file can give it to a row.

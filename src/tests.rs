@@ -751,6 +751,181 @@ both!(files_of_a_person_have_a_quota, s, {
     assert_eq!(s.count(kept).await, rows, "nor does a file beside one that is too large");
 });
 
+/// A request of the TUS protocol: status, headers and body.
+async fn tus(
+    s: &Server,
+    method: &str,
+    path: &str,
+    token: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+) -> (u16, reqwest::header::HeaderMap) {
+    let url = if path.starts_with("http") { path.to_string() } else { format!("{}{path}", s.url) };
+    let mut r = s.http.request(method.parse().unwrap(), url).bearer_auth(token).header("tus-resumable", "1.0.0");
+    if method == "PATCH" {
+        r = r.header("content-type", "application/offset+octet-stream");
+    }
+    for (k, v) in headers {
+        r = r.header(*k, *v);
+    }
+    let r = r.body(body).send().await.unwrap();
+    (r.status().as_u16(), r.headers().clone())
+}
+
+/// Begins an upload and gives its address.
+async fn begin(s: &Server, token: &str, length: usize) -> String {
+    let h = [("upload-length", &*length.to_string()), ("upload-metadata", "filename YmlnLmJpbg==")];
+    let (st, h) = tus(s, "POST", "/files/tus", token, &h, vec![]).await;
+    assert_eq!(st, 201);
+    h["location"].to_str().unwrap().to_string()
+}
+
+async fn offset(s: &Server, at: &str, token: &str) -> usize {
+    let (st, h) = tus(s, "HEAD", at, token, &[], vec![]).await;
+    assert_eq!(st, 200);
+    h["upload-offset"].to_str().unwrap().parse().unwrap()
+}
+
+/// Sends the head of a `PATCH` and a part of its body, then drops the connection.
+async fn break_off(s: &Server, at: &str, token: &str, from: usize, promised: usize, sent: &[u8]) {
+    use tokio::io::AsyncWriteExt;
+    let host = s.url.strip_prefix("http://").unwrap();
+    let path = at.strip_prefix(&s.url).unwrap();
+    let mut socket = tokio::net::TcpStream::connect(host).await.unwrap();
+    let head = format!(
+        "PATCH {path} HTTP/1.1\r\nhost: {host}\r\nauthorization: Bearer {token}\r\ntus-resumable: 1.0.0\r\n\
+         content-type: application/offset+octet-stream\r\nupload-offset: {from}\r\ncontent-length: {promised}\r\n\r\n"
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+    socket.write_all(sent).await.unwrap();
+    socket.shutdown().await.unwrap();
+}
+
+both!(uploads_go_on_after_a_break, s, {
+    let (anna, a) = s.person("anna", "user", "red").await;
+    let (_, b) = s.person("bob", "user", "red").await;
+    let body: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+
+    let at = begin(&s, &a, body.len()).await;
+    assert_eq!(offset(&s, &at, &a).await, 0);
+    let first = tus(&s, "PATCH", &at, &a, &[("upload-offset", "0")], body[..1_000_000].to_vec()).await;
+    assert_eq!((first.0, &first.1["upload-offset"]), (204, &"1000000".parse().unwrap()));
+    break_off(&s, &at, &a, 1_000_000, 1_000_000, &body[1_000_000..1_500_000]).await;
+    let mut got = 0;
+    for _ in 0..100 {
+        got = offset(&s, &at, &a).await;
+        if got == 1_500_000 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(got, 1_500_000, "what arrived before the break stays");
+    let early = tus(&s, "PATCH", &at, &a, &[("upload-offset", "1000000")], vec![1; 10]).await;
+    assert_eq!(early.0, 409);
+
+    for (method, headers) in [("HEAD", vec![]), ("PATCH", vec![("upload-offset", "1500000")]), ("DELETE", vec![])] {
+        assert_eq!(tus(&s, method, &at, &b, &headers, vec![]).await.0, 404, "{method} of somebody else");
+        assert_eq!(tus(&s, method, &at, "", &headers, vec![]).await.0, 401, "{method} of a visitor");
+    }
+    let r = s.http.head(&at).bearer_auth(&a).send().await.unwrap();
+    assert_eq!((r.status().as_u16(), &r.headers()["tus-version"]), (412, &"1.0.0".parse().unwrap()));
+    let r = s.http.patch(&at).bearer_auth(&a).header("tus-resumable", "1.0.0").header("upload-offset", "1500000");
+    assert_eq!(r.body("x").send().await.unwrap().status(), 415);
+    let small = begin(&s, &a, 10).await;
+    assert_eq!(tus(&s, "PATCH", &small, &a, &[("upload-offset", "0")], vec![0; 11]).await.0, 413);
+    assert_eq!(offset(&s, &small, &a).await, 0, "a request longer than announced leaves nothing");
+
+    let from = offset(&s, &at, &a).await;
+    let last = tus(&s, "PATCH", &at, &a, &[("upload-offset", &from.to_string())], body[from..].to_vec()).await;
+    assert_eq!((last.0, &last.1["upload-offset"]), (204, &"3000000".parse().unwrap()));
+    assert_eq!(offset(&s, &at, &a).await, 3_000_000, "a lost last answer is told again");
+    let id = at.rsplit('/').next().unwrap();
+    let r = s.http.get(format!("{}/files/{id}", s.url)).bearer_auth(&a).send().await.unwrap();
+    assert!(r.headers()["content-disposition"].to_str().unwrap().ends_with("big.bin"));
+    assert!(r.bytes().await.unwrap() == body, "byte for byte");
+    assert_eq!(s.send("GET", &format!("/files/{id}"), As::Token(&b), None).await.0, 404);
+    let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "assignee": anna }))).await;
+    s.ok("POST", "/api/photos", As::Token(&a), Some(json!({ "visit": v["id"], "file": [id] }))).await;
+
+    let jpeg = b"\xff\xd8\xff\xe1\x00\x0fExif\0\0SECRET!\xff\xda\x00\x02px";
+    let at = begin(&s, &a, jpeg.len()).await;
+    tus(&s, "PATCH", &at, &a, &[("upload-offset", "0")], jpeg[..9].to_vec()).await;
+    tus(&s, "PATCH", &at, &a, &[("upload-offset", "9")], jpeg[9..].to_vec()).await;
+    let url = format!("{}/files/{}", s.url, at.rsplit('/').next().unwrap());
+    let r = s.http.get(url).bearer_auth(&a).send().await.unwrap();
+    assert_eq!(r.headers()["content-type"], "image/jpeg");
+    assert!(!r.bytes().await.unwrap().windows(6).any(|w| w == b"SECRET"));
+
+    let at = begin(&s, &a, 0).await;
+    assert_eq!(s.send("GET", &at.replace("/tus", "").replace(&s.url, ""), As::Token(&a), None).await.0, 200);
+    let at = begin(&s, &a, 10).await;
+    assert_eq!(tus(&s, "DELETE", &at, &a, &[], vec![]).await.0, 204);
+    assert_eq!(tus(&s, "HEAD", &at, &a, &[], vec![]).await.0, 404);
+
+    let k = s.ok("POST", "/admin/keys", As::Admin, Some(json!({ "name": "k", "can": ["files:write"] }))).await;
+    let key = k["key"].as_str().unwrap();
+    let at = begin(&s, key, 3).await;
+    assert_eq!(tus(&s, "HEAD", &at, &a, &[], vec![]).await.0, 404);
+    assert_eq!(tus(&s, "PATCH", &at, key, &[("upload-offset", "0")], b"abc".to_vec()).await.0, 204);
+    assert_eq!(offset(&s, &at, key).await, 3);
+});
+
+both!(unfinished_uploads_are_limited_and_forgotten, s, {
+    let (anna, a) = s.person("anna", "user", "red").await;
+    let (_, b) = s.person("bob", "user", "red").await;
+    let mb = 1024 * 1024;
+    s.ok("PATCH", "/admin/settings", As::Admin, Some(json!({ "file_limit_mb": 1, "file_quota_mb": 1 }))).await;
+    let create = |token: &str, length: usize| {
+        let length = length.to_string();
+        let token = token.to_string();
+        let s = &s;
+        async move { tus(s, "POST", "/files/tus", &token, &[("upload-length", &length)], vec![]).await.0 }
+    };
+    assert_eq!(create(&a, mb + 1).await, 413);
+    let first = begin(&s, &a, 700 * 1024).await;
+    assert_eq!(create(&a, 700 * 1024).await, 413, "an unfinished upload holds its room");
+    let form = reqwest::multipart::Form::new()
+        .part("file", reqwest::multipart::Part::bytes(vec![1; 700 * 1024]).file_name("a.bin"));
+    let r = s.http.post(format!("{}/files", s.url)).bearer_auth(&a).multipart(form).send().await.unwrap();
+    assert_eq!(r.status(), 413, "from a form too");
+    let body = vec![7; 700 * 1024];
+    assert_eq!(tus(&s, "PATCH", &first, &a, &[("upload-offset", "0")], body).await.0, 204, "but not against itself");
+
+    let theirs = begin(&s, &b, 10).await;
+    let part = s.app.config.data.join("uploads").join(theirs.rsplit('/').next().unwrap());
+    let stray = s.app.config.data.join("uploads").join("stray");
+    std::fs::write(&stray, "x").unwrap();
+    crate::tus::sweep(&s.app).await.unwrap();
+    assert!(part.exists() && !stray.exists());
+    let sql = json!({ "sql": "select * from _uploads", "write": false });
+    assert_eq!(s.send("POST", "/admin/sql", As::Admin, Some(sql)).await.0, 422, "closed to SQL of the studio");
+    let other = begin(&s, &a, 10).await;
+    s.ok("DELETE", &format!("/admin/people/{anna}"), As::Admin, None).await;
+    let left = format!("select count(*) from _uploads where id = '{}'", other.rsplit('/').next().unwrap());
+    assert_eq!(s.count(&left).await, 0, "gone with the person");
+
+    s.app.db.admin("update _uploads set created_at = created_at - 90000000", &[]).await.unwrap();
+    crate::tus::sweep(&s.app).await.unwrap();
+    assert_eq!(tus(&s, "HEAD", &theirs, &b, &[], vec![]).await.0, 404);
+    assert!(!part.exists(), "a day old");
+});
+
+both!(uploads_from_a_browser, s, {
+    s.ok("PATCH", "/admin/settings", As::Admin, Some(json!({ "origins": ["https://app.example.com"] }))).await;
+    let ask = s.http.request(reqwest::Method::OPTIONS, format!("{}/files/tus", s.url));
+    let r = ask.header("origin", "https://app.example.com").send().await.unwrap();
+    let h = r.headers();
+    assert_eq!((r.status().as_u16(), &h["tus-version"]), (204, &"1.0.0".parse().unwrap()));
+    assert_eq!(h["tus-extension"], "creation,termination");
+    let listed = |name: &str| h[name].to_str().unwrap().to_string();
+    for header in ["tus-resumable", "upload-length", "upload-metadata", "upload-offset"] {
+        assert!(listed("access-control-allow-headers").contains(header), "{header}");
+    }
+    for header in ["location", "upload-offset", "upload-length"] {
+        assert!(listed("access-control-expose-headers").contains(header), "{header}");
+    }
+});
+
 both!(files_follow_their_row, s, {
     let (anna, a) = s.person("anna", "user", "red").await;
     let (_, b) = s.person("bob", "user", "red").await;
@@ -926,7 +1101,7 @@ both!(a_backup_restores, s, {
     .await;
     let mut form = crate::files::Form::new(&s.app).unwrap();
     form.add(&s.app, "f.txt", b"file body".to_vec()).await.unwrap();
-    form.save(&s.app, Some(&anna), true).await.unwrap();
+    form.save(&s.app, Some(&anna), true, None).await.unwrap();
     let name = s.ok("POST", "/admin/backups", As::Admin, Some(json!({}))).await["name"].as_str().unwrap().to_string();
     let c = s.ok("POST", &format!("/admin/backups/{name}/check"), As::Admin, Some(json!({}))).await;
     assert_eq!((&c["rows"]["visits"], &c["files"]), (&json!(1), &json!(1)));
@@ -2021,7 +2196,7 @@ both!(renames_undo_and_index_names, s, {
     let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "assignee": anna }))).await;
     let mut form = crate::files::Form::new(&s.app).unwrap();
     form.add(&s.app, "f.txt", b"body".to_vec()).await.unwrap();
-    let id = form.save(&s.app, Some(&anna), true).await.unwrap().remove(0);
+    let id = form.save(&s.app, Some(&anna), true, None).await.unwrap().remove(0);
     let id = json!(id)["id"].as_str().unwrap().to_string();
     let p = s.ok("POST", "/api/photos", As::Token(&a), Some(json!({ "visit": v["id"], "file": [id] }))).await;
     let mut n = (*s.app.schema()).clone();

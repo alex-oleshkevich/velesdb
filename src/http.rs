@@ -61,6 +61,17 @@ impl Caller {
             _ => Err(Error::sign_in()),
         }
     }
+    /// Who a file uploaded now belongs to. The file of a key has no owner.
+    pub fn uploader(&self) -> Result<Option<String>> {
+        match self {
+            Caller::Visitor(_) => Err(Error::sign_in()),
+            Caller::Key { can, .. } => {
+                can.need("files", "write")?;
+                Ok(None)
+            }
+            _ => Ok(Some(self.signed_in()?.1.user.clone())),
+        }
+    }
     /// Only an owner changes accounts of the studio team.
     pub fn scope<'a>(&'a self, app: &'a App, schema: &'a crate::schema::Schema) -> Scope<'a> {
         let admin = if let Caller::Admin { session, .. } = self { Some(session) } else { None };
@@ -325,6 +336,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(api)
         .merge(own)
         .merge(files)
+        .merge(crate::tus::router())
         .merge(rest)
         .merge(crate::admin::router())
         .merge(crate::panel::router())
@@ -362,7 +374,11 @@ async fn around(State(app): St, mut req: Request, next: Next) -> Response {
         Ok(Caller::Key { .. }) => app.per_minute(format!("all {name}"), s.requests_key),
     };
     let refused = if method == Method::OPTIONS {
-        Some(StatusCode::NO_CONTENT.into_response())
+        let mut res = StatusCode::NO_CONTENT.into_response();
+        if path.starts_with("/files/tus") {
+            crate::tus::describe(&app, &mut res);
+        }
+        Some(res)
     } else if let Err(e) = limit {
         Some(e.into_response())
     } else if !s.closed.is_empty() && !studio {
@@ -409,7 +425,14 @@ fn finish(app: &App, mut res: Response, origin: Option<HeaderValue>) -> Response
         h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, PATCH, PUT, DELETE"));
         h.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("authorization, content-type, if-match, idempotency-key, last-event-id"),
+            HeaderValue::from_static(
+                "authorization, content-type, if-match, idempotency-key, last-event-id, \
+                 tus-resumable, upload-length, upload-metadata, upload-offset",
+            ),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("location, tus-resumable, upload-length, upload-offset"),
         );
         h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
     }
@@ -1050,14 +1073,7 @@ async fn test_provider(State(app): St, Query(q): Query<OAuth>) -> Result<Respons
 }
 
 async fn upload(State(app): St, c: Caller, mut m: axum::extract::Multipart) -> Result<Response> {
-    let owner = match &c {
-        Caller::Visitor(_) => return Err(Error::sign_in()),
-        Caller::Key { can, .. } => {
-            can.need("files", "write")?;
-            None
-        }
-        _ => Some(c.signed_in()?.1.user.clone()),
-    };
+    let owner = c.uploader()?;
     let limit = app.settings().file_limit_mb * 1024 * 1024;
     let mut form = crate::files::Form::new(&app)?;
     while let Some(mut f) = m.next_field().await.map_err(|e| Error::bad(e.body_text()))? {
@@ -1074,7 +1090,7 @@ async fn upload(State(app): St, c: Caller, mut m: axum::extract::Multipart) -> R
     if form.is_empty() {
         return Err(Error::bad("no file in the form"));
     }
-    let out = form.save(&app, owner.as_deref(), matches!(c, Caller::Person { .. })).await?;
+    let out = form.save(&app, owner.as_deref(), matches!(c, Caller::Person { .. }), None).await?;
     Ok((StatusCode::CREATED, Json(json!({ "data": out }))).into_response())
 }
 

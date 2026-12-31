@@ -182,6 +182,7 @@ async fn sweep(app: &App) -> anyhow::Result<()> {
     crate::history::expire(app).await?;
     crate::history::sweep(app).await?;
     crate::files::sweep(app).await?;
+    crate::tus::sweep(app).await?;
     crate::logins::tidy(app).await?;
     Ok(())
 }

@@ -33,6 +33,7 @@ mod services;
 mod sql;
 mod studio;
 mod track;
+mod tus;
 mod value;
 
 #[cfg(test)]
