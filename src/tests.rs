@@ -3727,11 +3727,13 @@ both!(a_deleted_person_leaves_kept_answers_at_once, s, {
     let mut n = (*s.app.schema()).clone();
     let mut firm = Field::of(Kind::Link);
     (firm.to, firm.on_delete) = (Some("customers".into()), crate::schema::OnDelete::Cascade);
-    n.tables.get_mut("users").unwrap().fields.insert("firm".into(), firm);
+    let users = n.tables.get_mut("users").unwrap();
+    users.fields.insert("firm".into(), firm);
+    users.options.expire = Some("name == \"expiry\"".into());
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
     let firm = s.ok("POST", "/api/customers", As::Admin, Some(json!({ "name": "F" }))).await["id"].clone();
     let mut people = Vec::new();
-    for name in ["studio", "row", "batch", "filter", "function", "self", "cascade", "sql"] {
+    for name in ["studio", "row", "batch", "filter", "function", "self", "cascade", "expiry", "sql"] {
         people.push((name, s.person(name, "user", "red").await));
     }
     let cascade = format!("/api/users/{}", people[6].1.0);
@@ -3769,6 +3771,7 @@ both!(a_deleted_person_leaves_kept_answers_at_once, s, {
                 let r = s.ok("POST", "/fn/drop", As::Visitor, Some(json!({}))).await;
                 assert!(r.get("error").is_none(), "{r}");
             }
+            "expiry" => crate::history::expire(&s.app).await.unwrap(),
             "self" => drop(s.ok("DELETE", "/auth/me", As::Token(token), None).await),
             "cascade" => {
                 s.ok("DELETE", &format!("/api/customers/{}", firm.as_str().unwrap()), As::Admin, None).await;
