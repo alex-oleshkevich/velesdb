@@ -1563,6 +1563,7 @@ screens.settings = async () => {
         { name: 'session_days', label: 'Session, days', type: 'number', value: s.session_days },
         { name: 'idle_days', label: 'Sign out when idle, days', type: 'number', value: s.idle_days },
         { name: 'file_limit_mb', label: 'File limit, MB', type: 'number', value: s.file_limit_mb },
+        { name: 'file_quota_mb', label: 'Quota per person, MB', type: 'number', value: s.file_quota_mb || '', ph: 'none' },
         { name: 'requests_address', label: 'Requests a minute, one address', type: 'number', value: s.requests_address },
         { name: 'requests_person', label: 'Requests a minute, one person', type: 'number', value: s.requests_person },
         { name: 'requests_key', label: 'Requests a minute, one key', type: 'number', value: s.requests_key },
@@ -1578,7 +1579,7 @@ screens.settings = async () => {
         { name: 'closed', label: 'Closed for maintenance, message', value: s.closed },
     ];
     const HEAD = { sign_up: 'Sign-in', session_days: 'Sessions', file_limit_mb: 'Limits', backup_hour: 'Backups', analytics: 'Services', read_only: 'Maintenance' };
-    const f = all.filter((x) => !project.panel || !['app_url', 'origins', 'mail_domains', 'file_limit_mb', 'requests_address', 'requests_person', 'requests_key', 'requests_table', 'event_days', 'track_days', 'analytics', 'ai', 'read_only'].includes(x.name)).flatMap((x) => (HEAD[x.name] ? [sec(HEAD[x.name]), x] : [x]));
+    const f = all.filter((x) => !project.panel || !['app_url', 'origins', 'mail_domains', 'file_limit_mb', 'file_quota_mb', 'requests_address', 'requests_person', 'requests_key', 'requests_table', 'event_days', 'track_days', 'analytics', 'ai', 'read_only'].includes(x.name)).flatMap((x) => (HEAD[x.name] ? [sec(HEAD[x.name]), x] : [x]));
     return {
         title: project.panel ? 'Panel' : 'Project',
         on: {

@@ -566,6 +566,7 @@ create table if not exists _files (
   sha256 text not null, owner text, table_name text, record_id text, field text, created_at bigint not null,
   personal bigint not null default 0);
 create index if not exists _files_sha on _files (sha256);
+create index if not exists _files_owner on _files (owner);
 create index if not exists _files_record on _files (table_name, record_id);
 create table if not exists _inbox (
   id KEY, channel text not null, recipient text not null, subject text not null, body text not null, html text not null,
