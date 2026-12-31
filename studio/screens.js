@@ -175,9 +175,7 @@ const arrange = (tables) => {
     for (const t of names) depth(t);
     // Without a prototype: a table may be named `constructor`.
     const at = Object.create(null);
-    let x = 24;
     let col = 0;
-    const next = () => ([x, col] = [x + BOX.w + BOX.gap, col + 1]);
     for (const d of [...new Set(depths.values())].sort((a, b) => a - b)) {
         // Level with the tables it links to, so that fewer lines cross.
         const near = (t) => {
@@ -187,17 +185,20 @@ const arrange = (tables) => {
         let y = 0;
         for (const t of names.filter((t) => depths.get(t) === d).sort((a, b) => near(a) - near(b))) {
             const h = BOX.head + Math.max(1, Object.keys(tables[t].fields).length) * BOX.row + 5;
-            if (y && y + h > BOX.tall) (next(), (y = 0));
-            at[t] = { x, col, y, h };
+            if (y && y + h > BOX.tall) [col, y] = [col + 1, 0];
+            at[t] = { col, y, h };
             y += h + 24;
         }
-        next();
+        col += 1;
     }
     const far = (l) => Math.abs(at[l.from].col - at[l.to].col) > 1;
     // One lane for all the links to a table.
     const lanes = [...new Set(links.filter(far).map((l) => l.to))];
     const top = 24 + lanes.length * 10;
-    for (const b of Object.values(at)) b.y += top;
+    // Each lane has its own way up and down, and those from the left of a gap never reach those from the right.
+    const off = (k) => 10 + k * 8;
+    const gap = Math.max(BOX.gap, 2 * off(lanes.length - 1) + 10);
+    for (const b of Object.values(at)) Object.assign(b, { x: 24 + b.col * (BOX.w + gap), y: b.y + top });
     const lines = links.map((l) => {
         const [a, b] = [at[l.from], at[l.to]];
         const [y1, y2] = [a.y + BOX.head + (l.row + 0.5) * BOX.row, b.y + BOX.head / 2];
@@ -205,9 +206,8 @@ const arrange = (tables) => {
         const [x1, s1] = b.x < a.x ? [a.x, -1] : [a.x + BOX.w, 1];
         const [x2, s2] = b.x > a.x ? [b.x, -1] : [b.x + BOX.w, 1];
         const k = lanes.indexOf(l.to);
-        const off = 12 + ((k * 8) % (BOX.gap - 20));
         const d = far(l)
-            ? `M${x1} ${y1}H${x1 + s1 * off}V${12 + k * 10}H${x2 + s2 * off}V${y2}H${x2}`
+            ? `M${x1} ${y1}H${x1 + s1 * off(k)}V${12 + k * 10}H${x2 + s2 * off(k)}V${y2}H${x2}`
             : `M${x1} ${y1}C${x1 + s1 * 45} ${y1} ${x2 + s2 * 45} ${y2} ${x2} ${y2}`;
         return { ...l, x: x1, y: y1, d };
     });

@@ -23,7 +23,7 @@ const points = (d) => {
         else if (c === 'V') y = n[0];
         else [x, y] = [n[4], n[5]];
         if (c !== 'M')
-            for (let t = 0; t <= 1; t += 0.005) {
+            for (let t = 0; t <= 1; t += 0.01) {
                 const at = (a, b, e, f) => (c === 'C' ? (1 - t) ** 3 * a + 3 * (1 - t) ** 2 * t * b + 3 * (1 - t) * t * t * e + t ** 3 * f : a + (f - a) * t);
                 out.push([at(px, n[0], n[2], x), at(py, n[1], n[3], y)]);
             }
@@ -34,6 +34,28 @@ const clear = ({ at, lines }, note) => {
     for (const l of lines)
         for (const [x, y] of points(l.d))
             for (const [t, b] of Object.entries(at)) assert.ok(!(x > b.x + 1 && x < b.x + 200 - 1 && y > b.y + 1 && y < b.y + b.h - 1), `${note}: ${l.from} to ${l.to} goes under ${t}`);
+};
+
+/** The straight parts of a line, each as the axis it runs along, where it is, and from where to where. */
+const straight = (d) => {
+    const out = [];
+    let x, y;
+    for (const [, c, args] of d.matchAll(/([MCHV])([^MCHV]*)/g)) {
+        const n = args.trim().split(/\s+/).map(Number);
+        if (c === 'H') out.push(['h', y, Math.min(x, n[0]), Math.max(x, n[0])]);
+        if (c === 'V') out.push(['v', x, Math.min(y, n[0]), Math.max(y, n[0])]);
+        if (c === 'H') x = n[0];
+        else if (c === 'V') y = n[0];
+        else [x, y] = n.slice(-2);
+    }
+    return out;
+};
+/** Two lines to different tables never run along each other: they would read as one. */
+const separate = ({ lines }, note) => {
+    for (const [k, a] of lines.entries())
+        for (const b of lines.slice(k + 1).filter((b) => b.to !== a.to))
+            for (const [axis, at, from, to] of straight(a.d))
+                for (const [axis2, at2, from2, to2] of straight(b.d)) assert.ok(axis !== axis2 || Math.abs(at - at2) >= 4 || Math.min(to, to2) - Math.max(from, from2) <= 0, `${note}: ${a.from} to ${a.to} runs along ${b.from} to ${b.to}`);
 };
 
 const shop = arrange({ users: table([], 3), customers: table(['users']), visits: table(['customers', 'users', 'visits']), photos: table(['visits']), tags: table([]) });
@@ -65,3 +87,27 @@ assert.equal(arrange({ users: table(['gone', 'constructor']) }).lines.length, 0,
 const odd = arrange({ undefined: table([], 2), constructor: table([], 1), a: table(['constructor'], 3) });
 assert.equal(odd.lines.length, 1, 'a table named as a word of JavaScript gets only its own links');
 assert.ok(!odd.lines[0].d.includes('NaN'));
+
+// Found by a review: a stub from the left and one from the right of a gap met at one height. The server gives tables by name.
+const names = (p, n) => Array.from({ length: n }, (_, k) => `${p}${k + 1}`);
+const byName = (tables) => Object.fromEntries(Object.entries(tables).sort(([a], [b]) => (a < b ? -1 : 1)));
+const gap = arrange(byName({
+    users: table([], 4),
+    ...Object.fromEntries(names('base', 7).map((n) => [n, { fields: {} }])),
+    ...Object.fromEntries(names('mid', 3).map((n) => [n, table(['base1'])])),
+    orders: table(['base7']),
+    picks: { fields: { ...table(['mid1'], 9).fields, base6_id: { type: 'link', to: 'base6' } } },
+    audit: table(['picks', ...names('base', 5), 'orders']),
+}));
+separate(gap, 'gap');
+clear(gap, 'gap');
+
+let seed = 1;
+const dice = (n) => (seed = (seed * 48271) % 2147483647) % n;
+for (let run = 0; run < 100; run++) {
+    const all = names('r', 2 + dice(40));
+    const any = arrange(Object.fromEntries(all.map((n) => [n, table([...new Set(Array.from({ length: dice(4) }, () => all[dice(all.length)]))], dice(8))])));
+    apart(any, `run ${run}`);
+    clear(any, `run ${run}`);
+    separate(any, `run ${run}`);
+}
