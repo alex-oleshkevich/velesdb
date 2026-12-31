@@ -1,11 +1,11 @@
-import { addPasskey, api, ask, av, bare, bars, btn, can, closed, code, copy, day, draw, redrawWith, edit, forget, form, get, go, grid, html, ib, icon, input, kv, label, loadSchema, many, me, mono, none, num, pane, passkey, pin, pins, post, project, query, read, save, schema, sec, setChange, show, size, st, start, sure, sw, tag, titleOf, toast, turnTo, when } from '/studio/app.js';
+import { addPasskey, api, ask, av, bare, bars, btn, can, closed, code, copy, day, draw, redrawWith, edit, forget, form, get, go, grid, html, ib, icon, input, kv, label, loadSchema, many, me, mono, NEW, none, num, pane, passkey, pin, pins, post, project, query, read, save, schema, sec, setChange, setCounts, show, size, st, start, sure, sw, tag, titleOf, toast, turnTo, when } from '/studio/app.js';
 
 export const screens = {};
 const enc = encodeURIComponent;
 /** A form for whoever may save it, and plain values for the others. */
 const editor = (fields, ok, o = {}) => {
     if (can(o.role || 'developer')) return form(fields, ok, o);
-    return kv(fields.filter((f) => f.name).map((f) => [f.label, typeof f.value === 'boolean' || f.type === 'bool' ? (f.value ? 'Yes' : 'No') : String(f.value ?? '')]));
+    return kv(fields.filter((f) => f.name).map((f) => [f.label, typeof f.value === 'boolean' || f.type === 'bool' ? (f.value ? 'Yes' : 'No') : String(f.value ?? '') || (f.ph === 'Closed' && f.ph)]));
 };
 const device = (a) => {
     const at = (l) => l.find(([k]) => a.includes(k))?.[1];
@@ -15,6 +15,7 @@ const device = (a) => {
 };
 const named = (v) => {
     if (!v.name?.trim()) throw { message: '', fields: { name: 'is required' } };
+    if (v.name.trim() === NEW) throw { message: '', fields: { name: 'is taken by the studio' } };
 };
 async function totp() {
     const t = await post('/auth/totp');
@@ -90,7 +91,7 @@ const findings = (l) =>
             { h: '', r: true, m: 'e', v: (r) => (r.kind === 'slow' ? `${num(r.ms)} ms` : '') },
         ],
         l,
-        { none: none('No findings'), href: (r) => (r.kind === 'open' || r.kind === 'personal_open' ? `#rules/${r.at.split('.')[0]}` : r.kind === 'no_backup' ? '#backups' : r.kind === 'no_mfa' ? '#team' : `#logs?search=${enc(r.at)}`) },
+        { none: none('No findings'), href: (r) => (r.kind === 'open' || r.kind === 'personal_open' ? (r.kind === 'open' && r.at.startsWith('channels.') ? `#channels/${enc(r.at.slice(9))}` : `#rules/${r.at.split('.')[0]}`) : r.kind === 'no_backup' ? '#backups' : r.kind === 'no_mfa' ? '#team' : `#logs?search=${enc(r.at)}`) },
     );
 const HOUR = 36e5;
 screens.overview = async () => {
@@ -102,7 +103,7 @@ screens.overview = async () => {
         return o.hours.find((h) => Date.parse(h.at) === at) || { at, requests: 0, errors: 0 };
     });
     const link = (to, n, what, c) => html`<a href="#${to}" class="${c}" aria-label="${what}: ${n}">${n}</a>`;
-    project.counts = Object.fromEntries(o.tables.map((t) => [t.name, t.rows]));
+    setCounts(o.tables);
     return {
         title: 'Today',
         main: html`<div class="panes">${pane(8, 'Requests', html`<div class="pad">${o.hours.length ? bars(hours, [{ name: 'failed', c: 'bad', v: (r) => r.errors }, { name: 'ok', c: 'blue', v: (r) => r.requests - r.errors }], (r) => new Date(r.at).toTimeString().slice(0, 5)) : none('No requests yet')}</div>`, html`<span class="faint">${num(o.requests.count)}</span>`)}${pane(
@@ -133,7 +134,7 @@ const newTable = () =>
     });
 screens.tables = async () => {
     const o = await get('/admin/overview');
-    project.counts = Object.fromEntries(o.tables.map((t) => [t.name, t.rows]));
+    setCounts(o.tables);
     const rows = Object.entries(schema().tables);
     const views = Object.entries(schema().views || {});
     const mark = (n) => !project.schema.tables[n] && tag('New', 'b');
@@ -760,7 +761,7 @@ screens.data = async ([t, id], q) => {
         },
         pin: () => (pin(t), draw()),
     };
-    if (id === 'new') {
+    if (id === NEW) {
         side = html`${sec('New record', ib('x', 'Close', { href: `#${base}${keep}` }))}${form(Object.entries(def.fields).filter(([, f]) => !made(f)).map(([n, f]) => field(n, f, f.default)), 'Create')}`;
         on.save = async (v) => {
             const r = await post(`/api/${enc(t)}`, values(def, v));
@@ -797,12 +798,12 @@ ${view === 'json' ? code(JSON.stringify(r, null, 2), 'json') : view === 'history
     const asName = q.as && (q.as === 'visitor' ? 'visitor' : await person(q.as));
     return {
         title: t, sec: 'data', at: base, tabs: tabs(t, 'data', q), detail: !!id, back: id ? base + keep : 'tables', w: 380, side, on,
-        acts: [can('developer') && !q.as && btn('Import', { i: 'upload', do: 'import' }), btn('Export', { i: 'download', do: 'export' }), btn(pins().includes(t) ? 'Unpin' : 'Pin', { i: 'pin', do: 'pin' }), (def.options?.trash || def.options?.history) && t !== 'users' && btn('Trash', { i: 'trash-2', href: `#trash/${enc(t)}` }), can('developer') && !q.as && t !== 'users' && btn('New', { i: 'plus', k: 'p', href: `#${base}/new${keep}` })],
+        acts: [can('developer') && !q.as && btn('Import', { i: 'upload', do: 'import' }), btn('Export', { i: 'download', do: 'export' }), btn(pins().includes(t) ? 'Unpin' : 'Pin', { i: 'pin', do: 'pin' }), (def.options?.trash || def.options?.history) && t !== 'users' && btn('Trash', { i: 'trash-2', href: `#trash/${enc(t)}` }), can('developer') && !q.as && t !== 'users' && btn('New', { i: 'plus', k: 'p', href: `#${base}/${NEW}${keep}` })],
         bar: check.size
             ? html`<b>${check.size} selected</b>${can('developer') && html`${btn('Change', { i: 'pencil', do: 'changeMany' })}${btn('Delete', { i: 'trash-2', k: 'd', do: 'dropMany' })}`}${btn('Cancel', { k: 'g', do: 'uncheck' })}`
             : html`<form data-form="filter" class="expr ${wrong ? 'wrong' : ''}">${icon('list-filter')}<input name="filter" aria-label="Filter" value="${q.filter}" placeholder='status == "open"' spellcheck="false"></form><form data-form="filter" class="in" style="width:170px;flex:none">${icon('search')}<input name="search" aria-label="Search" placeholder="Search" value="${q.search}"></form>${btn(q.as ? `As ${asName}` : 'As admin', { i: 'eye', k: q.as ? 'a' : '', do: q.as ? 'unas' : 'as' })}`,
         note: wrong && html`<div class="note bad page">${icon('circle-alert')}<span>${wrong}</span></div>`,
-        main: grid(cols, page.data, { cells: true, check: can('developer') && check, id: (r) => r.id, at: id, href: (r) => `#${base}/${enc(r.id)}${keep}`, none: wrong ? html`` : none(q.filter || q.search ? 'No records match' : q.as ? `${asName} sees no records` : 'No records yet', can('developer') && !q.as && t !== 'users' && !q.filter && btn('New', { i: 'plus', href: `#${base}/new` })) }),
+        main: grid(cols, page.data, { cells: true, check: can('developer') && check, id: (r) => r.id, at: id, href: (r) => `#${base}/${enc(r.id)}${keep}`, none: wrong ? html`` : none(q.filter || q.search ? 'No records match' : q.as ? `${asName} sees no records` : 'No records yet', can('developer') && !q.as && t !== 'users' && !q.filter && btn('New', { i: 'plus', href: `#${base}/${NEW}` })) }),
         foot: html`<span>${page.count_exact === false ? 'over ' : ''}${many(page.count, 'record')}</span><span class="sp"></span>${page.prev && btn('Previous', { do: 'prev' })}${page.next && btn('Next', { do: 'next' })}`,
     };
 };
@@ -865,14 +866,14 @@ screens.fields = async ([t, n]) => {
     if (!def) return { title: t, sec: 'data', main: none('No such table') };
     const base = `fields/${enc(t)}`;
     const o = def.options || {};
-    const f = n && n !== 'new' ? def.fields[n] : { type: 'text' };
+    const f = n && n !== NEW ? def.fields[n] : { type: 'text' };
     const [at, typed] = screens.fields.typed || [];
     const was = (k, v) => (at === `${t}.${n}` && k in typed ? typed[k] : v);
     const kind = was('type', f?.type);
     const on = {
         kind: (el) => ((screens.fields.typed = [`${t}.${n}`, read(el.closest('form'))]), draw()),
         save: async (v) => {
-            const next = toField({ ...v, type: kind }, n === 'new' ? {} : f);
+            const next = toField({ ...v, type: kind }, n === NEW ? {} : f);
             const name = v.name.trim();
             if (name !== n && def.fields[name]) throw { message: '', fields: { name: 'already exists' } };
             await edit(
@@ -882,9 +883,9 @@ screens.fields = async ([t, n]) => {
                     if (k < 0) l.push([name, next]);
                     else l[k] = [name, next];
                     s.tables[t].fields = Object.fromEntries(l);
-                    if (n !== 'new' && name !== n) for (const i of s.tables[t].indexes || []) i.fields = i.fields.map((x) => (x === n ? name : x));
+                    if (n !== NEW && name !== n) for (const i of s.tables[t].indexes || []) i.fields = i.fields.map((x) => (x === n ? name : x));
                 },
-                n !== 'new' && name !== n ? { table: t, from: n, to: name } : null,
+                n !== NEW && name !== n ? { table: t, from: n, to: name } : null,
                 { [`${t}.${name}.default`]: 'default', [`${t}.${name}`]: /^[a-z][a-z0-9_]{0,27}$/.test(name) ? 'type' : 'name', [`${t}.${name}.read`]: 'read', [`${t}.${name}.write`]: 'write', [`${t}.${name}.pattern`]: 'pattern', [`${t}.${name}.check`]: 'check', [`${t}.${name}.computed`]: 'computed' },
             );
             go(base);
@@ -916,7 +917,7 @@ screens.fields = async ([t, n]) => {
                 const next = Object.fromEntries(Object.entries({ search: list(v.search), trash: Number(v.trash) || 0, history: Number(v.history) || 0, expire: v.expire.trim() }).filter(([, x]) => (Array.isArray(x) ? x.length : x)));
                 return edit((s) => (s.tables[t].options = next), null, Object.fromEntries(['search', 'trash', 'history', 'expire'].map((k) => [`${t}.options.${k}`, k])));
             }).then((ok) => ok && draw()),
-        dropIndex: async (el) => (await edit((s) => s.tables[t].indexes.splice(el.dataset.v, 1)), draw()),
+        dropIndex: (el) => sure(`Delete the index on ${def.indexes[el.dataset.v].fields.join(', ')}`, 'Delete', () => edit((s) => s.tables[t].indexes.splice(el.dataset.v, 1))).then((ok) => ok && draw()),
     };
     const lim = ['text', 'markdown', 'int', 'float', 'decimal', 'choices', 'files'].includes(kind);
     const fills = [['', 'Sent by the caller'], ...(['text', 'int', 'float', 'decimal', 'bool'].includes(kind) ? [['computed', 'Computed']] : []), ...(['datetime', 'uuid'].includes(kind) ? [['create', 'Set on create']] : []), ...(kind === 'datetime' ? [['update', 'Set on every change']] : [])];
@@ -924,9 +925,9 @@ screens.fields = async ([t, n]) => {
     const own = !fill;
     // The choice changes which inputs there are.
     const again = (name, label, options, value) => html`<label class="field"><span>${label}</span><span class="in"><select name="${name}" data-change="kind">${options.map(([k, l]) => html`<option value="${k}" ${k === value ? html`selected` : ''}>${l}</option>`)}</select></span><span class="bad" data-bad="${name}"></span></label>`;
-    const side = n && f && html`${sec(n === 'new' ? 'New field' : n, ib('x', 'Close', { href: `#${base}` }))}${editor(
+    const side = n && f && html`${sec(n === NEW ? 'New field' : n, ib('x', 'Close', { href: `#${base}` }))}${editor(
         [
-            { name: 'name', label: 'Name', value: was('name', n === 'new' ? '' : n) },
+            { name: 'name', label: 'Name', value: was('name', n === NEW ? '' : n) },
             again('type', 'Type', KINDS.map((k) => [k, k]), kind),
             ...(kind === 'link' ? [{ name: 'to', label: 'Table', type: 'select', options: Object.keys(schema().tables), value: was('to', f.to) }, { name: 'on_delete', label: 'When it is deleted', type: 'select', options: [['block', 'Refuse'], ['clear', 'Clear the link'], ['cascade', 'Delete this record too']], value: was('on_delete', f.on_delete) }] : []),
             ...(['choice', 'choices'].includes(kind) ? [{ name: 'choices', label: 'Values', value: was('choices', f.choices?.join(', ')), ph: 'open, done' }] : []),
@@ -947,11 +948,11 @@ screens.fields = async ([t, n]) => {
             { name: 'note', label: 'Description', value: was('note', f.note) },
         ],
         'Save',
-        { extra: n !== 'new' && html`${btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>` },
+        { extra: n !== NEW && html`${btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>` },
     )}`;
     return {
         title: t, sec: 'data', at: `data/${enc(t)}`, tabs: tabs(t, 'fields'), detail: !!side, back: side ? base : 'tables', side, on, w: 340,
-        acts: can('developer') ? [t !== 'users' && btn('Rename', { i: 'pencil', do: 'renameTable' }), t !== 'users' && btn('Delete', { i: 'trash-2', k: 'd', do: 'dropTable' }), btn('New field', { i: 'plus', k: 'p', href: `#${base}/new` })] : [],
+        acts: can('developer') ? [t !== 'users' && btn('Rename', { i: 'pencil', do: 'renameTable' }), t !== 'users' && btn('Delete', { i: 'trash-2', k: 'd', do: 'dropTable' }), btn('New field', { i: 'plus', k: 'p', href: `#${base}/${NEW}` })] : [],
         main: html`${grid(
             [
                 { h: 'Name', m: 't', v: ([k, x]) => html`${icon(KICON[x.type])} ${k} ${state(t, k)}` },
@@ -1023,7 +1024,7 @@ screens.access = async () => {
         title: 'Access',
         acts: [can('developer') && btn('Try as a visitor', { i: 'flask-conical', do: 'probe' })],
         on: { probe: async () => show('Visitor', grid([{ h: 'Table', m: 't', v: (r) => r.table }, { h: 'Rows read', m: 's', v: (r) => did(r.read), small: (r) => ACTS.map((a) => (r[a] === null ? `${a} unknown` : r[a] && (r[a] === true ? a : `${a} ${num(r[a])}`))).filter(Boolean).join(', ') || 'Nothing' }, ...ACTS.slice(1).map((a) => ({ h: a[0].toUpperCase() + a.slice(1), v: (r) => did(r[a]) }))], (await post('/admin/access/probe', {})).data)) },
-        main: html`<div class="even">${m.tables.map((t) => html`${sec(html`<a href="#rules/${enc(t.table)}">${t.table}</a>`)}${grid([{ h: 'Role', m: 't', v: (r) => r.role || 'visitor' }, ...roleCols], t.roles)}`)}</div>`,
+        main: html`<div class="even">${m.tables.map((t) => html`${sec(html`<a href="#rules/${enc(t.table)}">${t.table}</a>`)}${grid([{ h: 'Role', m: 't', v: (r) => r.role || 'visitor' }, ...roleCols], t.roles)}`)}${m.channels.map((c) => html`${sec(html`<a href="#channels/${enc(c.channel)}">${c.channel}</a>`, tag('Channel'))}${grid([{ h: 'Role', m: 't', v: (r) => r.role || 'visitor' }, { h: 'Listen', m: 's', v: (r) => cellWord(r.listen), small: (r) => ['listen', 'say'].filter((a) => r[a] !== 'never').map((a) => (a === 'say' ? 'send' : a) + (r[a] === 'some' ? ' by rule' : '')).join(', ') || 'No access' }, { h: 'Send', v: (r) => cellWord(r.say) }], c.roles)}`)}</div>`,
     };
 };
 screens.roles = async ([n]) => {
@@ -1031,18 +1032,42 @@ screens.roles = async ([n]) => {
     const r = roles[n];
     return {
         title: 'Roles', detail: !!n, back: n && 'roles', at: 'roles',
-        acts: [can('developer') && btn('New role', { i: 'plus', k: 'p', href: '#roles/new' })],
+        acts: [can('developer') && btn('New role', { i: 'plus', k: 'p', href: `#roles/${NEW}` })],
         on: {
             save: async (v) => {
-                if (n === 'new') named(v);
-                if (n === 'new' && roles[v.name]) throw { message: '', fields: { name: 'already exists' } };
-                await edit((s) => (s.roles[n === 'new' ? v.name : n] = { can: v.can.split(',').map((x) => x.trim()).filter(Boolean), mfa: v.mfa }), null, { [`roles.${v.name}`]: 'name' });
+                if (n === NEW) named(v);
+                if (n === NEW && roles[v.name]) throw { message: '', fields: { name: 'already exists' } };
+                await edit((s) => (s.roles[n === NEW ? v.name : n] = { can: v.can.split(',').map((x) => x.trim()).filter(Boolean), mfa: v.mfa }), null, { [`roles.${v.name}`]: 'name' });
                 go('roles');
             },
-            drop: async () => (await edit((s) => delete s.roles[n]), go('roles')),
+            drop: () => sure(`Delete ${n}`, 'Delete', () => edit((s) => delete s.roles[n])).then((ok) => ok && go('roles')),
         },
         main: grid([{ h: 'Role', m: 't', v: ([k]) => k }, { h: 'Permissions', m: 's', v: ([, x]) => mono((x.can || []).join(', ')) }, { h: 'Two-factor', m: 'e', v: ([, x]) => x.mfa && icon('check') }], Object.entries(roles), { href: ([k]) => `#roles/${enc(k)}`, id: ([k]) => k, at: n }),
-        side: n && html`${sec(n === 'new' ? 'New role' : n, ib('x', 'Close', { href: '#roles' }))}${editor([...(n === 'new' ? [{ name: 'name', label: 'Name' }] : []), { name: 'can', label: 'Permissions', type: 'area', value: (r?.can || []).join(', '), ph: 'visits:create' }, { name: 'mfa', label: 'Require two-factor', type: 'bool', value: r?.mfa }], 'Save', { extra: n !== 'new' && html`${btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>` })}`,
+        side: n && html`${sec(n === NEW ? 'New role' : n, ib('x', 'Close', { href: '#roles' }))}${editor([...(n === NEW ? [{ name: 'name', label: 'Name' }] : []), { name: 'can', label: 'Permissions', type: 'area', value: (r?.can || []).join(', '), ph: 'visits:create' }, { name: 'mfa', label: 'Require two-factor', type: 'bool', value: r?.mfa }], 'Save', { extra: n !== NEW && html`${btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>` })}`,
+    };
+};
+screens.channels = async ([n]) => {
+    const all = schema().channels;
+    const fresh = n === NEW;
+    const c = fresh ? can('developer') && {} : all[n];
+    if (n && !c) return { title: n, sec: 'data', at: 'channels', back: 'channels', main: none('No such channel') };
+    const rule = (x) => (x ? mono(x) : html`<span class="faint">Closed</span>`);
+    return {
+        title: 'Channels', sec: 'data', at: 'channels', detail: !!n, back: n ? 'channels' : 'tables', w: 400,
+        acts: [can('developer') && btn('New channel', { i: 'plus', k: 'p', href: `#channels/${NEW}` })],
+        on: {
+            save: async (v) => {
+                if (fresh) named(v);
+                const name = fresh ? v.name.trim() : n;
+                if (fresh && all[name]) throw { message: '', fields: { name: 'already exists' } };
+                const next = Object.fromEntries(['listen', 'say'].map((k) => [k, v[k].trim()]).filter(([, x]) => x));
+                await edit((s) => (s.channels[name] = next), null, { [`channels.${name}`]: 'name', [`channels.${name}.listen`]: 'listen', [`channels.${name}.say`]: 'say' });
+                go('channels');
+            },
+            drop: () => sure(`Delete ${n}`, 'Delete', () => edit((s) => delete s.channels[n])).then((ok) => ok && go('channels')),
+        },
+        main: grid([{ h: 'Channel', m: 't', v: ([k]) => html`${k} ${!project.schema.channels[k] && tag('New', 'b')}` }, { h: 'Listen', m: 's', v: ([, x]) => rule(x.listen), small: ([, x]) => html`Listen ${rule(x.listen)}, send ${rule(x.say)}` }, { h: 'Send', v: ([, x]) => rule(x.say) }], Object.entries(all), { href: ([k]) => `#channels/${enc(k)}`, id: ([k]) => k, at: n }),
+        side: n && html`${sec(fresh ? 'New channel' : n, ib('x', 'Close', { href: '#channels' }))}${editor([...(fresh ? [{ name: 'name', label: 'Name', ph: 'room' }] : []), { name: 'listen', label: 'Listen rule', type: 'area', rows: 3, value: c.listen, ph: 'Closed' }, { name: 'say', label: 'Send rule', type: 'area', rows: 3, value: c.say, ph: 'Closed' }], 'Save', { extra: !fresh && html`${btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>` })}`,
     };
 };
 screens.api = async ([t], q) => {
@@ -1069,7 +1094,7 @@ screens.api = async ([t], q) => {
 
 /* changes */
 const kept = (t, r) => (r.backup ? `${t}, backup ${r.backup}` : t);
-const wider = (l) => grid([{ h: 'Table', m: 't', v: (w) => w.table }, { h: 'Action', m: 's', v: (w) => w.action }, { h: 'Role', m: 's', v: (w) => w.role || html`<b class="attn">visitor</b>` }, { h: 'Before', v: (w) => cellWord(w.was) }, { h: 'After', m: 'e', v: (w) => (w.open ? html`<b class="attn">${cellWord(w.now)}</b>` : cellWord(w.now)) }], l);
+const wider = (l) => grid([{ h: 'Place', m: 't', v: (w) => w.table }, { h: 'Action', m: 's', v: (w) => w.action }, { h: 'Role', m: 's', v: (w) => w.role || html`<b class="attn">visitor</b>` }, { h: 'Before', v: (w) => cellWord(w.was) }, { h: 'After', m: 'e', v: (w) => (w.open ? html`<b class="attn">${cellWord(w.now)}</b>` : cellWord(w.now)) }], l);
 screens.changes = async ([n]) => {
     if (!n) {
         const [l, m] = await Promise.all([get('/admin/changes'), get('/admin/migrations')]);
@@ -1104,7 +1129,7 @@ screens.changes = async ([n]) => {
                     async (r) => r && (mine && setChange(''), await loadSchema(), toast(kept(`Applied in ${num(r.took_ms)} ms`, r)), go('changes')),
                 ),
         },
-        note: c.conflicts.length ? html`<div class="note bad">${icon('circle-alert')}<span>Also changed on main: ${c.conflicts.join(', ')}</span></div>` : c.problems.length ? html`<div class="note bad">${icon('circle-alert')}<span>${c.problems.map((p) => html`<div>${p.at}: ${p.problem}</div>`)}</span></div>` : opens ? html`<div class="note">${icon('shield-alert')}<span>Opens a table to everyone</span></div>` : '',
+        note: c.conflicts.length ? html`<div class="note bad">${icon('circle-alert')}<span>Also changed on main: ${c.conflicts.join(', ')}</span></div>` : c.problems.length ? html`<div class="note bad">${icon('circle-alert')}<span>${c.problems.map((p) => html`<div>${p.at}: ${p.problem}</div>`)}</span></div>` : opens ? html`<div class="note">${icon('shield-alert')}<span>Opens access to everyone</span></div>` : '',
         main: c.empty ? none('No changes') : code(c.migration, 'toml', (l) => (/^\[?\[?drop_/.test(l) ? 'del' : '')),
         side: c.wider.length + c.narrower.length > 0 && html`${c.wider.length > 0 && html`${sec('More access')}${wider(c.wider)}`}${c.narrower.length > 0 && html`${sec('Less access')}${wider(c.narrower)}`}`,
     };
@@ -1241,14 +1266,14 @@ async function runSql(how) {
 /** A list with a side form for one thing: used by everything that is a name and a few fields. */
 const book = (key, o) => async ([n], q) => {
     const list = (await get(o.path)).data;
-    const it = n && n !== 'new' ? list.find((x) => x[o.id] === n) : {};
+    const it = n && n !== NEW ? list.find((x) => x[o.id] === n) : {};
     return {
         title: o.title, detail: !!n, back: n && key, at: key, w: o.w || 380,
-        acts: [o.add !== false && can(o.role || 'developer') && btn(o.new, { i: 'plus', k: 'p', href: `#${key}/new` })],
+        acts: [o.add !== false && can(o.role || 'developer') && btn(o.new, { i: 'plus', k: 'p', href: `#${key}/${NEW}` })],
         on: {
             save: async (v) => {
-                if (n === 'new' && 'name' in v) named(v);
-                const r = await o.save(v, it, n === 'new');
+                if (n === NEW && 'name' in v) named(v);
+                const r = await o.save(v, it, n === NEW);
                 toast('Saved');
                 if (r?.once) {
                     await new Promise((ok) => show('Shown only once', html`<div class="keycard">${r.once}</div><div class="end">${btn('Copy', { i: 'copy', do: 'copy', v: r.once })}</div>`).addEventListener('close', ok));
@@ -1259,7 +1284,7 @@ const book = (key, o) => async ([n], q) => {
             ...o.on?.(it, n),
         },
         main: grid(o.cols, list, { href: (r) => `#${key}/${enc(r[o.id])}`, id: (r) => r[o.id], at: n }),
-        side: n && it && html`${sec(n === 'new' ? o.new : it[o.name || o.id], ib('x', 'Close', { href: `#${key}` }))}${n === 'new' || o.change !== false ? editor(o.fields(it, n === 'new'), 'Save', { role: o.role, extra: n !== 'new' && html`${o.extra?.(it)}${btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>` }) : html`${o.view(it)}${can(o.role || 'developer') && !o.gone?.(it) && html`<div class="end">${btn('Delete', { k: 'd', do: 'drop' })}</div>`}`}`,
+        side: n && it && html`${sec(n === NEW ? o.new : it[o.name || o.id], ib('x', 'Close', { href: `#${key}` }))}${n === NEW || o.change !== false ? editor(o.fields(it, n === NEW), 'Save', { role: o.role, extra: n !== NEW && html`${o.extra?.(it)}${btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>` }) : html`${o.view(it)}${can(o.role || 'developer') && !o.gone?.(it) && html`<div class="end">${btn('Delete', { k: 'd', do: 'drop' })}</div>`}`}`,
     };
 };
 const list = (s) => s.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
@@ -1285,7 +1310,7 @@ screens.people = async ([id], q) => {
     const fields = (u, fresh) => [{ name: 'email', label: 'Email', type: 'email', value: u.email, off: !fresh && closed(uf.email) }, { name: 'name', label: 'Name', value: u.name, off: !fresh && closed(uf.name) }, { name: 'role', label: 'Role', type: 'select', options: [...new Set([...roles, u.role || 'user'])], value: u.role || 'user' }, ...(fresh ? [{ name: 'password', label: 'Password', type: 'password', auto: 'new-password' }, { name: 'invite', label: 'Send an invitation', type: 'bool', value: true }] : [{ name: 'verified', label: 'Address confirmed', type: 'bool', value: u.verified }]), ...extra.map(([n, f]) => field(n, f, fresh ? u[n] : seen(f, u[n])))];
     const row = (v) => ({ ...values(project.schema.tables.users, v), role: v.role });
     let side;
-    if (id === 'new') {
+    if (id === NEW) {
         side = html`${sec('New user', ib('x', 'Close', { href: `#people${keep}` }))}${form(fields({}, true), 'Create')}`;
         on.save = async (v) => (await post('/admin/people', { ...row(v), password: v.password, invite: v.invite }), toast('Created'), go(`people${keep}`));
     } else if (id) {
@@ -1316,7 +1341,7 @@ ${view === 'sessions' && grid([{ h: 'Device', m: 't', v: (s) => device(s.agent) 
     }
     return {
         title: 'Users', at: 'people', detail: !!id, back: id && `people${keep}`, on, side, w: 380,
-        acts: [can('developer') && btn('New user', { i: 'plus', k: 'p', href: `#people/new${keep}` })],
+        acts: [can('developer') && btn('New user', { i: 'plus', k: 'p', href: `#people/${NEW}${keep}` })],
         bar: html`<form data-form="seek" class="expr">${icon('search')}<input name="search" aria-label="Search" placeholder="Name or email" value="${q.search}"></form>`,
         main: grid(
             [
@@ -1419,13 +1444,13 @@ screens.retention = async () => {
 /* mail */
 screens.templates = async ([n]) => {
     const l = (await get('/admin/templates')).data;
-    const t = n && n !== 'new' ? await get(`/admin/templates/${enc(n)}`) : { subject: '', text: '', html: '' };
+    const t = n && n !== NEW ? await get(`/admin/templates/${enc(n)}`) : { subject: '', text: '', html: '' };
     const own = l.find((x) => x.name === n)?.updated_at;
     return {
         title: 'Templates', at: 'templates', detail: !!n, back: n && 'templates', w: 520,
-        acts: [can('developer') && btn('New template', { i: 'plus', k: 'p', href: '#templates/new' })],
+        acts: [can('developer') && btn('New template', { i: 'plus', k: 'p', href: `#templates/${NEW}` })],
         on: {
-            save: async (v) => (n === 'new' && named(v), await api('PUT', `/admin/templates/${enc(n === 'new' ? v.name : n)}`, v), toast('Saved'), go('templates')),
+            save: async (v) => (n === NEW && named(v), await api('PUT', `/admin/templates/${enc(n === NEW ? v.name : n)}`, v), toast('Saved'), go('templates')),
             drop: () => sure(`Delete ${n}`, 'Delete', () => api('DELETE', `/admin/templates/${enc(n)}`)).then((ok) => ok && go('templates')),
             preview: async (el) => {
                 const v = read(el.closest('form'));
@@ -1439,10 +1464,10 @@ screens.templates = async ([n]) => {
             },
         },
         main: grid([{ h: 'Name', m: 't', v: (r) => r.name }, { h: 'Subject', m: 's', v: (r) => r.subject }, { h: 'Updated', r: true, m: 'e', v: (r) => when(r.updated_at) }], l, { href: (r) => `#templates/${enc(r.name)}`, id: (r) => r.name, at: n }),
-        side: n && html`${sec(n === 'new' ? 'New template' : n, ib('x', 'Close', { href: '#templates' }))}${editor(
-            [...(n === 'new' ? [{ name: 'name', label: 'Name' }] : []), { name: 'subject', label: 'Subject', value: t.subject }, { name: 'text', label: 'Text', type: 'area', rows: 8, value: t.text }, { name: 'html', label: 'HTML', type: 'area', rows: 8, value: t.html }, { name: 'params', label: 'Test parameters', type: 'area', rows: 3, value: '{"link": "https://example.com", "code": "123456", "minutes": 15}' }],
+        side: n && html`${sec(n === NEW ? 'New template' : n, ib('x', 'Close', { href: '#templates' }))}${editor(
+            [...(n === NEW ? [{ name: 'name', label: 'Name' }] : []), { name: 'subject', label: 'Subject', value: t.subject }, { name: 'text', label: 'Text', type: 'area', rows: 8, value: t.text }, { name: 'html', label: 'HTML', type: 'area', rows: 8, value: t.html }, { name: 'params', label: 'Test parameters', type: 'area', rows: 3, value: '{"link": "https://example.com", "code": "123456", "minutes": 15}' }],
             'Save',
-            { role: KEYED.includes(n) ? 'owner' : 'developer', extra: html`${own && btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>${btn('Preview', { do: 'preview' })}${n !== 'new' && btn('Send a test', { do: 'send' })}` },
+            { role: KEYED.includes(n) ? 'owner' : 'developer', extra: html`${own && btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>${btn('Preview', { do: 'preview' })}${n !== NEW && btn('Send a test', { do: 'send' })}` },
         )}`,
     };
 };

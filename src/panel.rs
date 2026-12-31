@@ -5,6 +5,7 @@ use crate::db::Who;
 use crate::error::{Error, Result};
 use crate::http::{Body2, Caller, St, redirect, set_cookie};
 use crate::jobs;
+use crate::services::{BlobStore, Disk};
 use crate::sql::Dialect;
 use crate::value::{Row, iso, now_ms};
 use anyhow::{Context, bail, ensure};
@@ -15,7 +16,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path as File, PathBuf};
@@ -27,6 +28,8 @@ const FIRST_PORT: i64 = 18_100;
 const TOKEN_MS: i64 = 60_000;
 
 const FILE: &str = "compose.yaml";
+/// Where in its data folder a panel keeps a folder for each instance.
+const FOLDER: &str = "instances";
 const POSTGRES: &str = "pgvector/pgvector:0.8.3-pg18";
 /// A database of its own on the Postgres server of the team.
 const SHARED: &str = "Shared Postgres";
@@ -179,7 +182,7 @@ impl Panel {
             .timeout(Duration::from_secs(4))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        let folder = std::path::absolute(data)?.join("instances");
+        let folder = std::path::absolute(data)?.join(FOLDER);
         Ok(Panel { setup, folder, work: Mutex::default(), http })
     }
 }
@@ -640,14 +643,63 @@ async fn add(State(app): St, c: Caller, Body2(n): Body2<New>) -> Out {
     done.map_err(|_| Error::internal("the new instance was not made"))?
 }
 
+fn good_name(name: &str) -> bool {
+    name.len() <= 40
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && !name.ends_with('-')
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// The compose files of the instances the panel made, by name. They hold passwords and keys: only a sealed copy takes them.
+pub async fn composes(app: &App, tx: &mut crate::db::Tx) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut files = BTreeMap::new();
+    let Some(p) = &app.panel else { return Ok(files) };
+    for r in tx.query("select name from _instances where host is not null", &[]).await? {
+        let path = p.folder.join(r[0].text()).join(FILE);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                files.insert(r[0].text(), text);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::warn!("the copy has no {}, it is gone", path.display());
+            }
+            Err(e) => return Err(anyhow::Error::from(e).context(format!("cannot read {}", path.display()))),
+        }
+    }
+    Ok(files)
+}
+
+/// Comes before the database is filled: a restore that cannot write stops while it can still be run again.
+pub fn compose_folders(data: &File, files: &BTreeMap<String, String>) -> anyhow::Result<()> {
+    for name in files.keys() {
+        ensure!(good_name(name), "the backup names an instance {name:?}");
+        let dir = data.join(FOLDER).join(name);
+        crate::app::private_dir(&dir).with_context(|| format!("cannot make {}", dir.display()))?;
+        if !dir.join(FILE).try_exists()? {
+            tempfile::tempfile_in(&dir).with_context(|| format!("cannot write into {}", dir.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// A file that is there stays: it is newer than the copy.
+pub async fn put_composes(data: &File, files: &BTreeMap<String, String>) -> anyhow::Result<()> {
+    let folder = Disk(data.join(FOLDER));
+    for (name, text) in files {
+        let path = folder.0.join(name).join(FILE);
+        if path.try_exists()? {
+            eprintln!("{} is there, the copy does not replace it", path.display());
+        } else {
+            folder.put(&format!("{name}/{FILE}"), text.clone().into_bytes()).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn register(app: &Arc<App>, who: &str, n: New) -> Out {
     let p = panel(app)?;
     let _one = app.migrating.lock().await;
-    let good = n.name.len() <= 40
-        && n.name.starts_with(|c: char| c.is_ascii_lowercase())
-        && !n.name.ends_with('-')
-        && n.name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    if !good {
+    if !good_name(&n.name) {
         return Err(Error::field("name", "is lowercase letters, digits and -"));
     }
     let known = all(app).await?;

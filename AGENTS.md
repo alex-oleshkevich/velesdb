@@ -23,6 +23,7 @@ Load `karpathy-guidelines` before you change code, and also:
 
 - One project is one instance. There are no tenants.
 - Mail, SMS, push, webhooks, S3, sign-in providers and models are a trait and a test implementation. Real connections wait for the user.
+- Everything in a project can be done in the studio, without a file. Files are for functions, migrations and the like, as in Supabase; `schema.toml` is a snapshot nobody has to write.
 - The studio is plain JavaScript without a build step, and it ships inside the binary.
 - Rules are the same on both databases. Postgres turns them into row level security; on SQLite the server adds them to every query.
 

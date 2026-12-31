@@ -56,7 +56,7 @@ expire = "status == 'done' && updated_at < ago('90d')"
 - Dropping a field or a table and `raw` make a backup first.
 - A policy added with `raw` on Postgres stays after later migrations. The names `reader`, `read`, `create`, `update` and `delete` are taken. A table with such a policy is not visible to database logins.
 - `velesdb migration check` runs it on the server and rolls it back.
-- A table opened to everybody needs `--reason`.
+- A table or a channel opened to everybody needs `--reason`.
 - `velesdb migration pull` brings what was applied in the studio into `migrations/` and `schema.toml`. A `schema.toml` with changes of its own stays as it is.
 - `velesdb migration pull --from <postgres url or sqlite file>` starts `schema.toml` from a database made elsewhere, which is only read. It refuses when `schema.toml` already has tables. Read the comments at the top of the file: they name what was skipped, renamed or loosened. Passwords, checks, triggers, row level policies, indexes that are not B-trees, other Postgres schemas and defaults of links stay behind, and `users` fields without a default are not required. The tables have no rules, so they are closed until you write them. Rows are not copied. An address with a password can go in `VELESDB_FROM`.
 - `velesdb migration undo` writes the way back. Dropped data stays in the backup.

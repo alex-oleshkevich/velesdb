@@ -285,7 +285,7 @@ struct Step {
     migration: Option<String>,
     rename_table: Vec<Rename>,
     rename_field: Vec<RenameField>,
-    /// Why a table is opened to everybody. Needed when it is.
+    /// Why a table or a channel is opened to everybody. Needed when it is.
     reason: String,
     /// When the change set was read, so that a save does not undo the edits of somebody else.
     updated_at: String,
@@ -395,7 +395,7 @@ pub async fn apply(app: &App, who: &str, name: &str, m: &Migration, reason: &str
                     )
                 })
                 .collect(),
-            ..Error::new(StatusCode::UNPROCESSABLE_ENTITY, "reason", "this opens a table to everybody, say why")
+            ..Error::new(StatusCode::UNPROCESSABLE_ENTITY, "reason", "this opens access to everybody, say why")
         });
     }
     // Lost data comes back only from a copy made before.
@@ -1940,13 +1940,13 @@ async fn advisor(State(app): St, c: Caller) -> Out {
     admin(&c, "viewer")?;
     let schema = app.schema();
     let mut out = Vec::new();
-    for (tn, t) in &schema.tables {
-        for a in crate::schema::Action::ALL {
-            if access::verdict(&schema, t.rules.get(a), None) == access::Verdict::Always {
-                let level = if a == crate::schema::Action::Read { "warning" } else { "danger" };
-                out.push(json!({ "level": level, "kind": "open", "at": tn, "action": a.name() }));
-            }
+    for ((at, action), rule) in access::places(&schema) {
+        if access::verdict(&schema, rule, None) == access::Verdict::Always {
+            let level = if ["read", "listen"].contains(&action) { "warning" } else { "danger" };
+            out.push(json!({ "level": level, "kind": "open", "at": at, "action": action }));
         }
+    }
+    for (tn, t) in &schema.tables {
         for (n, _) in t.fields.iter().filter(|(_, f)| f.personal && !f.hidden && f.read.is_none()) {
             if access::verdict(&schema, t.rules.read.as_deref(), None) == access::Verdict::Always {
                 out.push(json!({ "level": "danger", "kind": "personal_open", "at": format!("{tn}.{n}") }));
