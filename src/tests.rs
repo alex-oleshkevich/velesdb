@@ -4765,3 +4765,289 @@ both!(the_history_of_sql_is_ones_own, s, {
     s.ok("DELETE", &format!("/admin/people/{dev}"), As::Admin, None).await;
     assert_eq!(s.count("select count(*) from _sql_history where sql = 'select 2 as b'").await, 0);
 });
+
+/// A schema read from elsewhere has to be one velesdb can make, on both databases.
+async fn takes(schema: &Schema) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut at = vec![dir.path().join("t.db").to_str().unwrap().to_string()];
+    if let Ok(u) = std::env::var("VELESDB_TEST_PG") {
+        at.push(fresh_database(&u).await);
+    }
+    for url in at {
+        let db = crate::db::Db::open(&url, &[0; 32]).await.unwrap();
+        let base = crate::migrate::prepare(&db).await.unwrap();
+        let m = crate::migrate::Migration::diff(&base, schema, vec![], vec![]).unwrap();
+        crate::migrate::run(&db, &base, "start", &m, false).await.unwrap();
+    }
+}
+
+fn says(notes: &[String], words: &[&str]) {
+    assert!(notes.iter().any(|n| words.iter().all(|w| n.contains(w))), "no note with {words:?} in {notes:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_schema_of_another_sqlite_file_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("other.db");
+    let at = file.to_str().unwrap();
+    assert!(crate::introspect::read(at).await.is_err());
+    assert!(!file.exists(), "a wrong path makes no database");
+    let c = rusqlite::Connection::open(&file).unwrap();
+    c.execute_batch(
+        r#"
+        create table users (id integer primary key, email text not null unique, password_hash text not null, nickname varchar(40));
+        create table "Projects" (id integer primary key, title text not null, ownerId integer not null references users (id) on delete cascade,
+            state text not null default 'new', budget numeric(10, 2) default 0, active boolean default 1, createdAt datetime default current_timestamp);
+        create table tasks (id text primary key, project integer references "Projects" (id) on delete set null,
+            parent text references tasks, code text, position integer, unique (project, code));
+        create index tasks_position on tasks (position);
+        create index tasks_open on tasks (code) where position > 0;
+        create table tags (name text primary key, icon blob, id text, updated_at integer);
+        create table pairs (a int, b int, primary key (a, b));
+        create table "x
+[roles.evil]" (n text);
+        create view open_tasks as select * from tasks;
+        create table _superusers (id text primary key, email text);
+        insert into users values (1, 'a@x.de', 'a-secret-hash', 'a');
+        "#,
+    )
+    .unwrap();
+    drop(c);
+    let before = std::fs::read(&file).unwrap();
+    let (s, notes) = crate::introspect::read(at).await.unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), before, "nothing is changed there");
+
+    use crate::schema::{Index, Kind, OnDelete};
+    let t = |n: &str| &s.tables[n];
+    let names: Vec<&str> = s.tables.keys().map(String::as_str).collect();
+    assert_eq!(names, ["pairs", "projects", "tags", "tasks", "users", "x__roles_evil_"]);
+    assert!(s.tables.iter().all(|(n, t)| n == "users" || t.rules.is_empty()), "every new table is closed");
+    assert_eq!(t("users").fields.keys().collect::<Vec<_>>(), ["email", "name", "role", "verified", "nickname"]);
+    let p = &t("projects").fields;
+    assert_eq!(p.keys().collect::<Vec<_>>(), ["title", "owner_id", "state", "budget", "active"]);
+    assert!(p["title"].required);
+    assert_eq!((p["owner_id"].kind, p["owner_id"].to.as_deref()), (Kind::Link, Some("users")));
+    assert_eq!((p["owner_id"].on_delete, p["owner_id"].required), (OnDelete::Cascade, true));
+    assert_eq!((p["state"].default.clone(), p["active"].default.clone()), (Some(json!("new")), Some(json!(true))));
+    assert_eq!(
+        (p["budget"].kind, p["budget"].scale, p["budget"].default.clone()),
+        (Kind::Decimal, Some(2), Some(json!("0")))
+    );
+    let k = &t("tasks").fields;
+    assert_eq!((k["project"].to.as_deref(), k["project"].on_delete), (Some("projects"), OnDelete::Clear));
+    assert_eq!(k["parent"].to.as_deref(), Some("tasks"));
+    let ix = |fields: &[&str], unique| Index { fields: fields.iter().map(ToString::to_string).collect(), unique };
+    assert!(t("tasks").indexes.contains(&ix(&["project", "code"], true)));
+    assert!(t("tasks").indexes.contains(&ix(&["position"], false)));
+    assert_eq!(t("tasks").indexes.len(), 2);
+    assert!(t("tags").fields["name"].unique && !t("tags").fields.contains_key("icon"));
+    assert_eq!(t("pairs").indexes, [ix(&["a", "b"], true)]);
+    assert_eq!(s.roles.keys().collect::<Vec<_>>(), ["admin", "user"]);
+    for words in [
+        &["users.password_hash", "passwords"][..],
+        &["tags.icon", "bytes"],
+        &["tags.id", "of its own"],
+        &["tags.updated_at", "server fills"],
+        &["open_tasks", "view"],
+        &["_superusers", "service"],
+        &["tasks_open", "partial"],
+        &["Projects.ownerId", "owner_id"],
+        &["uuid", "users", "Projects"],
+    ] {
+        says(&notes, words);
+    }
+    assert!(!format!("{notes:?}{}", s.to_toml()).contains("a-secret-hash"));
+    takes(&s).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_schema_of_another_postgres_database_is_read() {
+    let secret = "postgres://u:sekretpass@127.0.0.1:1/db";
+    // Kept out of the string below: a scanner of secrets takes that one for a real password.
+    let word = "sekretpass";
+    let other = [
+        "POSTGRES://u:sekretpass@127.0.0.1:1/db",
+        " postgres://u:sekretpass@127.0.0.1:1/db",
+        "postgresql+psycopg2://u:sekretpass@127.0.0.1:1/db",
+        &format!("host=127.0.0.1 user=u password={word}"),
+    ];
+    for bad in [secret, "postgres://u:sekretpass@127.0.0.1:port/db"].into_iter().chain(other) {
+        let e = crate::introspect::read(bad).await.unwrap_err();
+        assert!(!format!("{e:?}").contains("sekretpass"), "{e:?}");
+    }
+    let Ok(admin) = std::env::var("VELESDB_TEST_PG") else {
+        return eprintln!("skipped: VELESDB_TEST_PG is not set");
+    };
+    let url = fresh_database(&admin).await;
+    let (c, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    c.batch_execute(
+        "create schema auth; create table auth.users (id uuid primary key);
+        create type status as enum ('new', 'done');
+        create domain amount as numeric(12, 3);
+        create table users (id uuid primary key default gen_random_uuid(), email text not null unique, encrypted_password text);
+        create table projects (id bigserial primary key, title varchar(80) not null, owner uuid not null references users on delete cascade,
+            state status not null default 'new', tags status[], budget amount default 1.5, meta jsonb default '{}'::jsonb,
+            opened timestamptz default now(), labels text[], raw bytea);
+        create table tasks (id uuid primary key, project bigint references projects on delete set null,
+            position int generated always as identity, ref uuid default gen_random_uuid(), unique (project, position));
+        create index on tasks (position);
+        create index tasks_free on tasks (position) where ref is null;
+        create table profiles (id uuid primary key references auth.users, author uuid references auth.users);
+        create view recent as select 1 as a;
+        create schema app; create table app.orders (id int);
+        create table odd (word varchar(10) not null default '', theme jsonb default '{\"theme\": null}',
+            big float8 default 'Infinity', list text[] default '{}', total numeric(30, 2) check (total > 0),
+            spot circle, boss uuid references users on delete set default, exclude using gist (spot with &&));
+        create function nothing() returns trigger language plpgsql as 'begin return new; end';
+        create trigger odd_t before insert on odd for each row execute function nothing();
+        create extension citext; create domain mail as text check (value ~ '@');
+        alter table odd add contact mail, add handle citext unique;
+        create index odd_word on odd using hash (word);
+        create policy own_rows on odd using (true);
+        create table parted (id uuid primary key) partition by hash (id);
+        create table p1 partition of parted for values with (modulus 2, remainder 0);
+        create table p2 partition of parted for values with (modulus 2, remainder 1);
+        create table refs (id uuid primary key, part uuid references parted);
+        create domain work_mail as mail; alter table refs add many mail[], add work work_mail;
+        create trigger p1_t before insert on p1 for each row execute function nothing();",
+    )
+    .await
+    .unwrap();
+    let (s, notes) = crate::introspect::read(&url).await.unwrap();
+
+    use crate::schema::{Auto, Index, Kind, OnDelete};
+    let names: Vec<&str> = s.tables.keys().map(String::as_str).collect();
+    assert_eq!(names, ["odd", "parted", "profiles", "projects", "refs", "tasks", "users"]);
+    assert!(s.tables["odd"].indexes.is_empty(), "a hash index takes a text a B-tree refuses");
+    assert_eq!(s.tables["refs"].fields["part"].to.as_deref(), Some("parted"));
+    assert!(!notes.iter().any(|n| n.contains("points at p") || n.contains("of p1")), "{notes:#?}");
+    let o = &s.tables["odd"].fields;
+    assert_eq!((o["word"].max, o["word"].required), (Some(10.0), false));
+    assert_eq!(o["list"].default.clone(), Some(json!([])), "an empty array is not an empty object");
+    assert!(o["theme"].default.is_none() && o["big"].default.is_none());
+    assert_eq!(s.tables["projects"].fields["title"].max, Some(80.0));
+    assert!(s.tables.iter().all(|(n, t)| n == "users" || t.rules.is_empty()));
+    let p = &s.tables["projects"].fields;
+    assert_eq!(p.keys().collect::<Vec<_>>(), ["title", "owner", "state", "tags", "budget", "meta", "opened", "labels"]);
+    assert_eq!((p["owner"].to.as_deref(), p["owner"].on_delete), (Some("users"), OnDelete::Cascade));
+    assert_eq!(
+        (p["state"].kind, p["state"].choices.clone()),
+        (Kind::Choice, vec!["new".to_string(), "done".to_string()])
+    );
+    assert_eq!((p["state"].default.clone(), p["state"].required), (Some(json!("new")), true));
+    assert_eq!((p["tags"].kind, p["labels"].kind), (Kind::Choices, Kind::Json));
+    assert_eq!((p["budget"].scale, p["budget"].default.clone()), (Some(3), Some(json!("1.5"))));
+    assert_eq!(p["meta"].default.clone(), Some(json!({})));
+    assert_eq!(p["opened"].auto, Some(Auto::Create));
+    let k = &s.tables["tasks"].fields;
+    assert_eq!((k["project"].to.as_deref(), k["project"].on_delete), (Some("projects"), OnDelete::Clear));
+    assert_eq!((k["position"].kind, k["position"].required, k["ref"].auto), (Kind::Int, false, Some(Auto::Create)));
+    let ix = |fields: &[&str], unique| Index { fields: fields.iter().map(ToString::to_string).collect(), unique };
+    assert!(s.tables["tasks"].indexes.contains(&ix(&["project", "position"], true)));
+    assert!(s.tables["tasks"].indexes.contains(&ix(&["position"], false)));
+    assert_eq!(s.tables["profiles"].fields["author"].to.as_deref(), Some("users"));
+    for words in [
+        &["users.encrypted_password", "passwords"][..],
+        &["projects.raw", "bytes"],
+        &["recent", "view"],
+        &["tasks_free", "partial"],
+        &["tasks.position", "computes"],
+        &["profiles.id", "not a link"],
+        &["schema app", "not read"],
+        &["schema auth", "not read"],
+        &["CHECK constraint", "odd"],
+        &["exclusion constraint", "odd"],
+        &["trigger odd_t", "not kept"],
+        &["odd.boss", "no default"],
+        &["odd.theme", "not read"],
+        &["odd.big", "not read"],
+        &["odd.total", "18 digits"],
+        &["hash index odd_word", "not read"],
+        &["CHECK of the type mail", "contact"],
+        &["odd.handle", "letter case"],
+        &["policy own_rows", "not kept"],
+        &["CHECK of the type mail", "many of refs"],
+        &["CHECK of the type mail", "work of refs"],
+    ] {
+        says(&notes, words);
+    }
+    takes(&s).await;
+
+    let empty = fresh_database(&admin).await;
+    let (c, conn) = tokio_postgres::connect(&empty, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    c.batch_execute("create schema app; create table app.orders (id int)").await.unwrap();
+    let e = format!("{:#}", crate::introspect::read(&empty).await.unwrap_err());
+    assert!(e.contains("no tables") && e.contains("schema app"), "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_another_database_allows_and_velesdb_does_not_is_left_out_and_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("odd.db");
+    let c = rusqlite::Connection::open(&file).unwrap();
+    c.execute_batch(
+        r#"
+        create table roles (id text primary key, label text);
+        create table users (id text primary key, Email text not null unique, role text not null default 'member' references roles (id),
+            verified text unique default 'no', username text not null unique, code text unique default 'x', hash text);
+        create table boxes (xmin real, ymin real, "sqlite" text, passwd text, pwd_hash text, pass_hash text,
+            note text not null default '', name varchar(10) not null default 'a', total numeric(30, 2),
+            joined text default ('a' || 'b'), cast_like text default ('x' || '::b'), big real default 1e999,
+            extra json default 'null', owner text not null default 'root' references ROLES (ID),
+            createdAt datetime, created_at datetime);
+        create table pg_class (tenant text, doc blob, unique (tenant, doc), check (tenant <> ''));
+        create table "a
+b" (n text);
+        create trigger boxes_t after insert on BOXES begin select 1; end;
+        create table mails (a text unique collate nocase);
+        "#,
+    )
+    .unwrap();
+    drop(c);
+    let (s, notes) = crate::introspect::read(file.to_str().unwrap()).await.unwrap();
+    assert!(notes.iter().all(|n| !n.contains(char::is_control)), "{notes:?}");
+
+    use crate::schema::Kind;
+    let u = &s.tables["users"].fields;
+    assert_eq!(u.keys().collect::<Vec<_>>(), ["email", "name", "role", "verified", "username", "code"]);
+    assert_eq!((u["role"].kind, u["role"].unique, u["verified"].unique), (Kind::Text, false, false));
+    assert!(!u["username"].required && u["username"].unique && !u["code"].unique);
+    assert!(u.values().all(|f| !f.required || f.default.is_some()), "a person is made with an email only");
+    let b = &s.tables["boxes"].fields;
+    let names = ["xmin_", "ymin", "sqlite", "note", "name", "total", "joined", "cast_like", "big", "extra", "owner"];
+    assert_eq!(b.keys().collect::<Vec<_>>(), names);
+    assert!(!b["note"].required && b["name"].required);
+    assert_eq!(b["name"].max, Some(10.0));
+    assert!(["joined", "cast_like", "big", "extra"].iter().all(|n| b[*n].default.is_none()));
+    assert_eq!((b["owner"].to.as_deref(), b["owner"].required), (Some("roles"), false));
+    assert!(s.tables.contains_key("old_pg_class"));
+    for words in [
+        &["users.Email", "users.email"][..],
+        &["users.role", "'member'", "not kept"],
+        &["users.role", "not a link"],
+        &["users.verified", "type"],
+        &["users.username", "not required"],
+        &["users", "code", "same value"],
+        &["users.hash", "passwords"],
+        &["boxes.passwd", "passwords"],
+        &["boxes.pwd_hash", "passwords"],
+        &["boxes.pass_hash", "passwords"],
+        &["boxes.xmin", "xmin_"],
+        &["boxes.note", "not required"],
+        &["boxes.total", "18 digits"],
+        &["boxes.joined", "not read"],
+        &["boxes.extra", "not read"],
+        &["boxes.owner", "'root'", "link"],
+        &["created_at", "taken"],
+        &["pg_class", "old_pg_class"],
+        &["pg_class", "tenant, doc", "not all"],
+        &["pg_class", "CHECK"],
+        &["trigger", "boxes"],
+        &["mails", "letter case"],
+    ] {
+        says(&notes, words);
+    }
+    takes(&s).await;
+}

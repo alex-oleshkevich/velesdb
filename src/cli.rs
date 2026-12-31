@@ -134,7 +134,14 @@ enum MigrationCmd {
         rename: Vec<String>,
     },
     /// Bring here what was applied elsewhere, as in the studio
-    Pull,
+    Pull {
+        /// Write schema.toml from another database instead: a Postgres address or a SQLite file, only read
+        #[arg(long, env = "VELESDB_FROM", hide_env_values = true)]
+        from: Option<String>,
+        /// Taken only to refuse it: clap would repeat an address with its password
+        #[arg(hide = true)]
+        stray: Option<String>,
+    },
     /// Show which migrations the server has
     List,
     /// Run new migrations on the server and roll them back
@@ -766,7 +773,9 @@ async fn migration(c: MigrationCmd, out: &Output) -> Result<()> {
             let p = write_migration(&name, &m)?;
             out.show(&json!({ "file": p, "risky": m.is_risky() }), || p.display().to_string())
         }
-        MigrationCmd::Pull => {
+        MigrationCmd::Pull { stray: Some(_), .. } => bail!("give the address of the other database with --from"),
+        MigrationCmd::Pull { from: Some(from), .. } => take_schema(&from, out).await,
+        MigrationCmd::Pull { from: None, .. } => {
             let got = pull(&Server::saved()?).await?;
             out.show(&json!({ "new": got }), || got.join("\n"))
         }
@@ -820,6 +829,24 @@ async fn migration(c: MigrationCmd, out: &Output) -> Result<()> {
             out.show(&r, || name.into())
         }
     }
+}
+
+/// Starts schema.toml from another database. A schema somebody has worked on stays as it is.
+async fn take_schema(from: &str, out: &Output) -> Result<()> {
+    let file = Path::new("schema.toml");
+    let free = !file.exists() || read_schema(file).is_ok_and(|s| s == Schema::base());
+    ensure!(free, "schema.toml already describes tables, move it away first");
+    let (schema, notes) = crate::introspect::read(from).await?;
+    let head: String = notes.iter().map(|n| format!("# {n}\n")).collect();
+    let head = if head.is_empty() { head } else { format!("# Not carried over as it was:\n{head}\n") };
+    std::fs::write(file, head + &schema.to_toml())?;
+    for n in &notes {
+        eprintln!("{n}");
+    }
+    let tables = schema.tables.len();
+    out.show(&json!({ "file": "schema.toml", "tables": tables, "notes": notes }), || {
+        format!("schema.toml: {tables} tables, all closed until they have rules\nnext: velesdb migration diff start")
+    })
 }
 
 async fn status(out: &Output) -> Result<()> {
