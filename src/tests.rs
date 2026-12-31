@@ -733,6 +733,13 @@ both!(files_of_a_person_have_a_quota, s, {
     assert_eq!(up(&anna, false, b"j").await.0, 201, "a deleted file frees its room");
     s.ok("PATCH", "/admin/settings", As::Admin, Some(json!({ "file_quota_mb": 0 }))).await;
     assert_eq!(up(&anna, false, b"kl").await.0, 201, "0 is no limit");
+    let (st, two) = up(&bob, false, b"op").await;
+    assert_eq!(st, 201, "{two}");
+    for (f, fill) in two["data"].as_array().unwrap().iter().zip(*b"op") {
+        let at = format!("{}/files/{}", s.url, f["id"].as_str().unwrap());
+        let r = s.http.get(at).bearer_auth(&bob).send().await.unwrap();
+        assert!(r.bytes().await.unwrap() == body(fill), "each file of a form keeps its own content");
+    }
     s.ok("PATCH", "/admin/settings", As::Admin, Some(json!({ "file_limit_mb": 1 }))).await;
     let rows = s.count(kept).await;
     let parts = [vec![b'm'; 10], vec![b'n'; 2 * 1024 * 1024]].into_iter();
@@ -917,8 +924,9 @@ both!(a_backup_restores, s, {
         Some(json!({ "title": "kept", "price": "1.10", "assignee": anna, "place": [1, 2], "tags": ["a"] })),
     )
     .await;
-    let form = vec![("f.txt".into(), b"file body".to_vec())];
-    crate::files::upload(&s.app, Some(&anna), form, true).await.unwrap();
+    let mut form = crate::files::Form::new(&s.app).unwrap();
+    form.add(&s.app, "f.txt", b"file body".to_vec()).await.unwrap();
+    form.save(&s.app, Some(&anna), true).await.unwrap();
     let name = s.ok("POST", "/admin/backups", As::Admin, Some(json!({}))).await["name"].as_str().unwrap().to_string();
     let c = s.ok("POST", &format!("/admin/backups/{name}/check"), As::Admin, Some(json!({}))).await;
     assert_eq!((&c["rows"]["visits"], &c["files"]), (&json!(1), &json!(1)));
@@ -2011,8 +2019,9 @@ both!(raw_sql_needs_proof_and_a_trial_leaves_nothing, s, {
 both!(renames_undo_and_index_names, s, {
     let (anna, a) = s.person("anna", "user", "red").await;
     let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "assignee": anna }))).await;
-    let form = vec![("f.txt".into(), b"body".to_vec())];
-    let id = crate::files::upload(&s.app, Some(&anna), form, true).await.unwrap().remove(0);
+    let mut form = crate::files::Form::new(&s.app).unwrap();
+    form.add(&s.app, "f.txt", b"body".to_vec()).await.unwrap();
+    let id = form.save(&s.app, Some(&anna), true).await.unwrap().remove(0);
     let id = json!(id)["id"].as_str().unwrap().to_string();
     let p = s.ok("POST", "/api/photos", As::Token(&a), Some(json!({ "visit": v["id"], "file": [id] }))).await;
     let mut n = (*s.app.schema()).clone();

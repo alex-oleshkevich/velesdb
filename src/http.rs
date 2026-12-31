@@ -1059,7 +1059,7 @@ async fn upload(State(app): St, c: Caller, mut m: axum::extract::Multipart) -> R
         _ => Some(c.signed_in()?.1.user.clone()),
     };
     let limit = app.settings().file_limit_mb * 1024 * 1024;
-    let mut form = Vec::new();
+    let mut form = crate::files::Form::new(&app)?;
     while let Some(mut f) = m.next_field().await.map_err(|e| Error::bad(e.body_text()))? {
         let Some(name) = f.file_name().map(str::to_string) else { continue };
         let mut body = Vec::new();
@@ -1069,12 +1069,12 @@ async fn upload(State(app): St, c: Caller, mut m: axum::extract::Multipart) -> R
             }
             body.extend_from_slice(&part);
         }
-        form.push((name, body));
+        form.add(&app, &name, body).await?;
     }
     if form.is_empty() {
         return Err(Error::bad("no file in the form"));
     }
-    let out = crate::files::upload(&app, owner.as_deref(), form, matches!(c, Caller::Person { .. })).await?;
+    let out = form.save(&app, owner.as_deref(), matches!(c, Caller::Person { .. })).await?;
     Ok((StatusCode::CREATED, Json(json!({ "data": out }))).into_response())
 }
 

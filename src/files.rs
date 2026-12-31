@@ -1,5 +1,5 @@
 use crate::app::App;
-use crate::db::Tx;
+use crate::db::{Tx, Who};
 use crate::error::{Error, Result};
 use crate::schema::{Kind, Table};
 use crate::sql::{Auth, Dialect};
@@ -7,6 +7,7 @@ use crate::value::{Row, Val, now_ms};
 use axum::http::StatusCode;
 use serde::Serialize;
 use serde_json::Value as Json;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 #[derive(Debug, Serialize)]
 pub struct File {
@@ -122,53 +123,92 @@ pub fn blob_key(sha: &str) -> String {
     format!("{}/{}/{sha}", &sha[..2], &sha[2..4])
 }
 
-/// Saves every file of one form, or none of them when one is refused.
-/// `person` is an owner whose files count against the quota: not the studio team, not a key.
-pub async fn upload(app: &App, owner: Option<&str>, form: Vec<(String, Vec<u8>)>, person: bool) -> Result<Vec<File>> {
-    let limit = app.settings().file_limit_mb;
-    if form.iter().any(|(_, body)| body.len() as u64 > limit * 1024 * 1024) {
-        return Err(Error::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", format!("a file is at most {limit} MB")));
+/// The files of one form, kept on disk until all of them are accepted: a form can be far larger than memory.
+pub struct Form {
+    spool: tokio::fs::File,
+    files: Vec<Staged>,
+}
+
+struct Staged {
+    name: String,
+    mime: &'static str,
+    sha: String,
+    size: usize,
+}
+
+impl Form {
+    pub fn new(app: &App) -> Result<Form> {
+        // Not the temp folder of the system, which may live in memory.
+        let spool = tempfile::tempfile_in(&app.config.data).map_err(Error::internal)?;
+        Ok(Form { spool: tokio::fs::File::from_std(spool), files: Vec::new() })
     }
-    let form: Vec<_> = form.into_iter().map(|(name, body)| (name, without_exif(body))).collect();
-    let _shared = app.files.read().await;
-    let most = app.settings().file_quota_mb;
-    let mut _turn = None;
-    if let Some(me) = owner.filter(|_| person && most > 0) {
-        _turn = Some(app.quota.lock().await);
-        let sql = "select cast(coalesce(sum(size), 0) as bigint) from _files where owner = $1 and created_at > 0";
-        let used = app.db.admin_read(sql, &[me.into()]).await?[0][0].int() as u64;
-        if used + form.iter().map(|(_, body)| body.len() as u64).sum::<u64>() > most * 1024 * 1024 {
-            let problem = format!("your files are at most {most} MB together, delete some first");
-            return Err(Error::new(StatusCode::PAYLOAD_TOO_LARGE, "quota", problem));
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    pub async fn add(&mut self, app: &App, name: &str, body: Vec<u8>) -> Result<()> {
+        let limit = app.settings().file_limit_mb;
+        if body.len() as u64 > limit * 1024 * 1024 {
+            let problem = format!("a file is at most {limit} MB");
+            return Err(Error::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", problem));
         }
-    }
-    let mut saved = Vec::new();
-    for (name, body) in form {
+        let body = without_exif(body);
         let name: String = name.chars().filter(|c| !c.is_control() && !"/\\\"".contains(*c)).take(200).collect();
-        let sha = crate::crypto::sha(&body);
-        let (mime, size) = (sniff(&body), body.len() as i64);
-        app.blobs.put(&blob_key(&sha), body).await?;
-        let id = uuid::Uuid::now_v7().to_string();
-        let rows = app
-            .db
-            .admin(
-                &format!(
-                    "insert into _files (id, bucket, name, mime, size, sha256, owner, created_at) values ($1, 'main', $2, $3, $4, $5, $6, $7) returning {COLUMNS}"
-                ),
-                &[
-                    id.into(),
-                    if name.is_empty() { "file".into() } else { name.into() },
-                    mime.into(),
-                    size.into(),
-                    sha.into(),
-                    owner.map(str::to_string).into(),
-                    now_ms().into(),
-                ],
-            )
-            .await?;
-        saved.push(file(&rows[0]));
+        self.spool.write_all(&body).await.map_err(Error::internal)?;
+        let name = if name.is_empty() { "file".into() } else { name };
+        self.files.push(Staged { name, mime: sniff(&body), sha: crate::crypto::sha(&body), size: body.len() });
+        Ok(())
     }
-    Ok(saved)
+
+    /// Saves every file, or none when the quota refuses the form.
+    /// `person` is an owner whose files count against it: not the studio team, not a key.
+    pub async fn save(mut self, app: &App, owner: Option<&str>, person: bool) -> Result<Vec<File>> {
+        let _shared = app.files.read().await;
+        let most = app.settings().file_quota_mb;
+        let mut _turn = None;
+        if let Some(me) = owner.filter(|_| person && most > 0) {
+            _turn = Some(app.quota.lock().await);
+            let sql = "select cast(coalesce(sum(size), 0) as bigint) from _files where owner = $1 and created_at > 0";
+            let used = app.db.admin_read(sql, &[me.into()]).await?[0][0].int() as u64;
+            if used + self.files.iter().map(|f| f.size as u64).sum::<u64>() > most * 1024 * 1024 {
+                let problem = format!("your files are at most {most} MB together, delete some first");
+                return Err(Error::new(StatusCode::PAYLOAD_TOO_LARGE, "quota", problem));
+            }
+        }
+        // A write of tokio fails late: without this a full disk goes unnoticed.
+        self.spool.flush().await.map_err(Error::internal)?;
+        self.spool.rewind().await.map_err(Error::internal)?;
+        for f in &self.files {
+            let mut body = vec![0; f.size];
+            self.spool.read_exact(&mut body).await.map_err(Error::internal)?;
+            app.blobs.put(&blob_key(&f.sha), body).await?;
+        }
+        // One transaction, so a form never stays in part.
+        let mut tx = app.db.write(Who::Admin).await?;
+        let mut saved = Vec::new();
+        for f in self.files {
+            let rows = tx
+                .query(
+                    &format!(
+                        "insert into _files (id, bucket, name, mime, size, sha256, owner, created_at) values ($1, 'main', $2, $3, $4, $5, $6, $7) returning {COLUMNS}"
+                    ),
+                    &[
+                        uuid::Uuid::now_v7().to_string().into(),
+                        f.name.into(),
+                        f.mime.into(),
+                        (f.size as i64).into(),
+                        f.sha.into(),
+                        owner.map(str::to_string).into(),
+                        now_ms().into(),
+                    ],
+                )
+                .await?;
+            saved.push(file(&rows[0]));
+        }
+        tx.commit().await?;
+        Ok(saved)
+    }
 }
 
 /// Ties files to the row that names them. Only the one who uploaded a file can give it to a row.
