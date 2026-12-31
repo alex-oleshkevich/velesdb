@@ -689,10 +689,11 @@ both!(outside_identity, s, {
 both!(files_of_a_person_have_a_quota, s, {
     let (_, anna) = s.person("anna", "user", "red").await;
     let (_, bob) = s.person("bob", "user", "red").await;
+    let body = |fill: u8| vec![fill; 600 * 1024];
     let up = |t: &str, admin: bool, files: &[u8]| {
         let mut form = reqwest::multipart::Form::new();
         for fill in files {
-            let body = vec![*fill; 600 * 1024];
+            let body = body(*fill);
             form = form.part("file", reqwest::multipart::Part::bytes(body).file_name("a.bin"));
         }
         let mut r = s.http.post(format!("{}/files", s.url)).bearer_auth(t).multipart(form);
@@ -704,7 +705,8 @@ both!(files_of_a_person_have_a_quota, s, {
             (r.status().as_u16(), r.json::<Value>().await.unwrap())
         }
     };
-    let kept = "select count(*) from _files where created_at > 0";
+    let kept = "select count(*) from _files";
+    let stored = |fill: u8| crate::files::blob_key(&crate::crypto::sha(body(fill)));
     for bad in [json!(-1), json!(1_000_001)] {
         let (st, e) = s.send("PATCH", "/admin/settings", As::Admin, Some(json!({ "file_quota_mb": bad }))).await;
         assert!(st == 400 || st == 422, "{bad}: {e}");
@@ -713,7 +715,8 @@ both!(files_of_a_person_have_a_quota, s, {
 
     let (st, e) = up(&anna, false, b"12").await;
     assert_eq!((st, &e["error"]["code"]), (413, &json!("quota")), "{e}");
-    assert_eq!(s.count(kept).await, 0, "the first file of a refused form does not stay");
+    assert_eq!(s.count(kept).await, 0, "no row of a refused form stays");
+    assert!(s.app.blobs.get(&stored(b'1')).await.unwrap().is_none(), "nor its content");
     let all =
         tokio::join!(up(&anna, false, b"a"), up(&anna, false, b"b"), up(&anna, false, b"c"), up(&anna, false, b"d"));
     let all = [all.0, all.1, all.2, all.3];
@@ -730,6 +733,15 @@ both!(files_of_a_person_have_a_quota, s, {
     assert_eq!(up(&anna, false, b"j").await.0, 201, "a deleted file frees its room");
     s.ok("PATCH", "/admin/settings", As::Admin, Some(json!({ "file_quota_mb": 0 }))).await;
     assert_eq!(up(&anna, false, b"kl").await.0, 201, "0 is no limit");
+    s.ok("PATCH", "/admin/settings", As::Admin, Some(json!({ "file_limit_mb": 1 }))).await;
+    let rows = s.count(kept).await;
+    let parts = [vec![b'm'; 10], vec![b'n'; 2 * 1024 * 1024]].into_iter();
+    let form = parts.fold(reqwest::multipart::Form::new(), |f, b| {
+        f.part("file", reqwest::multipart::Part::bytes(b).file_name("a.bin"))
+    });
+    let r = s.http.post(format!("{}/files", s.url)).bearer_auth(&anna).multipart(form).send().await.unwrap();
+    assert_eq!(r.status(), 413);
+    assert_eq!(s.count(kept).await, rows, "nor does a file beside one that is too large");
 });
 
 both!(files_follow_their_row, s, {
@@ -905,7 +917,8 @@ both!(a_backup_restores, s, {
         Some(json!({ "title": "kept", "price": "1.10", "assignee": anna, "place": [1, 2], "tags": ["a"] })),
     )
     .await;
-    crate::files::upload(&s.app, Some(&anna), "f.txt", b"file body".to_vec(), true).await.unwrap();
+    let form = vec![("f.txt".into(), b"file body".to_vec())];
+    crate::files::upload(&s.app, Some(&anna), form, true).await.unwrap();
     let name = s.ok("POST", "/admin/backups", As::Admin, Some(json!({}))).await["name"].as_str().unwrap().to_string();
     let c = s.ok("POST", &format!("/admin/backups/{name}/check"), As::Admin, Some(json!({}))).await;
     assert_eq!((&c["rows"]["visits"], &c["files"]), (&json!(1), &json!(1)));
@@ -1998,7 +2011,8 @@ both!(raw_sql_needs_proof_and_a_trial_leaves_nothing, s, {
 both!(renames_undo_and_index_names, s, {
     let (anna, a) = s.person("anna", "user", "red").await;
     let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "assignee": anna }))).await;
-    let id = crate::files::upload(&s.app, Some(&anna), "f.txt", b"body".to_vec(), true).await.unwrap();
+    let form = vec![("f.txt".into(), b"body".to_vec())];
+    let id = crate::files::upload(&s.app, Some(&anna), form, true).await.unwrap().remove(0);
     let id = json!(id)["id"].as_str().unwrap().to_string();
     let p = s.ok("POST", "/api/photos", As::Token(&a), Some(json!({ "visit": v["id"], "file": [id] }))).await;
     let mut n = (*s.app.schema()).clone();

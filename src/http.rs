@@ -1058,27 +1058,8 @@ async fn upload(State(app): St, c: Caller, mut m: axum::extract::Multipart) -> R
         }
         _ => Some(c.signed_in()?.1.user.clone()),
     };
-    let mut out = Vec::new();
-    let done = upload_form(&app, owner.as_deref(), matches!(c, Caller::Person { .. }), &mut m, &mut out).await;
-    if let Err(e) = done {
-        // The answer names no file, so what was saved before the failure must not stay and count.
-        for f in out {
-            let sql = "update _files set created_at = 0 where id = $1 and record_id is null";
-            app.db.admin(sql, &[f.id.into()]).await?;
-        }
-        return Err(e);
-    }
-    Ok((StatusCode::CREATED, Json(json!({ "data": out }))).into_response())
-}
-
-async fn upload_form(
-    app: &App,
-    owner: Option<&str>,
-    person: bool,
-    m: &mut axum::extract::Multipart,
-    out: &mut Vec<crate::files::File>,
-) -> Result<()> {
     let limit = app.settings().file_limit_mb * 1024 * 1024;
+    let mut form = Vec::new();
     while let Some(mut f) = m.next_field().await.map_err(|e| Error::bad(e.body_text()))? {
         let Some(name) = f.file_name().map(str::to_string) else { continue };
         let mut body = Vec::new();
@@ -1088,12 +1069,13 @@ async fn upload_form(
             }
             body.extend_from_slice(&part);
         }
-        out.push(crate::files::upload(app, owner, &name, body, person).await?);
+        form.push((name, body));
     }
-    if out.is_empty() {
+    if form.is_empty() {
         return Err(Error::bad("no file in the form"));
     }
-    Ok(())
+    let out = crate::files::upload(&app, owner.as_deref(), form, matches!(c, Caller::Person { .. })).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "data": out }))).into_response())
 }
 
 #[derive(Deserialize)]
