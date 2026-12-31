@@ -75,11 +75,7 @@ impl Disk {
             } else if let Some(key) = e.path().strip_prefix(root).ok().and_then(Path::to_str)
                 && !key.contains(".part")
             {
-                match e.metadata() {
-                    // An upload or a journal may go between the two looks.
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    m => out.push((key.replace('\\', "/"), m?.len())),
-                }
+                out.push((key.replace('\\', "/"), e.metadata()?.len()));
             }
         }
         Ok(())
@@ -139,15 +135,10 @@ impl BlobStore for Disk {
     }
     fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<(String, u64)>>> {
         Box::pin(async move {
-            let root = self.0.clone();
-            let mut out = tokio::task::spawn_blocking(move || -> Result<_> {
-                let mut out = Vec::new();
-                if root.is_dir() {
-                    Self::walk(&root, &root, &mut out)?;
-                }
-                Ok(out)
-            })
-            .await??;
+            let mut out = Vec::new();
+            if self.0.is_dir() {
+                Self::walk(&self.0, &self.0, &mut out)?;
+            }
             out.retain(|(k, _)| k.starts_with(prefix));
             out.sort();
             Ok(out)

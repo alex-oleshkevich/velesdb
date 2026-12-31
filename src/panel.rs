@@ -5,7 +5,6 @@ use crate::db::Who;
 use crate::error::{Error, Result};
 use crate::http::{Body2, Caller, St, redirect, set_cookie};
 use crate::jobs;
-use crate::services::{BlobStore, Disk};
 use crate::sql::Dialect;
 use crate::value::{Row, iso, now_ms};
 use anyhow::{Context, bail, ensure};
@@ -16,9 +15,9 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path as File, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -365,23 +364,41 @@ async fn enter(State(app): St, c: Client, Query(t): Query<Token>) -> Result<Resp
     }
 }
 
-/// Bytes of everything in the data folder, and of a database kept elsewhere.
+/// Bytes behind these paths. Links are followed, a file met twice counts once, and what cannot be read is left out:
+/// `lost+found` of a mounted volume must not blank the number.
+fn weigh(mut paths: Vec<PathBuf>) -> u64 {
+    let (mut seen, mut total) = (HashSet::new(), 0);
+    while let Some(path) = paths.pop() {
+        let Ok(m) = std::fs::metadata(&path) else { continue };
+        if !seen.insert((m.dev(), m.ino())) {
+            continue;
+        }
+        if !m.is_dir() {
+            total += m.len();
+        } else if let Ok(inside) = std::fs::read_dir(&path) {
+            paths.extend(inside.flatten().map(|e| e.path()));
+        }
+    }
+    total
+}
+
+/// Bytes of the data folder and of the database, wherever it is.
 async fn taken(app: &App) -> Result<i64> {
+    let mut paths = vec![app.config.data.clone()];
     let database: i64 = match app.db.dialect() {
         Dialect::Sqlite => {
-            let real = |p: &File| std::fs::canonicalize(p).unwrap_or_default();
-            let outside = !real(File::new(&app.config.database)).starts_with(real(&app.config.data));
-            ["", "-wal"]
-                .iter()
-                .filter(|_| outside)
-                .filter_map(|end| std::fs::metadata(format!("{}{end}", app.config.database)).ok())
-                .map(|m| m.len() as i64)
-                .sum()
+            // SQLite keeps its log beside the real file, not beside a link to it.
+            if let Ok(file) = std::fs::canonicalize(&app.config.database) {
+                let mut log = file.clone().into_os_string();
+                log.push("-wal");
+                paths.extend([file, log.into()]);
+            }
+            0
         }
         Dialect::Postgres => app.db.admin_read("select pg_database_size(current_database())", &[]).await?[0][0].int(),
     };
-    let stored = Disk(app.config.data.clone()).list("").await?;
-    Ok(database + stored.iter().map(|f| f.1 as i64).sum::<i64>())
+    let stored = tokio::task::spawn_blocking(move || weigh(paths)).await.map_err(Error::internal)?;
+    Ok(database + stored as i64)
 }
 
 /// A count over a big store goes on behind the answer: the panel gives up on a state after 4 seconds.
@@ -1262,6 +1279,22 @@ mod tests {
             wanted: true,
             created_at: 0,
         }
+    }
+
+    #[test]
+    fn weighing_follows_links_and_passes_what_it_cannot_read() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (dir, far) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (data, locked) = (dir.path().to_path_buf(), dir.path().join("lost+found"));
+        std::fs::write(data.join("db"), [0; 10]).unwrap();
+        std::fs::write(far.path().join("copy"), [0; 100]).unwrap();
+        symlink(far.path(), data.join("backups")).unwrap();
+        symlink(&data, data.join("loop")).unwrap();
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // The database is named again, as a path of its own.
+        assert_eq!(weigh(vec![data.clone(), data.join("db"), data.join("gone")]), 110);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[tokio::test]
