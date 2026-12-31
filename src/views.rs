@@ -2,8 +2,8 @@
 use crate::schema::{Field, Kind, Schema};
 use crate::sql::{Dialect, columns};
 use sqlparser::ast::{
-    BinaryOperator, DataType, Expr, Ident, ObjectName, ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement,
-    TableAlias, TableFactor, VisitMut, VisitorMut,
+    BinaryOperator, DataType, Expr, Ident, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, Select,
+    SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, VisitMut, VisitorMut,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -89,7 +89,9 @@ pub fn parse(s: &Schema, src: &str, d: Dialect) -> Result<Parsed, String> {
     // Postgres reads `row.name` as a call of the function `name` when the row has no such column.
     if let Some((row, n)) = rewrite.asked.iter().find(|(row, n)| !rewrite.named.get(row).is_some_and(|c| c.contains(n)))
     {
-        return Err(format!("{row}.{n} is not a column of {row}: name it with `as` in the subquery"));
+        return Err(format!(
+            "{row}.{n} is not a column of {row}: list it with `as` in the subquery, and do not give one name to two things"
+        ));
     }
     Ok(Parsed { sql: statement.to_string(), tables: rewrite.tables })
 }
@@ -145,6 +147,17 @@ fn body_ok(e: &SetExpr) -> bool {
         SetExpr::SetOperation { left, right, .. } => body_ok(left) && body_ok(right),
         _ => false,
     }
+}
+
+/// `join ... using (a) as x` names rows outside of `from`, where their columns are not looked for.
+fn joins(t: &TableWithJoins) -> ControlFlow<String> {
+    use JoinOperator::{CrossJoin, FullOuter, Inner, Join, Left, LeftOuter, Right, RightOuter};
+    let plain = t.joins.iter().all(|j| {
+        matches!(&j.join_operator,
+            Join(c) | Inner(c) | Left(c) | LeftOuter(c) | Right(c) | RightOuter(c) | FullOuter(c) | CrossJoin(c)
+            if !matches!(c, JoinConstraint::UsingAlias(..)))
+    });
+    if plain { ControlFlow::Continue(()) } else { stop("a view joins with `on`, `using` without `as`, or `natural`") }
 }
 
 struct Rewrite<'a> {
@@ -220,7 +233,7 @@ impl VisitorMut for Rewrite<'_> {
         if s.into.is_some() || !s.lateral_views.is_empty() || !s.connect_by.is_empty() {
             return stop("a view is a select that only reads");
         }
-        ControlFlow::Continue(())
+        s.from.iter().try_for_each(joins)
     }
 
     fn pre_visit_table_factor(&mut self, f: &mut TableFactor) -> ControlFlow<String> {
@@ -269,11 +282,11 @@ impl VisitorMut for Rewrite<'_> {
                 }
                 ControlFlow::Continue(())
             }
-            TableFactor::NestedJoin { alias, .. } => {
+            TableFactor::NestedJoin { alias, table_with_joins } => {
                 if let Some(a) = alias {
                     self.name(name_of(&a.name), BTreeSet::new());
                 }
-                ControlFlow::Continue(())
+                joins(table_with_joins)
             }
             other => stop(format!("{other} is not a table of the schema")),
         }
@@ -497,6 +510,8 @@ mod tests {
             "select cast(title as boolean) from visits",
             "select date '2026-01-01'",
             "select 1 as aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "select x.to_json from visits join visits w using (id) as x where exists (select 1 from (select 1 as to_json) x)",
+            "select x.to_json from (visits join visits w using (id) as x) where exists (select 1 from (select 1 as to_json) x)",
         ] {
             let r = parse(&s, sql, Dialect::Postgres);
             assert!(r.is_err(), "{sql} became {}", r.unwrap().sql);
@@ -529,6 +544,7 @@ mod tests {
             "select cast(price as numeric(10, 2)), title::varchar(5), date(created_at) from visits",
             "select q.n, q.price from (select count(*) as n, price from visits group by price union select 1, 2) q",
             "select users.id from users where exists (select 1 from visits where visits.id = users.id)",
+            "select visits.id from visits join visits w using (id) left join users u on u.id = visits.id cross join users z",
         ] {
             let p = parse(&s, sql, Dialect::Postgres).unwrap_or_else(|e| panic!("{sql}: {e}"));
             assert!(!p.sql.contains("FROM visits"), "{}", p.sql);
