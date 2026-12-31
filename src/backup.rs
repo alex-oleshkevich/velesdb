@@ -46,6 +46,9 @@ pub struct Manifest {
     /// Secrets of functions, the link to a panel and the Postgres server of a panel, sealed as they are in the database.
     #[serde(default)]
     state: BTreeMap<String, String>,
+    /// The compose files of the instances of a panel, by name.
+    #[serde(default)]
+    compose: BTreeMap<String, String>,
     secret: String,
     pub rows: BTreeMap<String, u64>,
     parts: Vec<String>,
@@ -134,7 +137,7 @@ pub async fn create(app: &App, store: &dyn BlobStore) -> Result<String> {
         }
         rows.insert(table.clone(), n);
     }
-    let mut blobs = Vec::new();
+    let (mut blobs, mut made) = (Vec::new(), Vec::new());
     for (table, by) in SYSTEM.into_iter().chain(app.panel.is_some().then_some(INSTANCES)) {
         w.line(&json!({ "system": table })).await?;
         // ponytail: these tables are read whole; page them by `by` when one has millions of rows.
@@ -144,6 +147,10 @@ pub async fn create(app: &App, store: &dyn BlobStore) -> Result<String> {
             let r = crate::db::row_of(&a.columns, r);
             if table == "_files" {
                 blobs.push(r["sha256"].as_str().unwrap_or_default().to_string());
+            }
+            // An instance with a host is one the panel made.
+            if table == INSTANCES.0 && !r["host"].is_null() {
+                made.push(r["name"].as_str().unwrap_or_default().to_string());
             }
             w.line(&Json::Object(r)).await?;
         }
@@ -191,6 +198,7 @@ pub async fn create(app: &App, store: &dyn BlobStore) -> Result<String> {
         schema: schema.to_toml(),
         settings: app.state("settings").await?,
         state,
+        compose: if made.is_empty() { BTreeMap::new() } else { crate::panel::composes(app, &made)? },
         secret: crypto::hex(&app.secret),
         rows,
         parts: w.parts,
@@ -385,6 +393,7 @@ pub async fn restore(
         let body = open_blob(store, sha, key).await?;
         files.put(&crate::files::blob_key(sha), body).await?;
     }
+    crate::panel::put_composes(data, &m.compose)?;
     // Last: with it in place the folder counts as a project.
     write_secret(&secret, &raw)?;
     Ok(m)
