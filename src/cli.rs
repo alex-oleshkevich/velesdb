@@ -148,7 +148,7 @@ enum MigrationCmd {
     Check,
     /// Apply new migrations on the server
     Apply {
-        /// Why a table is opened to everybody, when it is
+        /// Why a table or a channel is opened to everybody, when it is
         #[arg(long, default_value = "")]
         reason: String,
     },

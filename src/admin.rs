@@ -285,7 +285,7 @@ struct Step {
     migration: Option<String>,
     rename_table: Vec<Rename>,
     rename_field: Vec<RenameField>,
-    /// Why a table is opened to everybody. Needed when it is.
+    /// Why a table or a channel is opened to everybody. Needed when it is.
     reason: String,
     /// When the change set was read, so that a save does not undo the edits of somebody else.
     updated_at: String,
@@ -395,7 +395,7 @@ pub async fn apply(app: &App, who: &str, name: &str, m: &Migration, reason: &str
                     )
                 })
                 .collect(),
-            ..Error::new(StatusCode::UNPROCESSABLE_ENTITY, "reason", "this opens a table to everybody, say why")
+            ..Error::new(StatusCode::UNPROCESSABLE_ENTITY, "reason", "this opens access to everybody, say why")
         });
     }
     // Lost data comes back only from a copy made before.

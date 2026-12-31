@@ -404,6 +404,10 @@ function place() {
     return { key: parts[0] || nav()[0][0], parts: parts.slice(1), q: Object.fromEntries(new URLSearchParams(q)), path: path || nav()[0][0] };
 }
 let sent;
+/** The address of a form for a new thing. No name can be this, while `new` is a fine name of a table or a role. */
+export const NEW = '+';
+/** Names come from people, and `constructor` is one too. */
+export const held = (o, k) => (o && Object.hasOwn(o, k) ? o[k] : undefined);
 export const go = (hash) => {
     // The answer to a form came after its reader had left.
     if (sent !== undefined && sent !== location.hash) return;
@@ -483,7 +487,7 @@ ${s.note}${s.bar && html`<div class="bar">${s.bar}</div>`}<div class="split"><di
     cur.own = own;
     cur.links = links(own, at);
     refill();
-    if (!same && p.parts.at(-1) === 'new' && innerWidth > 760) editForm()?.querySelector('input,textarea,select')?.focus();
+    if (!same && p.parts.at(-1) === NEW && innerWidth > 760) editForm()?.querySelector('input,textarea,select')?.focus();
     if (opened === 'side') document.querySelector('.side')?.querySelector('input,select,textarea,.tabs a')?.focus();
     else if (opened) [...document.querySelectorAll('tr[data-href]')].find((r) => r.dataset.href === opened)?.focus();
     opened = undefined;
