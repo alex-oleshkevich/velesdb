@@ -630,8 +630,9 @@ const toField = (v, old = {}) => {
     set('choices', ['choice', 'choices'].includes(v.type) ? (v.choices || '').split(',').map((x) => x.trim()).filter(Boolean) : []);
     set('to', v.type === 'link' ? v.to : '');
     set('on_delete', v.type === 'link' && v.on_delete !== 'block' ? v.on_delete : '');
-    if (v.default === '' || v.default === undefined) delete f.default;
-    else f.default = parse({ type: v.type, name: 'default' }, v.default);
+    // Some types have no input for it: then it stays, unless the type or the way to fill the field is another now.
+    if (v.default === undefined ? v.type !== old.type || v.fill : v.default === '') delete f.default;
+    else if (v.default !== undefined) f.default = parse({ type: v.type, name: 'default' }, v.default);
     return f;
 };
 screens.fields = async ([t, n]) => {
@@ -709,7 +710,7 @@ screens.fields = async ([t, n]) => {
             ...(fills.length > 1 ? [again('fill', 'Value', fills, fill)] : []),
             ...(fill === 'computed' ? [{ name: 'computed', label: 'Expression', value: was('computed', f.computed), ph: 'record.price * record.count' }] : []),
             ...(lim && own ? [{ name: 'min', label: 'Min', type: 'number', step: 'any', value: was('min', f.min) }, { name: 'max', label: 'Max', type: 'number', step: 'any', value: was('max', f.max) }] : []),
-            ...(!own || ['point', 'files', 'link', 'vector'].includes(kind) ? [] : [{ name: 'default', label: 'Default', value: was('default', f.default === undefined ? '' : Array.isArray(f.default) ? f.default.join(', ') : typeof f.default === 'object' ? JSON.stringify(f.default) : String(f.default)) }]),
+            ...(!own || ['point', 'files', 'link'].includes(kind) ? [] : [{ name: 'default', label: 'Default', value: was('default', f.default === undefined ? '' : Array.isArray(f.default) && kind !== 'vector' ? f.default.join(', ') : typeof f.default === 'object' ? JSON.stringify(f.default) : String(f.default)) }]),
             ...(own && ['text', 'markdown', 'email', 'url'].includes(kind) ? [{ name: 'pattern', label: 'Pattern', value: was('pattern', f.pattern), ph: '[A-Z]{2}\\d+' }] : []),
             ...(own ? [{ name: 'check', label: 'Check', value: was('check', f.check), ph: 'record.ends_at > record.starts_at' }] : []),
             ...(fill === 'computed' ? [] : [{ name: 'required', label: 'Required', type: 'bool', value: was('required', f.required) }]),

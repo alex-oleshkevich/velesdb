@@ -535,7 +535,7 @@ impl<'a> tokio_postgres::types::FromSql<'a> for AsText {
             Type::JSONB => std::str::from_utf8(b.get(1..).ok_or("empty json")?)?.into(),
             Type::UUID => uuid::Uuid::from_slice(b)?.to_string(),
             Type::XID8 => u64::from_be_bytes(b.try_into()?).to_string(),
-            _ if t.name() == VECTOR => vector(b).ok_or("a broken vector")?,
+            _ if is_vector(t) => vector(b).ok_or("a broken vector")?,
             _ => std::str::from_utf8(b)?.into(),
         }))
     }
@@ -550,12 +550,15 @@ impl<'a> tokio_postgres::types::FromSql<'a> for AsText {
                 | Type::JSON
                 | Type::UUID
                 | Type::XID8
-        ) || t.name() == VECTOR
+        ) || is_vector(t)
     }
 }
 
 /// The type of pgvector has another number in every database.
-const VECTOR: &str = "vector";
+fn is_vector(t: &Type) -> bool {
+    // A row of a table with this name has a type of the same name.
+    t.name() == "vector" && *t.kind() == tokio_postgres::types::Kind::Simple
+}
 
 /// The count and an unused field, two bytes each, then the numbers.
 fn vector(b: &[u8]) -> Option<String> {

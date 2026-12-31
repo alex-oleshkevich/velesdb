@@ -17,7 +17,7 @@ pub fn column_type(f: &Field, d: Dialect) -> String {
         (Dialect::Postgres, Kind::Datetime) => "timestamptz(3)".into(),
         (Dialect::Postgres, Kind::Date) => "date".into(),
         (Dialect::Postgres, Kind::Json | Kind::Choices | Kind::Files) => "jsonb".into(),
-        (Dialect::Postgres, Kind::Vector) => format!("public.vector({})", f.dimensions.unwrap_or_default()),
+        (Dialect::Postgres, Kind::Vector) => format!("extensions.vector({})", f.dimensions.unwrap_or_default()),
         (Dialect::Postgres, _) => "text collate \"C\"".into(),
     }
 }

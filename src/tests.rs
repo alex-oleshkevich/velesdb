@@ -1205,7 +1205,10 @@ both!(vectors, s, {
     assert_eq!(st, 200, "{e}");
     let mut n = (*s.app.schema()).clone();
     n.tables.get_mut("visits").unwrap().options.history = Some(5);
+    // Postgres gives every table a type of the same name.
+    n.tables.insert("vector".into(), n.tables["visits"].clone());
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "name": "keep", "toml": n.to_toml() }))).await;
+    s.ok("POST", "/api/vector", As::Admin, Some(json!({ "title": "v", "about": [4, 5, 6] }))).await;
 
     let about = json!([0.1, -2, 1e10]);
     let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "a", "about": about }))).await;
@@ -1243,6 +1246,8 @@ both!(vectors, s, {
     let rows = copy.scope(&schema, None).dump(&mut tx, "visits", "", 10).await.unwrap();
     let a = rows.iter().find(|r| r["title"] == "a").unwrap();
     assert_eq!(a["about"], json!([1, 2, 3]));
+    let rows = copy.scope(&schema, None).dump(&mut tx, "vector", "", 10).await.unwrap();
+    assert_eq!(rows[0]["about"], json!([4, 5, 6]));
     drop(tx);
 
     let (st, e) = with_vector(&s, "other", 4).await;
@@ -1317,6 +1322,14 @@ async fn instances_share_a_postgres_server_and_not_their_data() {
         assert!(!text.contains(&word) && !text.contains(&login), "{text}");
     }
 
+    // Before the second one starts nobody else may make or take the roles it will use.
+    let (c1, conn) = tokio_postgres::connect(&one, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    for role in ["app", "read", "direct"].map(|r| format!("\"{second}_{r}\"")) {
+        let e = c1.batch_execute(&format!("create role {role} login password 'x'")).await.expect_err(&role);
+        assert_eq!(e.code(), Some(&tokio_postgres::error::SqlState::DUPLICATE_OBJECT), "{role}");
+    }
+
     // Both really run: every role that velesdb makes is made by the login of the instance, also at a second start.
     let a = Server::start_at(one.clone(), None).await;
     let b = Server::start_at(two.clone(), None).await;
@@ -1350,12 +1363,38 @@ async fn instances_share_a_postgres_server_and_not_their_data() {
     assert_eq!(refused(to(&one, &second)).await, denied);
     assert_eq!(refused(to(&two, &first)).await, denied);
     assert_eq!(refused(to(&bi, &second)).await, denied, "a login of an instance is no way in either");
-    let (c1, conn) = tokio_postgres::connect(&one, tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(conn);
+    for role in ["", "_app", "_read", "_direct"].map(|r| format!("\"{second}{r}\"")) {
+        for sql in [
+            format!("alter role {role} login password 'x'"),
+            format!("alter role {role} rename to other"),
+            format!("alter role {role} set work_mem = '64kB'"),
+            format!("grant {role} to \"{first}\""),
+            format!("create role other login in role {role}"),
+            format!("set role {role}"),
+            format!("reassign owned by {role} to \"{first}\""),
+            format!("drop owned by {role}"),
+            format!("drop role {role}"),
+        ] {
+            let e = c1.batch_execute(&sql).await.expect_err(&sql);
+            assert_eq!(e.code().cloned(), denied, "{sql}");
+        }
+    }
     for sql in [
-        format!("alter role \"{second}\" password 'x'"),
-        format!("alter role \"{second}_app\" password 'x'"),
-        format!("grant \"{second}\" to \"{first}\""),
+        format!("drop database \"{second}\""),
+        format!("alter database \"{second}\" owner to \"{first}\""),
+        format!("alter database \"{second}\" rename to other"),
+        format!("alter database \"{second}\" allow_connections false"),
+        format!("alter database \"{second}\" set work_mem = '64kB'"),
+        format!("grant connect on database \"{second}\" to \"{first}\""),
+        format!("revoke connect on database \"{second}\" from \"{second}\""),
+        format!("alter database \"{first}\" owner to \"{second}\""),
+        "grant pg_signal_backend to current_user".to_string(),
+        "create role other createdb".to_string(),
+        "create role other bypassrls".to_string(),
+        "create role other replication".to_string(),
+        "create extension dblink".to_string(),
+        "select pg_read_file('/etc/passwd')".to_string(),
+        "alter system set work_mem = '64kB'".to_string(),
         format!("grant pg_read_all_data to \"{first}\""),
         format!("alter role \"{first}\" superuser"),
         "create database more".to_string(),
@@ -1368,19 +1407,46 @@ async fn instances_share_a_postgres_server_and_not_their_data() {
     // The database stays when its instance goes.
     let l = p.ok("GET", "/panel/instances", As::Admin, None).await;
     let id = l["data"].as_array().unwrap().iter().find(|i| i["name"] == "two").unwrap()["id"].as_str().unwrap();
-    for _ in 0..600 {
+    let mut tries = 0;
+    let pause = async |tries: &mut i32| {
+        *tries += 1;
+        assert!(*tries < 600, "the instance is not removed in a minute");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    let r = loop {
         let (st, r) = p.send("DELETE", &format!("/panel/instances/{id}"), As::Admin, None).await;
-        if st == 409 {
-            // Docker still looks for the image that does not exist.
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            continue;
+        if st != 409 {
+            assert_eq!(st, 200, "{r}");
+            break r;
         }
-        assert_eq!((st, &r["database"]), (200, &json!(second)), "{r}");
-        break;
+        // Docker still looks for the image that does not exist.
+        pause(&mut tries).await;
+    };
+    assert_eq!(r["database"], second);
+    loop {
+        let l = p.ok("GET", "/panel/instances", As::Admin, None).await;
+        let Some(i) = l["data"].as_array().unwrap().iter().find(|i| i["id"] == id) else { break };
+        assert!(i["error"].is_null() || i["busy"] == "remove", "{i}");
+        pause(&mut tries).await;
     }
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(!p._dir.path().join("data/instances/two").exists());
     let left = "select count(*) from pg_database where datname = $1";
     assert_eq!(c.query_one(left, &[&second]).await.unwrap().get::<_, i64>(0), 1);
+    assert_eq!(b.titles("true", As::Admin).await, Vec::<String>::new());
+
+    // Without a row about it an instance leaves nothing, and its name is free again.
+    let full = "create trigger full before insert on _instances begin select raise(abort, 'no space'); end";
+    p.app.db.admin(full, &[]).await.unwrap();
+    let left = r"select (select count(*) from pg_roles where rolname like 'velesdb\_three\_%') + (select count(*) from pg_database where datname like 'velesdb\_three\_%')";
+    let before: i64 = c.query_one(left, &[]).await.unwrap().get(0);
+    let new = json!({ "name": "three", "host": "docker", "database": "shared", "image": "velesdb.invalid/none:1" });
+    let (st, e) = p.send("POST", "/panel/instances", As::Admin, Some(new)).await;
+    assert_ne!(st, 200, "{e}");
+    assert!(!p._dir.path().join("data/instances/three").exists());
+    assert_eq!(c.query_one(left, &[]).await.unwrap().get::<_, i64>(0), before);
+    p.app.db.admin("drop trigger full", &[]).await.unwrap();
+    shared_instance(&p, "three").await;
+
     // It owns what it made in the databases, which stay like those of the other cases.
     c.batch_execute(&format!("alter role {login} nologin")).await.unwrap();
 }

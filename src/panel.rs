@@ -581,8 +581,14 @@ struct New {
 }
 
 async fn add(State(app): St, c: Caller, Body2(n): Body2<New>) -> Out {
-    let who = crate::admin::careful(&c, "owner")?;
-    let p = panel(&app)?;
+    let who = crate::admin::careful(&c, "owner")?.user.clone();
+    // On its own: a browser that goes away must not stop it between the database and the row about it.
+    let done = tokio::spawn(async move { register(&app, &who, n).await }).await;
+    done.map_err(|_| Error::internal("the new instance was not made"))?
+}
+
+async fn register(app: &Arc<App>, who: &str, n: New) -> Out {
+    let p = panel(app)?;
     let _one = app.migrating.lock().await;
     let good = n.name.len() <= 40
         && n.name.starts_with(|c: char| c.is_ascii_lowercase())
@@ -591,12 +597,18 @@ async fn add(State(app): St, c: Caller, Body2(n): Body2<New>) -> Out {
     if !good {
         return Err(Error::field("name", "is lowercase letters, digits and -"));
     }
-    let known = all(&app).await?;
+    let known = all(app).await?;
     if known.iter().any(|i| i.name == n.name) {
         return Err(Error::field("name", "is already taken"));
     }
-    let i = if n.url.is_empty() { make(&app, p, &known, n).await? } else { join(&app, &n).await? };
-    app.db
+    let (i, made) = if n.url.is_empty() {
+        let (i, made) = make(app, p, &known, n).await?;
+        (i, Some(made))
+    } else {
+        (join(app, &n).await?, None)
+    };
+    let row = app
+        .db
         .admin(
             "insert into _instances (id, name, url, host, port, database, key, wanted, created_at) values ($1, $2, $3, $4, $5, $6, $7, 1, $8)",
             &[
@@ -606,16 +618,24 @@ async fn add(State(app): St, c: Caller, Body2(n): Body2<New>) -> Out {
                 i.host.as_ref().map(Host::to_string).into(),
                 i.port.into(),
                 i.database.clone().into(),
-                seal(&app, &i.key).into(),
+                seal(app, &i.key).into(),
                 i.created_at.into(),
             ],
         )
-        .await?;
+        .await;
+    if let Err(e) = row {
+        // An error may also come after the row was written.
+        if let Some(m) = made
+            && all(app).await.is_ok_and(|l| l.iter().all(|x| x.id != i.id))
+        {
+            m.undo().await;
+        }
+        return Err(e.into());
+    }
     let host = i.host.as_ref().map(Host::to_string);
-    app.audit(&who.user, "instance.add", &i.name, json!({ "url": i.url, "host": host, "database": i.database }))
-        .await?;
+    app.audit(who, "instance.add", &i.name, json!({ "url": i.url, "host": host, "database": i.database })).await?;
     if i.host.is_some() {
-        begin(&app, &i, "start")?;
+        begin(app, &i, "start")?;
     }
     Ok(Json(json!({ "id": i.id, "url": i.url })))
 }
@@ -643,7 +663,7 @@ async fn join(app: &App, n: &New) -> Result<Instance> {
 }
 
 /// Writes the compose file of a new instance, and makes its database on a shared server.
-async fn make(app: &App, p: &Panel, known: &[Instance], mut n: New) -> Result<Instance> {
+async fn make(app: &App, p: &Panel, known: &[Instance], mut n: New) -> Result<(Instance, Made)> {
     let host = p.setup.hosts.iter().find(|h| h.to_string() == n.host);
     let host = host.ok_or_else(|| Error::field("host", "is not one of this panel"))?;
     let port = (*host == Host::Docker).then(|| free_port(known)).transpose()?;
@@ -709,7 +729,7 @@ async fn make(app: &App, p: &Panel, known: &[Instance], mut n: New) -> Result<In
     if dir.exists() {
         return Err(Error::field("name", "has a folder already"));
     }
-    let made = match i.shared() {
+    let database = match i.shared() {
         Some(name) => {
             let s =
                 server(app).await?.ok_or_else(|| Error::field("database", "needs a Postgres server, add it first"))?;
@@ -724,13 +744,13 @@ async fn make(app: &App, p: &Panel, known: &[Instance], mut n: New) -> Result<In
     };
     let image = if n.image.trim().is_empty() { p.setup.image.as_str() } else { n.image.trim() };
     let text = compose(&i, at.host_str().unwrap_or(""), image, &Value::Object(settings).to_string(), &n);
+    let mut made = Made { folder: None, database };
     if let Err(e) = save(&dir, &text) {
-        if let Some((s, name)) = made {
-            take_back(&*connect(&s).await?, &name).await;
-        }
+        made.undo().await;
         return Err(anyhow::Error::from(e).context(format!("cannot write {}", dir.display())).into());
     }
-    Ok(i)
+    made.folder = Some(dir);
+    Ok((i, made))
 }
 
 /* the Postgres server of the team */
@@ -823,13 +843,31 @@ async fn give_database(s: &tokio_postgres::Config, name: &str) -> anyhow::Result
     let c = connect(s).await?;
     let password = crypto::hex(&crypto::random::<24>());
     let role = crate::sql::ident(name);
-    // The instance makes roles itself: for people, for SQL of the studio and for database logins.
-    let sql = format!(
-        "create role {role} login createrole nosuperuser nocreatedb noreplication nobypassrls password '{password}'"
-    );
-    c.batch_execute(&sql).await.map_err(crate::db::DbError::from)?;
+    let run = async |sql: &str| c.batch_execute(sql).await.map_err(crate::db::DbError::from);
+    // Only a member may give a database to another role, and a superuser counts as one.
+    let own = "select rolsuper from pg_roles where rolname = current_user";
+    let member = if c.query_one(own, &[]).await.map_err(crate::db::DbError::from)?.get(0) {
+        String::new()
+    } else {
+        format!("grant {role} to current_user with inherit true, set true;")
+    };
+    let [app, reader, direct] = helpers(name);
+    // The instance makes roles itself: for people, for SQL of the studio and for database logins. The three with known
+    // names appear together with their owner: another instance that makes one first would get in through it.
+    run(&format!(
+        "begin; create role {role} login createrole nosuperuser nocreatedb noreplication nobypassrls password '{password}';
+         {member} set local role {role}; create role {app}; create role {reader}; create role {direct}; commit"
+    ))
+    .await?;
+    // Nobody may connect until public has lost its right to: a session that is already inside would stay.
+    let made =
+        format!("create database {role} owner {role} template template0 encoding 'UTF8' allow_connections false");
+    if let Err(e) = run(&made).await {
+        take_back(&c, name, false).await;
+        return Err(e.into());
+    }
     if let Err(e) = fill(&c, s, name).await {
-        take_back(&c, name).await;
+        take_back(&c, name, true).await;
         return Err(e);
     }
     let (host, port) = place(s);
@@ -838,18 +876,16 @@ async fn give_database(s: &tokio_postgres::Config, name: &str) -> anyhow::Result
     Ok(format!("postgres://{name}:{password}@{host}:{port}/{name}?sslmode={mode}"))
 }
 
+/// The roles that an instance expects next to its own.
+fn helpers(name: &str) -> [String; 3] {
+    let app = format!("{name}_app");
+    [&app, &crate::db::reader_of(&app), &crate::db::direct_of(&app)].map(|r| crate::sql::ident(r))
+}
+
 async fn fill(c: &tokio_postgres::Client, s: &tokio_postgres::Config, name: &str) -> anyhow::Result<()> {
     let db = crate::sql::ident(name);
     let run =
         async |c: &tokio_postgres::Client, sql: &str| c.batch_execute(sql).await.map_err(crate::db::DbError::from);
-    // Only a member may give a database to another role, and a superuser counts as one.
-    let own = "select rolsuper from pg_roles where rolname = current_user";
-    if !c.query_one(own, &[]).await.map_err(crate::db::DbError::from)?.get::<_, bool>(0) {
-        run(c, &format!("grant {db} to current_user with inherit true, set true")).await?;
-    }
-    // Nobody may connect until public has lost its right to: a session that is already inside would stay.
-    run(c, &format!("create database {db} owner {db} template template0 encoding 'UTF8' allow_connections false"))
-        .await?;
     run(c, &format!("revoke all on database {db} from public")).await?;
     run(c, &format!("alter database {db} allow_connections true")).await?;
 
@@ -860,7 +896,7 @@ async fn fill(c: &tokio_postgres::Client, s: &tokio_postgres::Config, name: &str
     run(&c, "revoke execute on function lo_create(oid), lo_creat(int), lo_from_bytea(oid, bytea) from public").await?;
     let sql = "select 1 from pg_available_extensions where name = 'vector'";
     if c.query_opt(sql, &[]).await.map_err(crate::db::DbError::from)?.is_some()
-        && let Err(e) = run(&c, "create extension vector schema public").await
+        && let Err(e) = run(&c, crate::migrate::PGVECTOR).await
     {
         // A project without vectors works all the same, and a migration that needs them says what to do.
         tracing::warn!("{name} has no pgvector: {e}");
@@ -868,12 +904,39 @@ async fn fill(c: &tokio_postgres::Client, s: &tokio_postgres::Config, name: &str
     Ok(())
 }
 
-/// Only for a database that was made a moment ago and that no instance has seen.
-async fn take_back(c: &tokio_postgres::Client, name: &str) {
-    // By force: the session that filled it may still be closing.
-    for (what, how) in [("database", " with (force)"), ("role", "")] {
-        if let Err(e) = c.batch_execute(&format!("drop {what} if exists {}{how}", crate::sql::ident(name))).await {
-            tracing::warn!("the {what} {name} stays: {}", crate::db::DbError::from(e));
+/// Only for what was made a moment ago and what no instance has seen.
+async fn take_back(c: &tokio_postgres::Client, name: &str, database: bool) {
+    let role = crate::sql::ident(name);
+    let run = async |sql: String| {
+        if let Err(e) = c.batch_execute(&sql).await {
+            tracing::warn!("{name} stays on the Postgres server: {}", crate::db::DbError::from(e));
+        }
+    };
+    if database {
+        // By force: the session that filled it may still be closing.
+        run(format!("drop database {role} with (force)")).await;
+    }
+    run(format!("drop role {}, {role}", helpers(name).join(", "))).await;
+}
+
+/// What `make` left outside the table of instances.
+struct Made {
+    folder: Option<PathBuf>,
+    database: Option<(tokio_postgres::Config, String)>,
+}
+
+impl Made {
+    async fn undo(self) {
+        if let Some(f) = self.folder
+            && let Err(e) = std::fs::remove_dir_all(&f)
+        {
+            tracing::warn!("{} stays: {e}", f.display());
+        }
+        if let Some((s, name)) = self.database {
+            match connect(&s).await {
+                Ok(c) => take_back(&c, &name, true).await,
+                Err(e) => tracing::warn!("{name} stays on the Postgres server: {e:#}"),
+            }
         }
     }
 }
@@ -890,9 +953,15 @@ fn near(h: &tokio_postgres::config::Host) -> bool {
 
 /// Passwords and the key of the instance are in the file.
 fn save(dir: &File, text: &str) -> std::io::Result<()> {
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.join(FILE))?;
-    f.write_all(text.as_bytes())
+    let make = |all, dir: &File| std::fs::DirBuilder::new().recursive(all).mode(0o700).create(dir);
+    make(true, dir.parent().unwrap_or(dir))?;
+    make(false, dir)?;
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.join(FILE));
+    let done = file.and_then(|mut f| f.write_all(text.as_bytes()));
+    if done.is_err() {
+        std::fs::remove_dir_all(dir)?;
+    }
+    done
 }
 
 fn free_port(known: &[Instance]) -> Result<i64> {
@@ -1140,6 +1209,30 @@ mod tests {
             wanted: true,
             created_at: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_attempt_takes_back_only_what_it_made() {
+        let Ok(url) = std::env::var("VELESDB_TEST_PG") else {
+            return eprintln!("skipped: VELESDB_TEST_PG is not set");
+        };
+        let s = parse_server(&url).unwrap();
+        let c = connect(&s).await.unwrap();
+        let name = format!("velesdb_old_{}", crypto::hex(&crypto::random::<6>()));
+        let count = async |sql: &str| c.query_one(sql, &[&name]).await.unwrap().get::<_, i64>(0);
+        let databases = "select count(*) from pg_database where datname = $1";
+        let roles = "select count(*) from pg_roles where starts_with(rolname, $1)";
+        c.batch_execute(&format!("create database {name}")).await.unwrap();
+        let e = give_database(&s, &name).await.unwrap_err();
+        assert!(format!("{e:#}").contains("already exists"), "{e:#}");
+        assert_eq!((count(databases).await, count(roles).await), (1, 0));
+        c.batch_execute(&format!("drop database {name}")).await.unwrap();
+
+        // A role that was there before also stays.
+        c.batch_execute(&format!("create role {name}_app")).await.unwrap();
+        give_database(&s, &name).await.unwrap_err();
+        assert_eq!((count(databases).await, count(roles).await), (0, 1));
+        c.batch_execute(&format!("drop role {name}_app")).await.unwrap();
     }
 
     #[test]

@@ -90,3 +90,14 @@ const geo = await readTable(new File([JSON.stringify({ type: 'FeatureCollection'
 assert.deepEqual(Object.fromEntries(geo.names.map((n, k) => [n, geo.rows[0][k]])), {
     id: feature.id, geometry: null, 'properties.id': feature.properties.id, 'properties.geometry': 'lot', 'properties.properties.id': 'external',
 });
+
+const cut = (from, to) => screens.slice(screens.indexOf(from), screens.indexOf(to));
+const toField = new Function(`${cut('const parse = ', 'const values = ')}\n${cut('const toField = ', 'screens.fields = ')}\nreturn toField;`)();
+for (const [name, form, old, want] of [
+    ['a default without an input stays', { type: 'vector', dimensions: '2' }, { type: 'vector', dimensions: 2, default: [1, 2] }, [1, 2]],
+    ['the same for a point', { type: 'point' }, { type: 'point', default: [1, 2] }, [1, 2]],
+    ['a changed one', { type: 'vector', dimensions: '2', default: '[3, 4]' }, { type: 'vector', dimensions: 2, default: [1, 2] }, [3, 4]],
+    ['a cleared one', { type: 'vector', dimensions: '2', default: '' }, { type: 'vector', dimensions: 2, default: [1, 2] }, undefined],
+    ['another type', { type: 'point' }, { type: 'text', default: 'a' }, undefined],
+    ['a computed field', { type: 'text', fill: 'computed', computed: 'record.a' }, { type: 'text', default: 'a' }, undefined],
+]) assert.deepEqual(toField(form, old).default, want, name);

@@ -710,14 +710,21 @@ pub async fn drop_triggers(tx: &mut Tx) -> Res<()> {
     Ok(())
 }
 
+/// In a schema of its own: in `public` its type would take the name `vector` from the tables.
+pub const PGVECTOR: &str = "create schema if not exists extensions; grant usage on schema extensions to public; create extension vector schema extensions";
+
 /// Only a schema with vectors asks for the extension.
 async fn need_pgvector(tx: &mut Tx) -> Res<()> {
-    let sql = "select n.nspname::text from pg_extension e join pg_namespace n on n.oid = e.extnamespace where e.extname = 'vector'";
+    let sql = "select n.nspname::text, has_schema_privilege('public', n.oid, 'usage')::int::int8 from pg_extension e join pg_namespace n on n.oid = e.extnamespace where e.extname = 'vector'";
     if let Some(r) = tx.query(sql, &[]).await?.first() {
         let at = r[0].text();
         ensure!(
-            at == "public",
-            "pgvector is in the schema {at} of this database, move it: alter extension vector set schema public"
+            at == "extensions",
+            "pgvector is in the schema {at} of this database, let an administrator move it: create schema if not exists extensions; grant usage on schema extensions to public; alter extension vector set schema extensions"
+        );
+        ensure!(
+            r[1].int() == 1,
+            "let an administrator run this in the database: grant usage on schema extensions to public"
         );
         return Ok(());
     }
@@ -726,9 +733,11 @@ async fn need_pgvector(tx: &mut Tx) -> Res<()> {
         !tx.query(sql, &[]).await?.is_empty(),
         "a vector field needs the extension pgvector, and this Postgres server does not have it: install pgvector on the server"
     );
-    tx.batch("create extension vector schema public").await.context(
-        "a vector field needs the extension pgvector, let an administrator run this in the database: create extension vector schema public",
-    )
+    tx.batch(PGVECTOR).await.with_context(|| {
+        format!(
+            "a vector field needs the extension pgvector, let an administrator run this in the database: {PGVECTOR}"
+        )
+    })
 }
 
 pub async fn run(db: &Db, old: &Schema, name: &str, m: &Migration, trial: bool) -> Res<Outcome> {

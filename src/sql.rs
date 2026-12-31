@@ -126,7 +126,7 @@ fn cast(t: Ty) -> &'static str {
         Ty::Time => "::text::timestamptz",
         Ty::Date => "::text::date",
         Ty::Json | Ty::List => "::text::jsonb",
-        Ty::Vector => "::text::public.vector",
+        Ty::Vector => "::text::extensions.vector",
         Ty::Text | Ty::Clock | Ty::Null => "::text",
     }
 }
