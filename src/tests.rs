@@ -1455,6 +1455,7 @@ async fn a_panel_refuses_bad_parameters() {
         ("host", json!("")),
         ("address", json!("http://shop.example.com")),
         ("address", json!("https://shop.example.com/a")),
+        ("address", json!("https://shop.invalid")),
         ("image", json!("a{{b}}")),
         ("machine", json!("one")),
         ("memory_mb", json!(1)),
@@ -2028,16 +2029,30 @@ async fn only_a_new_project_is_adopted() {
         panel: None,
     };
     let app = App::open(config).await.unwrap();
-    crate::panel::adopt(&app, "a.key", Some(r#"{"name":"Shop","sign_up":false}"#)).await.unwrap();
+    crate::panel::adopt(&app, "a.key", Some(r#"{"name":"Shop","sign_up":false}"#), false).await.unwrap();
     assert_eq!((app.settings().name.as_str(), app.settings().sign_up), ("Shop", false));
-    crate::panel::adopt(&app, "b.other", None).await.unwrap();
+    crate::panel::adopt(&app, "b.other", None, false).await.unwrap();
     assert_eq!(crate::panel::code(&app).await.unwrap(), "a.key", "another code does not replace the first");
 
     admin::make_owner(&app, "o@x.de", "long enough".into()).await.unwrap();
     crate::panel::leave(&app).await.unwrap();
-    crate::panel::adopt(&app, "a.key", None).await.unwrap();
+    crate::panel::adopt(&app, "a.key", None, false).await.unwrap();
     assert_ne!(crate::panel::code(&app).await.unwrap(), "a.key", "the file must not undo `panel leave`");
 }
+
+both!(the_example_of_a_new_instance_keeps_people_apart, s, {
+    crate::panel::example(&s.app).await.unwrap();
+    let (id, token) = s.person("pia", "user", "acme").await;
+    let seen = async |who| s.ok("GET", "/api/tasks", who, None).await["data"].as_array().unwrap().len();
+    assert_eq!((seen(As::Admin).await, seen(As::Token(&token)).await, seen(As::Visitor).await), (3, 0, 0));
+    let mine = json!({ "title": "mine", "author": id });
+    s.ok("POST", "/api/tasks", As::Token(&token), Some(mine)).await;
+    let (other, _) = s.person("bo", "user", "acme").await;
+    let theirs = json!({ "title": "theirs", "author": other });
+    assert_eq!(s.send("POST", "/api/tasks", As::Token(&token), Some(theirs)).await.0, 403);
+    assert_eq!(s.send("POST", "/api/tasks", As::Visitor, Some(json!({ "title": "nobody" }))).await.0, 403);
+    assert_eq!((seen(As::Token(&token)).await, seen(As::Visitor).await), (1, 0));
+});
 
 both!(the_panel_learns_the_size_of_an_instance, s, {
     let p = Server::start_as(None, Some(setup())).await;

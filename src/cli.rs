@@ -536,7 +536,8 @@ async fn serve(s: Run, panel: Option<crate::panel::Setup>) -> Result<()> {
     if app.panel.is_none() {
         if let Ok(code) = std::env::var("VELESDB_PANEL_CODE") {
             let settings = std::env::var("VELESDB_SETTINGS").ok();
-            crate::panel::adopt(&app, &code, settings.as_deref()).await?;
+            let example = std::env::var("VELESDB_EXAMPLE").is_ok_and(|v| v == "true");
+            crate::panel::adopt(&app, &code, settings.as_deref(), example).await?;
         }
         for m in admin::apply_folder(&app, &s.migrations, false).await? {
             tracing::info!("applied {m}");

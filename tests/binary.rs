@@ -270,7 +270,7 @@ case " $* " in
     if grep -qs 'cpus: 64$' limits.yaml; then echo "range of CPUs is from 0.01 to 20.00" >&2; exit 1; fi
     off; mkdir -p "$at"
     port=$(sed -n 's/.*127.0.0.1:\([0-9]*\):8090.*/\1/p' compose.yaml)
-    VELESDB_URL=$(value VELESDB_URL) VELESDB_PANEL_CODE=$(value VELESDB_PANEL_CODE) VELESDB_SETTINGS=$(value VELESDB_SETTINGS) \
+    VELESDB_URL=$(value VELESDB_URL) VELESDB_PANEL_CODE=$(value VELESDB_PANEL_CODE) VELESDB_SETTINGS=$(value VELESDB_SETTINGS) VELESDB_EXAMPLE=$(value VELESDB_EXAMPLE) \
       "$SERVER" serve --data "$at/data" --listen "127.0.0.1:$port" > "$at/log" 2>&1 &
     echo $! > "$at/pid" ;;
   *" stop "* | *" down "* | *" rm "*) off ;;
@@ -363,7 +363,7 @@ async fn a_panel_makes_and_runs_instances() {
     let http = browser();
     let call = async |method: &str, path: &str, body: Value| owner.call(method, path, body).await;
     let idle = async |id: &str| owner.idle(id).await;
-    let new = json!({ "name": "shop", "host": "docker", "database": "sqlite", "settings": { "name": "My $hop", "sign_up": false } });
+    let new = json!({ "name": "shop", "host": "docker", "database": "sqlite", "settings": { "name": "My $hop", "sign_up": false }, "example": true });
     let (status, made) = call("POST", "/panel/instances", new.clone()).await;
     assert_eq!(status, 200, "{made}");
     let (id, at) = (made["id"].as_str().unwrap(), made["url"].as_str().unwrap());
@@ -382,6 +382,8 @@ async fn a_panel_makes_and_runs_instances() {
         http.get(format!("{at}/auth/me")).header("cookie", cookie).header("x-velesdb-admin", "1").send().await.unwrap();
     let me: Value = r.json().await.unwrap();
     assert_eq!((&me["admin"], &me["sudo"]), (&json!("owner"), &json!(true)), "the first person may add a passkey");
+    let r = http.get(format!("{at}/api/tasks")).send().await.unwrap();
+    assert_eq!(r.json::<Value>().await.unwrap()["data"], json!([]), "the example is there and closed to a visitor");
 
     assert_eq!(call("POST", &format!("/panel/instances/{id}/stop"), json!({})).await.0, 204);
     assert_eq!(idle(id).await["wanted"], false);
@@ -443,5 +445,5 @@ async fn a_panel_makes_and_runs_instances() {
     let bad = json!({ "name": "bad", "host": "docker", "database": "sqlite", "image": "broken" });
     let (_, made) = call("POST", "/panel/instances", bad).await;
     let it = idle(made["id"].as_str().unwrap()).await;
-    assert_eq!(it["error"], "docker: no such image");
+    assert_eq!((&it["error"], &it["step"]), (&json!("docker: no such image"), &json!("containers")));
 }
