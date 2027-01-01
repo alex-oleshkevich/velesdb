@@ -88,13 +88,23 @@ async fn read_in(tx: &mut Tx, d: Dialect, space: &str) -> Result<Shape> {
                and m.tbl_name not like '\\_%' escape '\\' order by m.name, c.seqno",
             "select t.name, k.\"from\", k.\"table\" || ' on delete ' || k.on_delete
              from pragma_table_list t, pragma_foreign_key_list(t.name) k
-             where t.schema = 'main' and t.type = 'table' and t.name not like '\\_%' escape '\\'",
+             where t.schema = 'main' and t.type = 'table' and t.name not like '\\_%' escape '\\'
+             union all select t.name, 'primary key', 'primary key (' || group_concat(p.name, ', ') || ')'
+             from pragma_table_list t, pragma_table_xinfo(t.name) p
+             where t.schema = 'main' and t.type = 'table' and t.name not like '\\_%' escape '\\' and p.pk > 0
+             group by t.name
+             union all select t.name, 'unique ' || group_concat(c.name, ', '),
+               'unique (' || group_concat(c.name, ', ') || ')'
+             from pragma_table_list t, pragma_index_list(t.name) l, pragma_index_info(l.name) c
+             where t.schema = 'main' and t.type = 'table' and t.name not like '\\_%' escape '\\' and l.origin = 'u'
+             group by t.name, l.name",
         ),
         Dialect::Postgres => (
             "select c.relname::text, a.attname::text,
                format_type(a.atttypid, a.atttypmod) || coalesce((select ' collate \"' || o.collname || '\"'
                  from pg_collation o where o.oid = a.attcollation and a.attcollation <> y.typcollation), '')
-                 || case when a.attgenerated <> '' then ' generated' else '' end,
+                 || case when a.attgenerated <> '' then ' generated' else '' end
+                 || case when a.attidentity <> '' then ' identity' else '' end,
                a.attnotnull::int::int8, pg_get_expr(e.adbin, e.adrelid)
              from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_type y on y.oid = a.atttypid
              left join pg_attrdef e on e.adrelid = a.attrelid and e.adnum = a.attnum
@@ -121,7 +131,9 @@ async fn read_in(tx: &mut Tx, d: Dialect, space: &str) -> Result<Shape> {
     for r in tx.query(&here(columns), &[]).await? {
         let table = r[0].text();
         out.insert(item(table.clone(), "table", String::new()), Def::Table);
-        let def = Def::Column { kind: r[2].text(), required: r[3].truthy(), default: text(&r[4]) };
+        // `default null` says nothing.
+        let default = text(&r[4]).filter(|v| !v.to_ascii_lowercase().starts_with("null"));
+        let def = Def::Column { kind: r[2].text(), required: r[3].truthy(), default };
         out.insert(item(table, "column", r[1].text()), def);
     }
     for r in tx.query(&here(indexes), &[]).await? {
@@ -161,7 +173,97 @@ async fn read_in(tx: &mut Tx, d: Dialect, space: &str) -> Result<Shape> {
     for r in tx.query(&here(keys), &[]).await? {
         out.insert(item(r[0].text(), "key", r[1].text()), Def::Key(r[2].text()));
     }
+    if d == Dialect::Sqlite {
+        // No pragma tells of checks and collations, and velesdb's own tables are strict and with a rowid.
+        let sql = "select t.name, m.sql, t.strict, t.wr from pragma_table_list t, sqlite_master m
+             where t.schema = 'main' and t.type = 'table' and m.name = t.name and t.name not like '\\_%' escape '\\'
+               and t.name not like 'sqlite\\_%' escape '\\'";
+        for r in tx.query(sql, &[]).await? {
+            let mut more = clauses(&r[1].text());
+            if !r[2].truthy() {
+                more.push(("strict".into(), "not strict".into()));
+            }
+            if r[3].truthy() {
+                more.push(("rowid".into(), "without rowid".into()));
+            }
+            for (name, def) in more {
+                out.insert(item(r[0].text(), "key", name), Def::Key(def));
+            }
+        }
+    }
     Ok(out)
+}
+
+/// The checks and collations in the text of a table of SQLite, each named after the part of the table it stands in.
+fn clauses(sql: &str) -> Vec<(String, String)> {
+    let mut words: Vec<String> = Vec::new();
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            _ if c.is_whitespace() => {}
+            '-' if chars.peek() == Some(&'-') => while chars.next().is_some_and(|c| c != '\n') {},
+            '/' if chars.peek() == Some(&'*') => {
+                let mut last = ' ';
+                while chars.next().is_some_and(|c| !(std::mem::replace(&mut last, c) == '*' && c == '/')) {}
+            }
+            '\'' | '"' | '`' | '[' => {
+                let end = if c == '[' { ']' } else { c };
+                let mut word = c.to_string();
+                for c in chars.by_ref() {
+                    word.push(c);
+                    if c == end {
+                        break;
+                    }
+                }
+                words.push(word);
+            }
+            _ if c.is_alphanumeric() || c == '_' => {
+                let mut word = c.to_ascii_lowercase().to_string();
+                while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
+                    word.push(c.to_ascii_lowercase());
+                }
+                words.push(word);
+            }
+            _ => words.push(c.to_string()),
+        }
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    let (mut depth, mut part, mut first) = (0, String::new(), false);
+    for (i, w) in words.iter().enumerate() {
+        if first {
+            part = w.trim_matches(['"', '`', '[', ']', '\'']).to_string();
+            first = false;
+        }
+        let def = match w.as_str() {
+            "(" => {
+                depth += 1;
+                first = depth == 1;
+                continue;
+            }
+            ")" => {
+                depth -= 1;
+                continue;
+            }
+            "," if depth == 1 => {
+                first = true;
+                continue;
+            }
+            "check" => {
+                let mut open = 0;
+                let inside = words[i + 1..].iter().take_while(|w| {
+                    let more = open > 0 || w.as_str() == "(";
+                    open += i32::from(w.as_str() == "(") - i32::from(w.as_str() == ")");
+                    more
+                });
+                format!("check {}", inside.map(String::as_str).collect::<Vec<_>>().join(" "))
+            }
+            "collate" => format!("collate {}", words.get(i + 1).map_or("", String::as_str).to_ascii_lowercase()),
+            _ => continue,
+        };
+        let name = format!("{part} {}", out.len());
+        out.push((name, def));
+    }
+    out
 }
 
 /// The tables velesdb would make for this schema, built aside and thrown away.
@@ -193,13 +295,19 @@ fn said(s: &Shape, d: Dialect) -> BTreeSet<String> {
             Def::Table => format!("table {table}"),
             Def::Column { kind, required, default } => {
                 let not_null = if *required { " not null" } else { "" };
-                let default = default.as_ref().map(|v| format!(" default {v}")).unwrap_or_default();
-                format!("column {table}.{name} {kind}{not_null}{default}")
+                // 0 and 0.0 are one default.
+                let default = default.as_ref().map(|v| v.parse::<f64>().map_or(v.clone(), |n| n.to_string()));
+                let default = default.map(|v| format!(" default {v}")).unwrap_or_default();
+                format!("column {table}.{name} {}{not_null}{default}", plain(kind))
             }
             Def::Index { unique, form, .. } => {
                 format!("{}index of {table} {form}", if *unique { "unique " } else { "" })
             }
-            Def::Key(k) if d == Dialect::Sqlite => format!("{kind} {table}.{name} to {k}"),
+            // The name of a check or a collation counts them, which says nothing.
+            Def::Key(k) if d == Dialect::Sqlite => {
+                let name = name.trim_end_matches(|c: char| c.is_ascii_digit());
+                format!("{kind} {table}.{name} to {k}")
+            }
             Def::Key(k) => format!("{kind} of {table} {k}"),
         })
         .collect()
@@ -294,7 +402,6 @@ pub async fn keep(tx: &mut Tx, d: Dialect, before: &Shape) -> Result<()> {
 
 /// What was changed by hand, and a mark of it, so that nobody records or reverts what they have not seen.
 pub async fn find(db: &Db) -> Result<(Vec<Change>, String)> {
-    // The writer, so that a migration cannot run between the two looks.
     let mut tx = db.write(Who::Admin).await?;
     let changes = now(&mut tx, db.dialect()).await?;
     let mark = mark(&changes);
@@ -340,7 +447,23 @@ fn field_for(
         .chain(scale.map(|s| Field { scale: Some(s), ..Field::of(Kind::Decimal) }));
     let mut f = match was.filter(|f| fits(f)) {
         Some(f) => f.clone(),
-        None => made.into_iter().find(fits).with_context(|| format!("{kind} is not a type velesdb makes"))?,
+        None => {
+            let new = made.into_iter().find(fits).with_context(|| format!("{kind} is not a type velesdb makes"))?;
+            match was {
+                // Another type, and the same people see and write it.
+                Some(old) => Field {
+                    note: old.note.clone(),
+                    unique: old.unique,
+                    hidden: old.hidden,
+                    personal: old.personal,
+                    read: old.read.clone(),
+                    write: old.write.clone(),
+                    ..new
+                },
+                // Nobody has said who may see a new one, so nobody does until a change set opens it.
+                None => Field { hidden: true, ..new },
+            }
+        }
     };
     f.required = false;
     if !same {
@@ -352,7 +475,8 @@ fn field_for(
         );
     }
     if let Some(sql) = default.filter(|_| !same) {
-        ensure!(crate::introspect::take_default(&mut f, false, sql), "velesdb cannot keep the default {sql}");
+        let kept = crate::introspect::take_default(&mut f, false, sql) && f.auto == was.and_then(|w| w.auto);
+        ensure!(kept, "velesdb cannot keep the default {sql}");
     }
     f.required = required;
     Ok(f)
@@ -380,6 +504,16 @@ pub fn migration(s: &Schema, d: Dialect, changes: &[Change]) -> Result<Migration
             continue;
         };
         let field = t.fields.get(name);
+        let holds_files = |f: &Field| f.kind == Kind::Files;
+        let takes_files = match kind.as_str() {
+            "table" => c.now.is_none() && t.fields.values().any(holds_files),
+            "column" => c.was.is_some() && field.is_some_and(holds_files),
+            _ => false,
+        };
+        if takes_files {
+            cannot.push(format!("{}: a record would delete its files, revert or rename it back", c.text()));
+            continue;
+        }
         match (kind.as_str(), &c.was, &c.now) {
             ("table", _, None) => m.drop_table.push(Name { name: table.clone() }),
             ("column", _, now) => {
@@ -484,13 +618,17 @@ pub async fn accept(tx: &mut Tx, d: Dialect) -> Result<()> {
     save(tx, &now).await
 }
 
+/// A type without what is said about it after.
+fn bare(kind: &str) -> &str {
+    let kind = kind.trim_end_matches(" identity").trim_end_matches(" generated");
+    kind.split(" collate ").next().unwrap_or(kind)
+}
+
 /// Why a revert would take values with it, or could not give back what was there.
 async fn lossy(tx: &mut Tx, changes: &[Change]) -> Result<Vec<String>> {
-    // The kind of a column, to cast to. Values of a generated column are made again from others.
+    // The type of a column that holds values of its own: a generated one makes them again from others.
     let kind = |def: &Option<Def>| match def {
-        Some(Def::Column { kind, .. }) if !kind.ends_with(" generated") => {
-            Some(kind.split(" collate ").next().unwrap_or_default().to_string())
-        }
+        Some(Def::Column { kind, .. }) if !kind.ends_with(" generated") => Some(bare(kind).to_string()),
         _ => None,
     };
     let mut out = Vec::new();
@@ -501,7 +639,8 @@ async fn lossy(tx: &mut Tx, changes: &[Change]) -> Result<Vec<String>> {
         let (was, now) = (kind(&c.was), kind(&c.now));
         let (ask, why) = match (c.item.kind.as_str(), &c.was, &c.now) {
             ("table", None, _) => (some(String::new()), format!("{table} holds rows")),
-            ("column", None, _) if now.is_some() => {
+            // It goes, or is made again as a generated one: what it holds now goes with it.
+            ("column", _, _) if now.is_some() && was.is_none() => {
                 (some(format!(" where {column} is not null")), format!("{table}.{name} holds values"))
             }
             ("column", Some(Def::Column { required: true, default: None, .. }), None) if was.is_some() => {
@@ -616,20 +755,50 @@ async fn revert_sqlite(tx: &mut Tx, s: &Schema, known: &Shape, changes: &[Change
 async fn revert_postgres(tx: &mut Tx, s: &Schema, known: &Shape, changes: &[Change]) -> Result<()> {
     let d = Dialect::Postgres;
     let table = |c: &Change| ident(&c.item.table);
-    for c in changes.iter().filter(|c| c.now.is_some()) {
+    // Foreign keys stand on tables, keys and indexes, so they go first, with the added tables that hold some.
+    let added: Vec<String> = changes.iter().filter(|c| c.item.kind == "table" && c.was.is_none()).map(table).collect();
+    let mut gone: Vec<&Change> =
+        changes.iter().filter(|c| c.now.is_some() && matches!(c.item.kind.as_str(), "index" | "key")).collect();
+    gone.sort_by_key(|c| match &c.now {
+        Some(Def::Key(k)) if k.starts_with("FOREIGN KEY") => 0,
+        Some(Def::Key(_)) => 1,
+        _ => 2,
+    });
+    let mut tables_left = !added.is_empty();
+    for c in gone {
+        if tables_left && !matches!(&c.now, Some(Def::Key(k)) if k.starts_with("FOREIGN KEY")) {
+            tx.batch(&format!("drop table {}", added.join(", "))).await?;
+            tables_left = false;
+        }
         let name = ident(&c.item.name);
         match c.item.kind.as_str() {
-            "index" => tx.batch(&format!("drop index {name}")).await?,
-            "key" => tx.batch(&format!("alter table {} drop constraint if exists {name}", table(c))).await?,
-            _ => {}
+            "index" => tx.batch(&format!("drop index if exists {name}")).await?,
+            _ => tx.batch(&format!("alter table {} drop constraint if exists {name}", table(c))).await?,
         }
     }
-    let added: Vec<String> = changes.iter().filter(|c| c.item.kind == "table" && c.was.is_none()).map(table).collect();
-    if !added.is_empty() {
+    if tables_left {
         tx.batch(&format!("drop table {}", added.join(", "))).await?;
     }
+    // A computed column stands on others, so those of a table with other columns changed are made again.
+    let whole: BTreeSet<&str> =
+        changes.iter().filter(|c| c.item.kind == "table").map(|c| c.item.table.as_str()).collect();
+    let touched: BTreeSet<&str> = changes
+        .iter()
+        .filter(|c| c.item.kind == "column" && !whole.contains(c.item.table.as_str()))
+        .map(|c| c.item.table.as_str())
+        .collect();
+    let computed: Vec<(&str, String, Field)> = touched
+        .iter()
+        .filter_map(|t| s.tables.get(*t).map(|def| (*t, def)))
+        .flat_map(|(t, def)| def.all_fields().filter(|(_, f)| f.computed.is_some()).map(move |(n, f)| (t, n, f)))
+        .collect();
+    for (t, n, _) in &computed {
+        tx.batch(&format!("alter table {} drop column if exists {}", ident(t), ident(n))).await?;
+    }
+    let ours = |c: &Change| computed.iter().any(|(t, n, _)| *t == c.item.table && *n == c.item.name);
     let generated = |def: &Option<Def>| matches!(def, Some(Def::Column { kind, .. }) if kind.ends_with(" generated"));
-    let mut new_columns: Vec<&Change> = changes.iter().filter(|c| c.item.kind == "column" && c.was.is_none()).collect();
+    let mut new_columns: Vec<&Change> =
+        changes.iter().filter(|c| c.item.kind == "column" && c.was.is_none() && !ours(c)).collect();
     // A generated one stands on others.
     new_columns.sort_by_key(|c| !generated(&c.now));
     for c in new_columns {
@@ -640,38 +809,33 @@ async fn revert_postgres(tx: &mut Tx, s: &Schema, known: &Shape, changes: &[Chan
         let t = t.with_context(|| format!("{} was made by SQL, make it again by hand", c.item.table))?;
         tx.batch(&ddl::create_table(s, &c.item.table, t, d)).await?;
     }
-    let mut back: Vec<&Change> = changes.iter().filter(|c| c.item.kind == "column" && c.was.is_some()).collect();
+    let mut back: Vec<&Change> =
+        changes.iter().filter(|c| c.item.kind == "column" && c.was.is_some() && !ours(c)).collect();
     back.sort_by_key(|c| generated(&c.was));
     for c in back {
         let Some(Def::Column { kind, required, default }) = &c.was else { continue };
         let name = ident(&c.item.name);
         let head = format!("alter table {} alter column {name}", table(c));
-        // A column of the schema comes back as velesdb makes it, computed ones included.
-        let ours = s
-            .tables
-            .get(&c.item.table)
-            .and_then(|t| t.all_fields().find(|(n, f)| columns(n, f).contains(&c.item.name)));
-        if let Some((n, f)) = ours.filter(|(_, f)| f.computed.is_some()) {
-            if c.now.is_some() {
-                tx.batch(&format!("alter table {} drop column {name}", table(c))).await?;
-            }
-            for sql in ddl::add_field(s, &c.item.table, &n, &f, d) {
-                tx.batch(&sql).await?;
-            }
-            continue;
-        }
         if c.now.is_none() {
             tx.batch(&format!("alter table {} add column {name} {kind}", table(c))).await?;
         } else {
-            let to = kind.split(" collate ").next().unwrap_or(kind);
+            if matches!(&c.now, Some(Def::Column { kind, .. }) if kind.ends_with(" identity")) {
+                tx.batch(&format!("{head} drop identity if exists")).await?;
+            }
+            let full = kind.trim_end_matches(" identity");
             tx.batch(&format!("{head} drop default")).await?;
-            tx.batch(&format!("{head} type {kind} using {name}::{to}")).await?;
+            tx.batch(&format!("{head} type {full} using {name}::{}", bare(kind))).await?;
         }
         if let Some(v) = default {
             tx.batch(&format!("{head} set default {v}")).await?;
         }
         let word = if *required { "set" } else { "drop" };
         tx.batch(&format!("{head} {word} not null")).await?;
+    }
+    for (t, n, f) in &computed {
+        for sql in ddl::add_field(s, t, n, f, d) {
+            tx.batch(&sql).await?;
+        }
     }
     let now = read(tx, d).await?;
     // What others point at before the keys that point.

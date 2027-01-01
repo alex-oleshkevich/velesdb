@@ -5432,3 +5432,118 @@ both!(a_start_shows_a_change_by_hand_and_does_not_repair_it, s, {
     assert_eq!(drift(&s).await.0, [""; 0]);
     start().await;
 });
+
+both!(a_record_opens_nothing_that_was_closed, s, {
+    let toml = format!(
+        "{SCHEMA}\n[tables.staff.rules]\nread = \"true\"\n[tables.staff.fields]\n\
+         salary = {{ type = \"text\", read = \"auth.role == 'boss'\" }}\nphone = {{ type = \"text\", hidden = true }}"
+    );
+    let body = json!({ "name": "staff", "toml": toml, "reason": "a list of staff is open" });
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(body)).await;
+    let row = Some(json!({ "salary": "100", "phone": "555" }));
+    let id = s.ok("POST", "/api/staff", As::Admin, row).await["id"].as_str().unwrap().to_string();
+    let seen = async || s.ok("GET", &format!("/api/staff/{id}"), As::Visitor, None).await.to_string();
+    by_hand(&s, "alter table staff rename column salary to pay").await;
+    if matches!(s.app.db, crate::db::Db::Postgres(_)) {
+        by_hand(&s, "alter table staff alter column phone type bigint using phone::bigint").await;
+    }
+    let v = drift(&s).await.1;
+    s.ok("POST", "/admin/drift/record", As::Admin, Some(json!({ "hash": v["hash"] }))).await;
+    assert!(!seen().await.contains("100") && !seen().await.contains("555"), "{}", seen().await);
+    let t = s.app.schema().tables["staff"].clone();
+    assert!(t.fields["pay"].hidden && t.fields["phone"].hidden, "{t:?}");
+});
+
+both!(files_are_not_deleted_by_a_record, s, {
+    with_parts(&s, "parts", "scan = { type = \"files\" }").await;
+    by_hand(&s, "alter table parts rename column scan to scans").await;
+    let v = drift(&s).await.1;
+    assert!(v["cannot_record"].as_str().unwrap().contains("delete its files"), "{v:#}");
+});
+
+both!(only_what_is_in_the_way_stops_a_migration, s, {
+    with_parts(&s, "parts", "label = { type = \"text\", unique = true }").await;
+    by_hand(&s, "drop index \"parts.label.key\"").await;
+    let fresh = format!(
+        "{SCHEMA}\n[tables.parts.fields]\nlabel = {{ type = \"text\", unique = true }}\n\
+         [tables.fresh.fields]\nn = {{ type = \"int\" }}"
+    );
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "name": "fresh", "toml": fresh }))).await;
+    assert_eq!(drift(&s).await.0, ["index parts.label.key of parts removed"]);
+    let cascade = if matches!(s.app.db, crate::db::Db::Sqlite(_)) { "" } else { " cascade" };
+    by_hand(&s, &format!("drop table parts{cascade}")).await;
+    let next = format!("{fresh}\nm = {{ type = \"int\" }}");
+    let body = Some(json!({ "name": "next", "toml": next }));
+    let (st, v) = s.send("POST", "/admin/schema/apply", As::Admin, body).await;
+    assert!(st == 422 && v.to_string().contains("record or revert"), "{st} {v:#}");
+});
+
+both!(the_ordinary_columns_of_a_hand_are_recorded, s, {
+    with_parts(&s, "parts", "label = { type = \"text\" }").await;
+    let sql = if matches!(s.app.db, crate::db::Db::Sqlite(_)) {
+        "alter table parts add column n int; alter table parts add column z real not null default 0;
+         alter table parts add column t text default null"
+    } else {
+        "alter table parts add column n bigint; alter table parts add column z float8 not null default 0;
+         alter table parts add column t text default null"
+    };
+    by_hand(&s, sql).await;
+    let v = drift(&s).await.1;
+    s.ok("POST", "/admin/drift/record", As::Admin, Some(json!({ "hash": v["hash"] }))).await;
+    assert_eq!(drift(&s).await.0, [""; 0]);
+});
+
+both!(what_a_migration_cannot_say_is_seen_and_not_recorded, s, {
+    with_parts(&s, "parts", "size = { type = \"int\" }").await;
+    let refused = async |sql: &str| {
+        by_hand(&s, sql).await;
+        let v = drift(&s).await.1;
+        assert!(!v["data"].as_array().unwrap().is_empty(), "not seen: {sql}");
+        let hash = Some(json!({ "hash": v["hash"] }));
+        assert_eq!(s.send("POST", "/admin/drift/record", As::Admin, hash.clone()).await.0, 422, "{sql}");
+        s.ok("POST", "/admin/drift/revert", As::Admin, hash).await;
+        assert_eq!(drift(&s).await.0, [""; 0], "{sql}");
+    };
+    if matches!(s.app.db, crate::db::Db::Sqlite(_)) {
+        refused("alter table parts add column a text collate nocase").await;
+        refused("alter table parts add column a text check (a <> 'x,(')").await;
+        // The same table without its key, with a unique column and a check.
+        let again = "drop table parts; create table parts (id text not null, created_at text not null,
+            updated_at text not null, size integer unique check (size < 5)) strict;";
+        refused(again).await;
+    } else {
+        refused("alter table parts add column a bigint generated always as identity").await;
+        refused("alter table parts add column a timestamptz(3) default now()").await;
+    }
+});
+
+// Postgres only: SQLite changes none of these without making the table again.
+both!(a_revert_on_postgres_goes_by_what_stands_on_what, s, {
+    if matches!(s.app.db, crate::db::Db::Postgres(_)) {
+        let toml = format!(
+            "{SCHEMA}\n[tables.parts.fields]\nlabel = {{ type = \"text\" }}\nsize = {{ type = \"int\" }}\n\
+             twice = {{ type = \"int\", computed = \"record.size * 2\" }}"
+        );
+        s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "name": "parts", "toml": toml }))).await;
+        s.ok("POST", "/api/parts", As::Admin, Some(json!({ "label": "bolt", "size": 2 }))).await;
+        let revert = async || {
+            let hash = drift(&s).await.1["hash"].clone();
+            s.send("POST", "/admin/drift/revert", As::Admin, Some(json!({ "hash": hash }))).await
+        };
+        for unique in ["create unique index u on parts (label)", "alter table parts add constraint u unique (label)"] {
+            by_hand(&s, &format!("{unique}; create table zeta (x text collate \"C\" references parts (label))")).await;
+            let (st, v) = revert().await;
+            assert_eq!(st, 200, "{v:#}");
+        }
+        let again = "alter table parts drop column twice; alter table parts alter column size type numeric;
+            alter table parts add column twice bigint generated always as (size * 2) stored";
+        by_hand(&s, again).await;
+        let (st, v) = revert().await;
+        assert_eq!(st, 200, "{v:#}");
+        assert_eq!(drift(&s).await.0, [""; 0]);
+        by_hand(&s, "alter table parts alter column twice drop expression; update parts set twice = 99").await;
+        let (st, v) = revert().await;
+        assert!(st == 422 && v.to_string().contains("parts.twice holds values"), "{st} {v:#}");
+        assert_eq!(s.count("select twice from parts").await, 99);
+    }
+});

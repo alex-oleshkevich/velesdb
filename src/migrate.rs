@@ -812,17 +812,40 @@ async fn step(
         let list: Vec<String> = problems.iter().map(|p| format!("{}: {}", p.at, p.problem)).collect();
         bail!("{}", list.join("\n"));
     }
-    let (sql, seen) = match given {
+    let (mut sql, seen) = match given {
         Some((sql, seen)) => (sql, Some(seen)),
         None => (plan(old, m, &new, db.dialect())?, None),
     };
     let start = now_ms();
     let mut tx = db.write(Who::Admin).await?;
     let before = crate::drift::read(&mut tx, db.dialect()).await?;
-    if let Some(seen) = &seen {
-        let hand = crate::drift::now(&mut tx, db.dialect()).await?;
-        ensure!(crate::drift::mark(&hand) == *seen, "the database changed since you looked at it");
+    let hand = crate::drift::now(&mut tx, db.dialect()).await?;
+    match &seen {
+        Some(seen) => {
+            ensure!(crate::drift::mark(&hand) == *seen, "the database changed since you looked at it")
+        }
+        // An index removed by hand stays removed: making it again would undo that for a migration about something else.
+        None => {
+            let removed: Vec<String> = hand
+                .iter()
+                .filter(|c| c.item.kind == "index" && c.now.is_none())
+                .map(|c| format!("index if not exists {} on ", ident(&c.item.name)))
+                .collect();
+            sql.retain(|s| !removed.iter().any(|r| s.contains(r)));
+        }
     }
+    // What was changed by hand may be what stands in the way.
+    let why = |e: anyhow::Error| {
+        if hand.is_empty() {
+            return e;
+        }
+        let what: Vec<String> = hand.iter().map(crate::drift::Change::text).collect();
+        anyhow::anyhow!(
+            "{}. Changed by hand: {}; record or revert it first, in the studio under Changes",
+            e.root_cause(),
+            what.join(", ")
+        )
+    };
     unguard(&mut tx, db).await?;
     if db.dialect() == Dialect::Postgres && new.has_vectors() {
         need_pgvector(&mut tx).await?;
@@ -830,7 +853,7 @@ async fn step(
     let raw: Vec<String> = m.raw.iter().filter_map(|r| r.sql(db.dialect())).collect();
     for s in &sql {
         let done = if raw.contains(s) { tx.raw(s).await } else { tx.batch(s).await };
-        done.with_context(|| s.trim().to_string())?;
+        done.with_context(|| s.trim().to_string()).map_err(why)?;
     }
     for r in &m.rename_table {
         tx.query(
@@ -859,7 +882,7 @@ async fn step(
     if db.dialect() == Dialect::Postgres {
         check_text(&mut tx, old, m).await?;
     }
-    guard(&mut tx, db, &new).await?;
+    guard(&mut tx, db, &new).await.map_err(why)?;
     save_schema(&mut tx, &new).await?;
     if seen.is_some() {
         crate::drift::check_record(&mut tx, db.dialect(), old, &new).await?;

@@ -463,6 +463,8 @@ async fn undo(State(app): St, c: Caller, Body2(last): Body2<Last>) -> Out {
 /// What was changed in the database outside migrations, and the migration that would say it.
 async fn drift_show(State(app): St, c: Caller) -> Out {
     admin(&c, "viewer")?;
+    // A migration between the two looks of `find` would show as a change by hand.
+    let _one = app.migrating.lock().await;
     let (changes, hash) = drift::find(&app.db).await?;
     let m = (!changes.is_empty()).then(|| drift::migration(&app.schema(), app.db.dialect(), &changes));
     let data: Vec<Value> = changes
