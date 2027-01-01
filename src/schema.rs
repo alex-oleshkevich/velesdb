@@ -16,6 +16,9 @@ pub struct Schema {
     pub channels: BTreeMap<String, Channel>,
     #[serde(default)]
     pub tables: BTreeMap<String, Table>,
+    /// Queries that are read like tables. A view has `sql` and `fields`, and nobody writes to it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub views: BTreeMap<String, Table>,
 }
 
 /// Live messages without a table. The rules see only `auth`.
@@ -42,6 +45,9 @@ pub struct Role {
 pub struct Table {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// Only a view has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql: Option<String>,
     #[serde(default, skip_serializing_if = "Rules::is_empty")]
     pub rules: Rules,
     #[serde(default)]
@@ -265,7 +271,11 @@ pub fn system_field(name: &str) -> Option<Field> {
 
 impl Table {
     pub fn field(&self, name: &str) -> Option<Field> {
-        system_field(name).or_else(|| self.fields.get(name).cloned())
+        system_field(name).filter(|_| self.has_system(name)).or_else(|| self.fields.get(name).cloned())
+    }
+    /// A view has only the `id` of them, the others it declares when its query gives them.
+    fn has_system(&self, name: &str) -> bool {
+        self.sql.is_none() || name == "id"
     }
     /// The fields that decide an expression on the row: a computed one stands for those it is made of.
     pub fn sources(&self, src: &str) -> BTreeSet<String> {
@@ -291,6 +301,7 @@ impl Table {
     pub fn all_fields(&self) -> impl Iterator<Item = (String, Field)> + '_ {
         SYSTEM_FIELDS
             .iter()
+            .filter(|n| self.has_system(n))
             .map(|n| (n.to_string(), system_field(n).expect("system field")))
             .chain(self.fields.iter().map(|(n, f)| (n.clone(), f.clone())))
     }
@@ -314,6 +325,10 @@ pub struct Problem {
 }
 
 impl Schema {
+    /// A table or a view: what can be read by its name.
+    pub fn shape(&self, name: &str) -> Option<&Table> {
+        self.tables.get(name).or_else(|| self.views.get(name))
+    }
     pub fn is_personal(&self, table: &str) -> bool {
         self.tables.get(table).is_some_and(|t| t.fields.values().any(|f| f.personal))
     }
@@ -410,6 +425,10 @@ impl Schema {
         for (tn, t) in &self.tables {
             if !valid_name(tn) {
                 bad(tn.clone(), "names are up to 28 lowercase letters, digits and _");
+            }
+            // Inside a view this name would stand for the reader's part of another table.
+            if tn.starts_with(crate::views::SHADOW) {
+                bad(tn.clone(), "names that begin with velesdbshadow_ are taken");
             }
             for (n, f) in &t.fields {
                 let at = format!("{tn}.{n}");
@@ -513,6 +532,41 @@ impl Schema {
             }
             if tn == USERS && t.options.trash.is_some() {
                 bad(format!("{tn}.options.trash"), "a deleted person is gone for good");
+            }
+            if t.sql.is_some() {
+                bad(format!("{tn}.sql"), "only a view has `sql`");
+            }
+        }
+        for (vn, v) in &self.views {
+            let at = format!("views.{vn}");
+            if !valid_name(vn) {
+                bad(at.clone(), "names are up to 28 lowercase letters, digits and _");
+            }
+            if self.tables.contains_key(vn) {
+                bad(at.clone(), "a table has this name");
+            }
+            if !v.rules.is_empty() || !v.indexes.is_empty() || !v.options.is_empty() {
+                bad(at.clone(), "a view has `sql`, `fields` and `note`: the rules of its tables apply");
+            }
+            match v.sql.as_deref().map(|src| crate::views::parse(self, src, crate::sql::Dialect::Postgres)) {
+                None => bad(at.clone(), "a view needs `sql`"),
+                Some(Err(e)) => bad(format!("{at}.sql"), &e),
+                Some(Ok(_)) => {}
+            }
+            for (n, f) in &v.fields {
+                if !valid_name(n) || n == "id" {
+                    bad(format!("{at}.{n}"), "is a name of small letters, and `id` always exists");
+                }
+                let only = Field { note: f.note.clone(), scale: f.scale, ..Field::of(f.kind) };
+                if *f != only || !crate::views::fits(f.kind) {
+                    bad(
+                        format!("{at}.{n}"),
+                        "a field of a view has a type, a scale and a note: text, markdown, email, url, uuid, int, float, decimal, bool, datetime, date, time or json",
+                    );
+                }
+                if f.scale.is_some_and(|s| f.kind != Kind::Decimal || s > 9) {
+                    bad(format!("{at}.{n}"), "only a decimal has `scale`, at most 9");
+                }
             }
         }
         if let Some(u) = self.tables.get(USERS) {

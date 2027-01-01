@@ -47,6 +47,10 @@ impl Can {
             _ => matches!(what, "*" | "files") || schema.is_personal(what),
         })
     }
+    /// A view asks for the permission of every table it reads, when it reads them.
+    pub fn need_read(&self, schema: &crate::schema::Schema, name: &str) -> Result<()> {
+        if schema.views.contains_key(name) { Ok(()) } else { self.need(name, "read") }
+    }
     pub fn need(&self, what: &str, action: &str) -> Result<()> {
         if self.allows(what, action) {
             return Ok(());
@@ -137,12 +141,12 @@ async fn serve(app: &App, name: &str, setup: &Setup, ask: &Json) -> Result<Json>
     let body = || ask["row"].as_object().cloned().ok_or_else(|| Error::bad("row must be an object"));
     match text("do") {
         "list" => {
-            setup.can.need(table, "read")?;
+            setup.can.need_read(&schema, table)?;
             let q: ListQuery = serde_json::from_value(ask["query"].clone()).unwrap_or_default();
             scope.list(table, &q).await
         }
         "get" => {
-            setup.can.need(table, "read")?;
+            setup.can.need_read(&schema, table)?;
             scope.get(table, id, None).await.map(Json::Object)
         }
         what @ ("create" | "update" | "delete") => {

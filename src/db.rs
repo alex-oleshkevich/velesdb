@@ -37,6 +37,10 @@ impl From<rusqlite::Error> for DbError {
                 _ => DbError::Other(e.to_string()),
             };
         }
+        // It prints the whole statement, which holds the server's own SQL around what a person wrote.
+        if let rusqlite::Error::SqlInputError { msg, .. } = &e {
+            return DbError::Other(msg.clone());
+        }
         DbError::Other(e.to_string())
     }
 }
@@ -57,7 +61,8 @@ impl From<tokio_postgres::Error> for DbError {
                 };
                 DbError::Unique(d.detail().map_or_else(by_name, str::to_string))
             }
-            c if c.starts_with("22") => DbError::Bad(d.message().to_string()),
+            // 21000: a subquery for one value gave two rows.
+            c if c.starts_with("22") || c == "21000" => DbError::Bad(d.message().to_string()),
             "23503" | "23001" => DbError::Link,
             "42501" => DbError::Denied,
             "57014" => DbError::Timeout,
@@ -234,6 +239,16 @@ impl Db {
                 Ok(tx)
             }
             Db::Postgres(p) => p.begin(who, "begin isolation level repeatable read read only").await,
+        }
+    }
+
+    /// A read with SQL a developer wrote inside: never as an administrator of Postgres, and on SQLite
+    /// without the tables of the server.
+    pub async fn read_written(&self, who: Who<'_>) -> Result<Tx> {
+        let who = if matches!(who, Who::Admin) { Who::Reader } else { who };
+        match self {
+            Db::Sqlite(_) => self.read(Who::Reader).await,
+            Db::Postgres(_) => self.read(who).await,
         }
     }
 
@@ -566,6 +581,17 @@ pub struct Answer {
     pub rows: Vec<Vec<Val>>,
 }
 
+/// While rows are read, SQLite's general error is about what is in them: bad JSON, an overflow, a bad frame.
+fn reading(e: rusqlite::Error) -> DbError {
+    match e {
+        // A table or a column that is gone is no fault of the data.
+        rusqlite::Error::SqliteFailure(c, Some(msg)) if c.extended_code.get() == 1 && !msg.starts_with("no such ") => {
+            DbError::Bad(msg)
+        }
+        e => e.into(),
+    }
+}
+
 fn lite_query(c: &mut rusqlite::Connection, sql: &str, params: &[Val], limit: usize) -> Result<Answer> {
     let until = Instant::now() + QUERY_LIMIT;
     c.progress_handler(10_000, Some(move || Instant::now() > until))?;
@@ -574,7 +600,7 @@ fn lite_query(c: &mut rusqlite::Connection, sql: &str, params: &[Val], limit: us
         let columns: Vec<String> = st.column_names().map(ToString::to_string).collect();
         let mut rows = st.query(rusqlite::params_from_iter(params))?;
         let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
+        while let Some(r) = rows.next().map_err(reading)? {
             if out.len() == limit {
                 break;
             }

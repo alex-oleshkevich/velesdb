@@ -136,12 +136,18 @@ screens.tables = async () => {
     const o = await get('/admin/overview');
     setCounts(o.tables);
     const rows = Object.entries(schema().tables);
+    const views = Object.entries(schema().views);
     const mark = (n) => !project.schema.tables[n] && tag('New', 'b');
+    const fresh = (n) => {
+        const live = project.schema.views[n];
+        if (!live) return tag('New', 'b');
+        return JSON.stringify(live) !== JSON.stringify(schema().views[n]) && tag('Changed', 'b');
+    };
     return {
         title: 'Tables',
-        acts: [can('developer') && btn('New table', { i: 'plus', k: 'p', do: 'new' })],
-        on: { new: newTable },
-        main: grid(
+        acts: [can('developer') && btn('New view', { i: 'eye', do: 'newView' }), can('developer') && btn('New table', { i: 'plus', k: 'p', do: 'new' })],
+        on: { new: newTable, newView: () => newView() },
+        main: html`${grid(
             [
                 { h: 'Name', m: 't', v: ([n]) => html`${n} ${mark(n)}` },
                 { h: 'Records', r: true, m: 'e', v: ([n]) => num(project.counts[n]) },
@@ -151,7 +157,150 @@ screens.tables = async () => {
             ],
             rows,
             { href: ([n]) => (project.schema.tables[n] ? `#data/${enc(n)}` : `#fields/${enc(n)}`) },
-        ),
+        )}${views.length > 0 && html`${sec('Views')}${grid(
+            [
+                { h: 'Name', m: 't', v: ([n]) => html`${n} ${fresh(n)}` },
+                { h: 'Fields', r: true, v: ([, v]) => Object.keys(v.fields || {}).length + 1 },
+                { h: 'Query', v: ([, v]) => mono(v.sql.replace(/\s+/g, ' ').trim()) },
+                { h: '', m: 's', v: ([, v]) => v.note },
+            ],
+            views,
+            { href: ([n]) => `#view/${enc(n)}` },
+        )}`}`,
+    };
+};
+/* views: read like a table, written by nobody */
+const VIEW_KINDS = ['text', 'markdown', 'email', 'url', 'uuid', 'int', 'float', 'decimal', 'bool', 'datetime', 'date', 'time', 'json'];
+const NAME = /^[a-z][a-z0-9_]{0,27}$/;
+/** A field a line: `name type`, and the digits after the point of a decimal. */
+const fieldLines = (fields = {}) => Object.entries(fields).map(([n, f]) => [n, f.type, f.scale].filter((x) => x !== undefined && x !== null).join(' ')).join('\n');
+const viewForm = (name, v = {}) => [
+    { name: 'name', label: 'Name', value: name, ph: 'totals' },
+    { name: 'sql', label: 'SQL', type: 'area', rows: 10, value: v.sql?.trim(), ph: 'select id, title from visits' },
+    { name: 'fields', label: 'Fields', type: 'area', rows: 6, value: v.lines ?? fieldLines(v.fields), ph: 'title text\nprice decimal 2' },
+    { name: 'note', label: 'Description', value: v.note },
+];
+function toView(v, old = {}) {
+    const bad = (k, m) => ({ message: '', fields: { [k]: m } });
+    if (!v.sql.trim()) throw bad('sql', 'is required');
+    const fields = {};
+    for (const line of v.fields.split('\n').map((x) => x.trim()).filter(Boolean)) {
+        const [n, type, scale, more] = line.split(/\s+/);
+        if (n === 'id') throw bad('fields', 'id is always there, leave it out');
+        if (!NAME.test(n) || more !== undefined) throw bad('fields', `write a name and a type: ${line}`);
+        if (!VIEW_KINDS.includes(type)) throw bad('fields', `${n} takes one of ${VIEW_KINDS.join(', ')}`);
+        if (Object.hasOwn(fields, n)) throw bad('fields', `${n} is written twice`);
+        if (scale !== undefined && (type !== 'decimal' || !/^\d$/.test(scale))) throw bad('fields', `only a decimal takes digits after the point, 0 to 9: ${line}`);
+        const note = old.fields?.[n]?.note;
+        fields[n] = { type, ...(scale !== undefined && { scale: Number(scale) }), ...(note && { note }) };
+    }
+    return { sql: v.sql.trim(), fields, ...(v.note.trim() && { note: v.note.trim() }) };
+}
+/** Puts the view into the change set once the database has tried it, so that its errors stand under their field. */
+async function saveView(old, v) {
+    const name = v.name.trim();
+    if (!NAME.test(name)) throw { message: '', fields: { name: 'is up to 28 small letters, digits and _' } };
+    const { views, tables } = schema();
+    if (name !== old && (views[name] || tables[name])) throw { message: '', fields: { name: 'already exists' } };
+    const next = toView(v, views[old]);
+    const put = (s) => {
+        if (old) delete s.views[old];
+        s.views[name] = next;
+    };
+    const draft = structuredClone(schema());
+    put(draft);
+    // Without a change set, the renames are those of the last one.
+    const renames = project.change ? { rename_table: project.renames.table, rename_field: project.renames.field } : {};
+    const tried = await post('/admin/schema/check', { schema: draft, ...renames });
+    const wrong = tried.error?.split(`view ${name}: `)[1];
+    if (wrong) throw { message: '', fields: { [wrong.startsWith('the query gives no column') ? 'fields' : 'sql']: wrong } };
+    const at = { [`views.${name}`]: 'name', [`views.${name}.sql`]: 'sql', ...Object.fromEntries(Object.keys(next.fields).map((f) => [`views.${name}.${f}`, 'fields'])) };
+    const fields = Object.fromEntries(tried.problems.filter((p) => at[p.at]).map((p) => [at[p.at], p.problem]));
+    if (Object.keys(fields).length) throw { message: '', fields };
+    await edit(put);
+    if (tried.error) toast(tried.error, true);
+    else if (!tried.problems.length) toast('Saved in the change set');
+    return name;
+}
+/** A column named like a field of one kind of value is of that kind; SQLite answers a decimal as whole units. */
+const likely = (name, values) => {
+    const found = new Set(Object.values(schema().tables).map((t) => t.fields[name]).filter(Boolean).map((f) => (f.type === 'link' ? 'uuid' : f.type === 'choice' ? 'text' : f.type === 'decimal' ? `decimal ${f.scale ?? 2}` : f.type)));
+    const [only] = found;
+    return found.size === 1 && VIEW_KINDS.includes(only.split(' ')[0]) ? only : looks(values);
+};
+const newView = (start = {}) => ask('New view', viewForm('', start), 'Create', (v) => saveView('', v)).then((name) => name && go(`view/${enc(name)}/query`));
+/** The type a column of an answer looks like. */
+const looks = (values) => {
+    const v = values.find((x) => x !== null && x !== undefined);
+    if (typeof v === 'boolean') return 'bool';
+    if (typeof v === 'number') return values.every((x) => x === null || Number.isInteger(x)) ? 'int' : 'float';
+    if (typeof v === 'object' && v) return 'json';
+    if (/^[0-9a-f]{8}-[0-9a-f-]{27}$/.test(v)) return 'uuid';
+    if (/^\d{4}-\d\d-\d\dT/.test(v)) return 'datetime';
+    return /^\d{4}-\d\d-\d\d$/.test(v) ? 'date' : 'text';
+};
+screens.view = async ([n, tab], q) => {
+    const def = schema().views[n];
+    if (!def) return { title: n, sec: 'data', back: 'tables', main: none('No such view') };
+    const base = `view/${enc(n)}`;
+    const live = project.schema.views[n];
+    const tabs = [['Records', base, tab !== 'query'], ['Query', `${base}/query`, tab === 'query']];
+    const head = { title: n, sec: 'data', at: base, tabs, back: 'tables' };
+    if (tab === 'query') {
+        if (!can('developer')) return { ...head, main: code(def.sql.trim(), 'sql') };
+        const on = {
+            save: async (v) => go(`view/${enc(await saveView(n, v))}/query`),
+            drop: () => sure(`Delete ${n}`, 'Delete', () => edit((s) => delete s.views[n])).then((ok) => ok && go('tables')),
+        };
+        return { ...head, on, main: editor(viewForm(n, def), 'Save', { extra: html`${btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>` }) };
+    }
+    if (!live) return { ...head, main: none('Records come after the change is applied') };
+    const fields = { id: { type: 'text' }, ...live.fields };
+    const headers = q.as ? { 'x-velesdb-as': q.as } : {};
+    const args = { filter: q.filter, search: q.search, sort: q.sort, after: q.after, before: q.before, limit: 50, count: 'about' };
+    const keep = { filter: q.filter, search: q.search, sort: q.sort, as: q.as, after: q.after, before: q.before };
+    let page = { data: [] };
+    let row;
+    let wrong = '';
+    try {
+        page = await api('GET', `/api/${enc(n)}${query(args)}`, undefined, headers);
+        if (q.row) row = await api('GET', `/api/${enc(n)}/${enc(q.row)}`, undefined, headers);
+    } catch (e) {
+        if (![400, 403, 404].includes(e.status)) throw e;
+        wrong = e.message;
+    }
+    const sorted = q.sort || 'id';
+    const top = Object.keys(live.fields || {})[0] || 'id';
+    // The id of a view may be any text, not only one of ours.
+    const value = (f, v, name) => (name === 'id' && !/^[0-9a-f-]{36}$/.test(v) ? v : cell(f, v, name));
+    const cols = Object.entries(fields).map(([name, f]) => ({
+        h: name, sort: f.type === 'json' ? '' : name, r: RIGHT.includes(f.type), sorted: sorted === name ? 'asc' : sorted === `-${name}` ? 'desc' : '', m: name === top ? 't' : name === 'id' ? '' : 's', v: (r) => value(f, r[name], name),
+    }));
+    const asName = q.as && (q.as === 'visitor' ? 'visitor' : await person(q.as));
+    return {
+        ...head,
+        detail: !!row,
+        back: row ? base + query(keep) : 'tables',
+        w: 380,
+        side: row && html`${sec(mono(row.id), ib('x', 'Close', { href: `#${base}${query(keep)}` }))}${kv(Object.entries(fields).map(([name, f]) => [name, value(f, row[name], name)]))}`,
+        on: {
+            filter: (v) => turnTo({ ...v, after: '', before: '', row: '' }),
+            sort: (el) => turnTo({ sort: sorted === el.dataset.v ? `-${el.dataset.v}` : el.dataset.v, after: '', before: '', row: '' }),
+            next: () => turnTo({ after: page.next, before: '', row: '' }),
+            prev: () => turnTo({ before: page.prev, after: '', row: '' }),
+            as: () =>
+                ask('See as', [{ name: 'as', label: me.personal ? 'Email of a person, or visitor' : 'Id of a person, or visitor', value: 'visitor' }], 'Show', async (v) => {
+                    if (v.as === '' || v.as === 'visitor' || !me.personal) return turnTo({ as: v.as, after: '', before: '', row: '' });
+                    const l = await get('/admin/people', { filter: `email == ${JSON.stringify(v.as.toLowerCase())}` });
+                    if (!l.data[0]) throw { message: '', fields: { as: 'is not known' } };
+                    turnTo({ as: l.data[0].id, after: '', before: '', row: '' });
+                }),
+            unas: () => turnTo({ as: '', after: '', before: '', row: '' }),
+        },
+        bar: html`<form data-form="filter" class="expr ${wrong ? 'wrong' : ''}">${icon('list-filter')}<input name="filter" aria-label="Filter" value="${q.filter}" placeholder='id != null' spellcheck="false"></form><form data-form="filter" class="in" style="width:170px;flex:none">${icon('search')}<input name="search" aria-label="Search" placeholder="Search" value="${q.search}"></form>${btn(q.as ? `As ${asName}` : 'As admin', { i: 'eye', k: q.as ? 'a' : '', do: q.as ? 'unas' : 'as' })}`,
+        note: wrong && html`<div class="note bad page">${icon('circle-alert')}<span>${wrong}</span></div>`,
+        main: grid(cols, page.data, { cells: true, id: (r) => r.id, at: q.row, href: (r) => `#${base}${query({ ...keep, row: r.id })}`, none: wrong ? html`` : none(q.filter || q.search ? 'No records match' : q.as ? `${asName} sees no records` : 'No records') }),
+        foot: html`<span>${page.count_exact === false ? 'over ' : ''}${many(page.count, 'record')}</span><span class="sp"></span>${page.prev && btn('Previous', { do: 'prev' })}${page.next && btn('Next', { do: 'next' })}`,
     };
 };
 /* diagram */
@@ -1086,8 +1235,13 @@ screens.sql = async () => {
           : r && html`${sec('Result', html`<span class="tabs"><button type="button" class="${sql.chart ? '' : 'on'}" data-do="table">Table</button><button type="button" class="${sql.chart ? 'on' : ''}" data-do="chart">Chart</button></span>`)}${sql.chart ? plot(r) : sheet(r)}`;
     return {
         title: 'SQL', w: 280,
-        acts: [btn('Plan', { i: 'gauge', do: 'plan' }), can('owner') && btn('Run and change data', { i: 'pencil', do: 'write' }), btn('Run', { i: 'play', k: 'p', do: 'run' })],
+        acts: [btn('Plan', { i: 'gauge', do: 'plan' }), can('developer') && btn('Save as view', { i: 'eye', do: 'asView' }), can('owner') && btn('Run and change data', { i: 'pencil', do: 'write' }), btn('Run', { i: 'play', k: 'p', do: 'run' })],
         on: {
+            asView: () => {
+                const columns = sql.result?.columns || [];
+                const lines = columns.map((c, k) => [c, likely(c, sql.result.rows.map((x) => x[k]))]).filter(([c]) => c !== 'id').map((x) => x.join(' ')).join('\n');
+                newView({ sql: sql.text.trim().replace(/;$/, ''), lines });
+            },
             run: () => runSql({}),
             plan: () => runSql({ plan: true }),
             write: () => ask('Run and change data', [code(sql.text, 'sql')], 'Run', () => runSql({ write: true }), { danger: true }),

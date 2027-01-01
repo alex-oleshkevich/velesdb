@@ -445,6 +445,18 @@ fn json_schema(f: &Field) -> Value {
     v
 }
 
+fn list_query() -> Vec<Value> {
+    ["filter", "search", "sort", "select", "after", "before", "count"]
+        .iter()
+        .map(|p| json!({ "name": p, "in": "query", "schema": { "type": "string" } }))
+        .chain(
+            ["limit", "page", "offset"]
+                .iter()
+                .map(|p| json!({ "name": p, "in": "query", "schema": { "type": "integer" } })),
+        )
+        .collect()
+}
+
 pub fn openapi(s: &Schema, name: &str, url: &str) -> Value {
     let mut schemas = json!({
         "Point": { "type": "object", "required": ["type", "coordinates"], "properties": {
@@ -469,15 +481,7 @@ pub fn openapi(s: &Schema, name: &str, url: &str) -> Value {
             json!({ "type": "object", "required": need, "properties": props(&own), "additionalProperties": false });
         schemas[format!("{c}Update")] =
             json!({ "type": "object", "properties": props(&own), "additionalProperties": false });
-        let query: Vec<Value> = ["filter", "search", "sort", "select", "after", "before", "count"]
-            .iter()
-            .map(|p| json!({ "name": p, "in": "query", "schema": { "type": "string" } }))
-            .chain(
-                ["limit", "page", "offset"]
-                    .iter()
-                    .map(|p| json!({ "name": p, "in": "query", "schema": { "type": "integer" } })),
-            )
-            .collect();
+        let query = list_query();
         let row = |code: &str| {
             let mut r = body(&c);
             r["description"] = "The row".into();
@@ -497,6 +501,28 @@ pub fn openapi(s: &Schema, name: &str, url: &str) -> Value {
             "patch": { "operationId": format!("update_{n}"), "tags": [n], "requestBody": body(&format!("{c}Update")), "responses": row("200") },
             "put": { "operationId": format!("upsert_{n}"), "tags": [n], "requestBody": body(&format!("{c}Create")), "responses": row("200") },
             "delete": { "operationId": format!("delete_{n}"), "tags": [n], "responses": { "204": { "description": "Deleted" }, "default": err } },
+        });
+    }
+    // A view is only read.
+    for (n, t) in &s.views {
+        let c = class(n);
+        let all: Vec<(String, Field)> = seen(t).collect();
+        // A rule of a table can leave any field of a view empty.
+        let props: serde_json::Map<_, _> =
+            all.iter().map(|(f, d)| (f.clone(), json_schema(&Field { required: f == "id", ..d.clone() }))).collect();
+        schemas[&c] =
+            json!({ "type": "object", "required": all.iter().map(|f| &f.0).collect::<Vec<_>>(), "properties": props });
+        let row = json!({ "$ref": format!("#/components/schemas/{c}") });
+        paths[format!("/api/{n}")] = json!({
+            "get": { "operationId": format!("list_{n}"), "tags": [n], "parameters": list_query(), "responses": { "200": { "description": "Rows",
+                "content": { "application/json": { "schema": { "type": "object", "properties": {
+                    "data": { "type": "array", "items": row },
+                    "next": { "type": ["string", "null"] }, "prev": { "type": ["string", "null"] }, "count": { "type": "integer" } } } } } }, "default": err } },
+        });
+        paths[format!("/api/{n}/{{id}}")] = json!({
+            "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+            "get": { "operationId": format!("get_{n}"), "tags": [n], "responses": { "200": { "description": "The row",
+                "content": { "application/json": { "schema": row } } }, "default": err } },
         });
     }
     json!({

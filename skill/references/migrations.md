@@ -4,6 +4,8 @@
 
 `role`, `drop_role`, `channel`, `drop_channel`, `rename_table`, `rename_field`, `add_table`, `add_field`, `raw`, `change_field`, `drop_field`, `drop_table`, `indexes`, `options`, `rules`, `describe`.
 
+A view is added or changed by `[[set_view]]` with `name` and the whole `view`, and removed by `[[drop_view]]` with `name`. Every view is tried at the end of a migration: one that names a table or a column that is gone stops it.
+
 A new required field without a default needs `raw` to fill old rows:
 
 ```toml
