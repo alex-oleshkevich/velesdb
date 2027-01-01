@@ -47,9 +47,10 @@ fn rounded(json: &str) -> bool {
             number.push(c);
             continue;
         }
-        let digits = number.replace('.', "");
-        let long = digits.trim_matches('0').len() > 17;
-        if long && number.parse::<u64>().is_err() {
+        let digits = |n: &str| n.replace('.', "").trim_matches('0').to_string();
+        // A whole number is kept as it is, another one as the float next to it.
+        let lost = number.parse::<f64>().is_ok_and(|x| digits(&x.to_string()) != digits(&number));
+        if lost && number.parse::<u64>().is_err() {
             return true;
         }
         number.clear();
@@ -61,7 +62,13 @@ fn rounded(json: &str) -> bool {
     false
 }
 
-const ROUNDED: &str = "a number of JSON with more than 17 digits is rounded";
+const ROUNDED: &str = "a number of JSON with more digits than a float holds is rounded";
+
+/// Whether a time has more than the three digits of a second that a time here keeps.
+fn finer(v: &Value) -> bool {
+    let part = v.as_str().and_then(|s| s.split_once('.')).map_or("", |x| x.1);
+    part.chars().take_while(char::is_ascii_digit).skip(3).any(|c| c != '0')
+}
 
 fn sqlite(path: &str, made: &Made) -> Result<Source> {
     use rusqlite::{Connection, OpenFlags, types::ValueRef};
@@ -275,6 +282,7 @@ fn people(source: &mut Source, made: &Made, notes: &mut Vec<String>) -> Vec<Inco
     // whoever may read it must not find there what was only in `auth.users`.
     let public = old.is_some();
     let mut without = 0;
+    let mut differs = false;
     let mut out = Vec::new();
     let mut take = |mut row: Row, id: Option<String>, account: Option<Row>| {
         let mut password = None;
@@ -285,8 +293,16 @@ fn people(source: &mut Source, made: &Made, notes: &mut Vec<String>) -> Vec<Inco
                 without += 1;
                 return;
             };
-            row.insert(column("email"), email.into());
             let verified = !a.get("email_confirmed_at").unwrap_or(&Value::Null).is_null();
+            let had = |field: &str| row.get(&column(field)).filter(|v| !v.is_null());
+            let other_address =
+                had("email").and_then(Value::as_str).is_some_and(|e| !e.trim().eq_ignore_ascii_case(email));
+            let other_proof =
+                had("verified").is_some_and(|v| v != &Value::Bool(verified) && v != &json!(i32::from(verified)));
+            if public && (other_address || other_proof) {
+                differs = true;
+            }
+            row.insert(column("email"), email.into());
             row.insert(column("verified"), verified.into());
             let name = column("name");
             if !public
@@ -323,6 +339,10 @@ fn people(source: &mut Source, made: &Made, notes: &mut Vec<String>) -> Vec<Inco
     }
     for (id, account) in accounts {
         take(Row::new(), Some(id), Some(account));
+    }
+    if differs {
+        let what = "users.email and users.verified are those of auth.users";
+        notes.push(format!("{what}: what public.users said of some people differs and is not kept"));
     }
     if without > 0 {
         notes.push(format!("{without} accounts without an email, or deleted there, are not copied"));
@@ -383,6 +403,8 @@ pub async fn copy(app: &App, from: &str, skip_bad: bool) -> Result<Copied> {
         "none of the tables is here yet: start the server once, it applies the migrations"
     );
     notes.extend(std::mem::take(&mut source.lost));
+    // Supabase with people in a table of its own beside `auth.users`.
+    let two_tables = !source.accounts.is_empty() && made.tables.values().any(|m| m.to == USERS);
     let persons = people(&mut source, &made, &mut out.notes);
     // The ids the people of the other database get here.
     let theirs: BTreeSet<String> = persons.iter().filter_map(|p| Some(new_id(USERS, p.id.as_deref()?))).collect();
@@ -457,6 +479,9 @@ pub async fn copy(app: &App, from: &str, skip_bad: bool) -> Result<Copied> {
                 }
                 if SYSTEM_FIELDS.contains(&name.as_str()) {
                     let f = system_field(name).expect("a system field");
+                    if finer(v) {
+                        notes.insert(format!("{table}.{name}: times are kept to the millisecond"));
+                    }
                     after.extend(fit(&f, v, source.as_text).map(|v| (name.clone(), v)));
                     continue;
                 }
@@ -469,6 +494,9 @@ pub async fn copy(app: &App, from: &str, skip_bad: bool) -> Result<Copied> {
                     notes.insert(format!("there is no field {table}.{name} here, it is not copied"));
                     continue;
                 };
+                if matches!(f.kind, Kind::Datetime | Kind::Time) && finer(v) {
+                    notes.insert(format!("{table}.{name}: times are kept to the millisecond"));
+                }
                 let Some(mut v) = fit(f, v, source.as_text) else {
                     // Nothing there stays nothing here: a default or the time of the copy would say something new,
                     // and a rule might open on it.
@@ -512,6 +540,12 @@ pub async fn copy(app: &App, from: &str, skip_bad: bool) -> Result<Copied> {
                     }
                     v = target.into();
                 }
+                // The id of a person in a column that is no link follows their account too.
+                if f.kind == Kind::Uuid
+                    && let Some(mine) = v.as_str().and_then(|s| known.get(s))
+                {
+                    v = mine.clone().into();
+                }
                 body.insert(name.clone(), v);
             }
             if table == USERS
@@ -524,7 +558,12 @@ pub async fn copy(app: &App, from: &str, skip_bad: bool) -> Result<Copied> {
                     // anybody may sign up with an address of another.
                     let shown = body.get("verified").and_then(Value::as_bool) == Some(true);
                     let why = if theirs.contains(&mine) || !claimed.insert(mine.clone()) {
-                        "two people there have this address"
+                        if two_tables && theirs.contains(&mine) {
+                            "two people there have this address: if public.users has a key of its own instead of the \
+                             id of auth.users, rename that table before the move"
+                        } else {
+                            "two people there have this address"
+                        }
                     } else if !proven {
                         "an account here has this address and has not confirmed it: delete it, or confirm it"
                     } else if !shown {

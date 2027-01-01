@@ -21,6 +21,8 @@ struct Column {
     default: Option<String>,
     /// The database computes or numbers it.
     made: bool,
+    /// Nobody may write it there: computed, or numbered `always`.
+    sealed: bool,
     /// The field it becomes, when that is not its own name.
     here: Option<&'static str>,
     /// PocketBase shows it to nobody.
@@ -56,6 +58,8 @@ struct Source {
     granted: Vec<(Action, &'static str)>,
     /// A trigger runs on these and may refuse or change what is written.
     triggered: Vec<Action>,
+    /// A person is shown their whole row there, as PocketBase does.
+    own_record: bool,
 }
 
 /// What was read of another database.
@@ -157,6 +161,7 @@ fn sqlite(path: &str, notes: &mut Vec<String>, review: &mut Vec<String>) -> Resu
                 required: r.get(2)?,
                 default: r.get(3)?,
                 made: r.get::<_, i64>(5)? > 1,
+                sealed: r.get::<_, i64>(5)? > 1,
                 ..Column::default()
             };
             match r.get::<_, i64>(4)? {
@@ -249,6 +254,7 @@ fn pocketbase(
     let names: BTreeMap<&str, &str> = all.iter().map(|x| (x.0.as_str(), x.1.as_str())).collect();
     for (_, name, kind, fields, rules) in &all {
         let Some(t) = out.iter_mut().find(|t| t.name == *name) else { continue };
+        t.own_record = true;
         if name.starts_with('_') {
             continue;
         }
@@ -395,9 +401,13 @@ async fn postgres(url: &str, notes: &mut Vec<String>) -> Result<Vec<Source>> {
     // A domain is read as the type under it.
     let sql = "select c.relname::text, a.attname::text,
           format_type(coalesce(e.oid, b.oid), case when t.typtype = 'd' then t.typtypmod else a.atttypmod end),
-          e.oid is not null, a.attnotnull or t.typnotnull,
+          e.oid is not null,
+          -- A domain over a domain keeps the `not null` of the inner one.
+          a.attnotnull or exists (with recursive d(typ) as (select a.atttypid
+              union all select p.typbasetype from d join pg_type p on p.oid = d.typ where p.typtype = 'd')
+            select 1 from d join pg_type p on p.oid = d.typ where p.typnotnull),
           coalesce(pg_get_expr(d.adbin, d.adrelid), t.typdefault),
-          a.attgenerated <> '' or a.attidentity <> '',
+          a.attgenerated <> '' or a.attidentity <> '', a.attgenerated <> '' or a.attidentity = 'a',
           array(select l.enumlabel::text from pg_enum l where l.enumtypid = coalesce(e.oid, b.oid) order by l.enumsortorder)
         from pg_attribute a
         join pg_class c on c.oid = a.attrelid
@@ -416,7 +426,8 @@ async fn postgres(url: &str, notes: &mut Vec<String>) -> Result<Vec<Source>> {
             required: r.get(4),
             default: r.get(5),
             made: r.get(6),
-            choices: r.get(7),
+            sealed: r.get(7),
+            choices: r.get(8),
             here: None,
             hidden: false,
             many: None,
@@ -822,6 +833,9 @@ fn build(
                 if !system {
                     notes.extend(lost_on_users(c, &at, &n, &table.fields[&n]));
                 }
+                if n == "name" {
+                    table.fields[&n].hidden = c.hidden;
+                }
                 fields.insert(&c.name, n);
                 continue;
             }
@@ -847,7 +861,10 @@ fn build(
                 None => true,
             };
             match &c.default {
-                _ if c.made => notes.push(format!("{at}: the database computes it, here the caller does")),
+                _ if c.sealed => notes.push(format!(
+                    "{at}: the database computes it, here nobody writes it: it is empty in new rows and stays as it was"
+                )),
+                _ if c.made => notes.push(format!("{at}: the database numbers it, here the caller does")),
                 Some(d) if !filled => {
                     notes.push(format!("{at}: the default {d} is not read, here the caller fills it"));
                 }
@@ -889,6 +906,7 @@ fn build(
                 required,
                 unique: f.unique,
                 hidden: f.hidden,
+                write: f.write.clone(),
                 to: Some(to.into()),
                 on_delete: link.on_delete,
                 ..Field::of(Kind::Link)
@@ -1024,6 +1042,39 @@ fn kept(c: &Column, kind: Kind, field: &str, users: bool) -> Option<crate::polic
     Some(crate::policy::Column { field: field.into(), kind: base.into(), holds, empty })
 }
 
+/// Sign-up writes `users`, and a person reads their own row whatever the rules of the table say. So what came from
+/// another database is not set at sign-up, and its person reads it only where they could there.
+fn close_what_came_into_users(t: &Source, m: &Mapped, table: &mut Table, notes: &mut Vec<String>) {
+    let read = if t.own_record || !t.secured && t.granted.iter().any(|g| g.0 == Action::Read) {
+        None
+    } else {
+        match table.rules.read.as_deref().filter(|_| t.secured) {
+            Some("true") => None,
+            rule => Some(rule.unwrap_or("false").to_string()),
+        }
+    };
+    let own = ["email", "verified", "role"];
+    let mut closed = Vec::new();
+    for name in m.fields.values().filter(|n| !SYSTEM_FIELDS.contains(&n.as_str()) && !own.contains(&n.as_str())) {
+        let Some(f) = table.fields.get_mut(name) else { continue };
+        if !f.made_here() && f.write.is_none() {
+            f.write = Some("record.id == auth.id".into());
+        }
+        if f.read.is_none() {
+            f.read.clone_from(&read);
+        }
+        closed.push(name.as_str());
+    }
+    if !closed.is_empty() {
+        let seen = match read.as_deref() {
+            None => "",
+            Some("false") => ", and no person reads them",
+            Some(_) => ", and they are read as the policies let them be",
+        };
+        notes.push(format!("nobody sets users.{} at sign-up{seen}: see their rules", closed.join(", users.")));
+    }
+}
+
 fn rule_of(rules: &mut Rules, a: Action) -> &mut Option<String> {
     match a {
         Action::Read => &mut rules.read,
@@ -1101,6 +1152,15 @@ fn rules_of(
                     waiting += 1;
                 }
             }
+        }
+        let table = schema.tables.get_mut(&m.to).expect("built above");
+        for name in t.columns.iter().filter(|c| c.sealed).filter_map(|c| m.fields.get(&c.name)) {
+            if let Some(f) = table.fields.get_mut(name).filter(|f| !f.made_here()) {
+                f.write = Some("false".into());
+            }
+        }
+        if m.to == USERS {
+            close_what_came_into_users(t, m, table, notes);
         }
         for (k, why) in left {
             let p = &t.policies[k];
