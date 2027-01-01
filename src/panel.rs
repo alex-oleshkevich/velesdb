@@ -1351,6 +1351,8 @@ fn compose(i: &Instance, domain: &str, image: &str, settings: &str, n: &New) -> 
     let mut same = String::from("    init: true\n");
     if docker {
         same += "    restart: unless-stopped\n    security_opt: [\"no-new-privileges:true\"]\n    logging: { driver: local }\n";
+        // Threads count too, and Tokio alone may start 512. Uncloud has no such limit.
+        same += "    pids_limit: 1024\n";
     }
     if !n.machine.is_empty() {
         same += &format!("    x-machines: [{}]\n", quoted(&n.machine));
@@ -1674,12 +1676,13 @@ mod tests {
         ] {
             assert!(cloud.contains(part), "{part}\n{cloud}");
         }
-        for part in ["\n    ports:", "security_opt", "restart", "extra_hosts"] {
+        for part in ["\n    ports:", "security_opt", "restart", "extra_hosts", "pids_limit"] {
             assert!(!cloud.contains(part), "{part}\n{cloud}");
         }
         let near = compose(&instance(Some(18_100), "SQLite"), "", "velesdb:1", "{}", &New::default());
         assert!(near.contains("ports: [\"127.0.0.1:18100:8090\"]"), "{near}");
         assert!(!near.contains("postgres") && !near.contains("x-ports"), "{near}");
+        assert!(near.contains("\n    pids_limit: 1024\n"), "{near}");
     }
 
     #[test]
