@@ -37,7 +37,7 @@ functions/            скрипты и компоненты (этап 3)
 | `mcp`, `mcp add <клиент>`, `skill add, update` | для агентов | 1 |
 | `secret set, list, remove`, `config pull, push` | секреты, настройки файлом | 2 |
 | `instance create, list, open, stop, update` | инстансы панели | 2 |
-| `panel join, leave, restore`, `host join` | связь с панелью | 2 |
+| `panel join, leave`, `host join`, `velesdb-panel restore` | связь с панелью | 2 |
 | `functions new, build, push, run, logs` | функции | 3 |
 | `user import, export` | люди | 3 |
 

@@ -1770,6 +1770,7 @@ async fn a_panel_copy_keeps_the_compose_files(database: Option<&str>) {
     std::fs::write(file(&made, "shop"), &text).unwrap();
     std::fs::remove_file(file(&made, "gone")).unwrap();
 
+    p.app.put_state("postgres_vectors", "off").await.unwrap();
     let (store, key) = (p.app.backups.as_ref(), backup::key(&p.app));
     let name = backup::create(&p.app, store).await.unwrap();
     for (part, _) in store.list("").await.unwrap() {
@@ -1789,6 +1790,9 @@ async fn a_panel_copy_keeps_the_compose_files(database: Option<&str>) {
     };
     let empty = tempfile::tempdir().unwrap();
     restored(empty.path()).await;
+    let c = rusqlite::Connection::open(empty.path().join("velesdb.db")).unwrap();
+    let kept = "select value from _state where key = 'postgres_vectors'";
+    assert_eq!(c.query_row(kept, [], |r| r.get::<_, String>(0)).unwrap(), "off");
     assert_eq!(std::fs::read_to_string(file(empty.path(), "shop")).unwrap(), text);
     let mode = std::fs::metadata(file(empty.path(), "shop")).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
