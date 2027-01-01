@@ -1,7 +1,8 @@
 //! Row level policies of Supabase as rules. Only what means the same here is translated, the rest waits for a person.
-//! A rule may open less than the policies did, never more. So it only asks whether values the copy keeps are equal:
-//! with `and` and `or` alone, a value that came out different can close a row and cannot open one. No `<>`, no order,
-//! no `not` of anything but a yes or no.
+//! A rule may open less than the policies did, never more. So it only asks whether values are equal, and whether one
+//! is there: with `and` and `or` alone, a value that came out different, or was left empty here, can close a row and
+//! cannot open one. No `<>`, no order, no `not` of anything but a yes or no, and "is empty" only where nothing there
+//! fills the column.
 
 use crate::schema::{Action, Rules};
 
@@ -117,8 +118,8 @@ pub struct Column {
     /// The type it had, without what is in brackets.
     pub kind: String,
     pub holds: Holds,
-    /// A copy leaves a link empty when its row does not come over, so its emptiness says nothing.
-    pub link: bool,
+    /// Empty here means what it meant there: nothing there fills the column or requires it, and no copy empties it.
+    pub empty: bool,
 }
 
 /// The columns a rule may ask about, by their old names.
@@ -380,7 +381,7 @@ impl Parser<'_> {
             }
             let path = match a {
                 Value::Uid => "auth.id".into(),
-                Value::Field(p, c) if !c.link => p,
+                Value::Field(p, c) if not || c.empty => p,
                 _ => return None,
             };
             let op = if not { "!=" } else { "==" };
@@ -571,18 +572,18 @@ mod tests {
     use super::*;
 
     fn column(c: &str) -> Option<Column> {
-        let (field, kind, holds, link) = match c {
+        let (field, kind, holds, empty) = match c {
             "id" => ("id", "uuid", Holds::Id, false),
-            "owner" | "Owner" => ("owner", "uuid", Holds::Id, true),
+            "owner" | "Owner" => ("owner", "uuid", Holds::Id, false),
             "state" => ("state", "text", Holds::Text, false),
-            "mood" => ("mood", "mood", Holds::Text, false),
-            "shown" => ("shown", "boolean", Holds::Bool, false),
-            "rank" => ("rank", "integer", Holds::Number, false),
-            "score" => ("score", "double precision", Holds::Number, false),
-            "meta" => ("meta", "point", Holds::Other, false),
+            "mood" => ("mood", "mood", Holds::Text, true),
+            "shown" => ("shown", "boolean", Holds::Bool, true),
+            "rank" => ("rank", "integer", Holds::Number, true),
+            "score" => ("score", "double precision", Holds::Number, true),
+            "meta" => ("meta", "point", Holds::Other, true),
             _ => return None,
         };
-        Some(Column { field: field.into(), kind: kind.into(), holds, link })
+        Some(Column { field: field.into(), kind: kind.into(), holds, empty })
     }
 
     fn one(e: &str) -> Option<String> {
@@ -599,6 +600,7 @@ mod tests {
             ("(auth.role() = 'authenticated'::text)", "auth.id != null"),
             ("(( SELECT auth.role() AS role) = 'anon'::text)", "auth.id == null"),
             ("(auth.uid() IS NOT NULL)", "auth.id != null"),
+            ("(owner IS NOT NULL)", "record.owner != null"),
             ("((state)::text = 'open'::text)", "record.state == \"open\""),
             ("(mood = 'calm'::public.mood)", "record.mood == \"calm\""),
             ("(state = ANY (ARRAY['open'::text, 'done'::text]))", "record.state in [\"open\", \"done\"]"),

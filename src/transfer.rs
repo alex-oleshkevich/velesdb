@@ -32,9 +32,36 @@ struct Source {
     /// `auth.users` of Supabase.
     accounts: Vec<Row>,
     second_factors: i64,
-    /// Columns that held bytes where a text belongs.
-    bytes: BTreeSet<String>,
+    /// What of the values does not come over as it was.
+    lost: BTreeSet<String>,
+    /// SQLite keeps JSON as text, and PocketBase an empty text where there is no value.
+    as_text: bool,
 }
+
+/// Whether a number of this JSON has more digits than a number here keeps.
+fn rounded(json: &str) -> bool {
+    let (mut inside, mut escaped) = (false, false);
+    let mut number = String::new();
+    for c in json.chars().chain([' ']) {
+        if !inside && (c.is_ascii_digit() || c == '.') {
+            number.push(c);
+            continue;
+        }
+        let digits = number.replace('.', "");
+        let long = digits.trim_matches('0').len() > 17;
+        if long && number.parse::<u64>().is_err() {
+            return true;
+        }
+        number.clear();
+        if c == '"' && !escaped {
+            inside = !inside;
+        }
+        escaped = inside && c == '\\' && !escaped;
+    }
+    false
+}
+
+const ROUNDED: &str = "a number of JSON with more than 17 digits is rounded";
 
 fn sqlite(path: &str, made: &Made) -> Result<Source> {
     use rusqlite::{Connection, OpenFlags, types::ValueRef};
@@ -42,8 +69,12 @@ fn sqlite(path: &str, made: &Made) -> Result<Source> {
     let c = Connection::open_with_flags(path, flags).with_context(|| format!("cannot open {path}"))?;
     // One moment of the whole database.
     c.execute_batch("begin")?;
-    let mut out = Source::default();
-    for table in made.tables.keys() {
+    let mut out = Source { as_text: true, ..Source::default() };
+    for (table, mapped) in &made.tables {
+        let json = |column: &str| {
+            let field = mapped.fields.get(column).and_then(|f| made.schema.tables[&mapped.to].fields.get(f));
+            field.is_some_and(|f| f.kind == Kind::Json)
+        };
         let mut s = c.prepare(&format!("select * from {}", ident(table)))?;
         let names: Vec<String> = s.column_names().map(String::from).collect();
         let mut rows = s.query([])?;
@@ -54,14 +85,20 @@ fn sqlite(path: &str, made: &Made) -> Result<Source> {
                 let v = match r.get_ref(k)? {
                     ValueRef::Integer(n) => n.into(),
                     ValueRef::Real(x) => x.into(),
-                    ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned().into(),
+                    ValueRef::Text(t) => {
+                        let t = String::from_utf8_lossy(t).into_owned();
+                        if json(name) && rounded(&t) {
+                            out.lost.insert(format!("{table}.{name}: {ROUNDED}"));
+                        }
+                        t.into()
+                    }
                     ValueRef::Null => Value::Null,
                     // SQLite keeps a text as bytes when it was written so.
                     ValueRef::Blob(b) => match std::str::from_utf8(b) {
                         Ok(t) => t.into(),
                         Err(_) => {
-                            if made.tables[table].fields.contains_key(name) {
-                                out.bytes.insert(format!("{table}.{name}: bytes that are no text are not copied"));
+                            if mapped.fields.contains_key(name) {
+                                out.lost.insert(format!("{table}.{name}: bytes that are no text are not copied"));
                             }
                             Value::Null
                         }
@@ -85,9 +122,12 @@ async fn postgres(url: &str, made: &Made) -> Result<Source> {
     let tx = client.build_transaction().read_only(true).isolation_level(level).start().await?;
     // A login that row level security hides rows from gets an error, not a part of the rows.
     tx.batch_execute("set local row_security = off; set local search_path = public").await?;
-    let read = async |sql: &str| -> Result<Vec<Row>> {
+    // The rows, and whether one of them holds a number that is rounded here.
+    let read = async |sql: &str| -> Result<(Vec<Row>, bool)> {
         let rows = tx.query(sql, &[]).await?;
-        rows.iter().map(|r| Ok(serde_json::from_str(r.get(0))?)).collect()
+        let long = rows.iter().any(|r| rounded(r.get(0)));
+        let rows = rows.iter().map(|r| Ok(serde_json::from_str(r.get(0))?)).collect::<Result<_>>()?;
+        Ok((rows, long))
     };
     let mut out = Source::default();
     for table in made.tables.keys() {
@@ -105,13 +145,18 @@ async fn postgres(url: &str, made: &Made) -> Result<Source> {
             })
             .collect();
         let rows = read(&format!("select (to_jsonb(t){exact})::text from public.{} t", ident(table))).await;
-        out.rows.insert(table.clone(), rows.with_context(|| format!("cannot read the rows of {table}"))?);
+        let (rows, long) = rows.with_context(|| format!("cannot read the rows of {table}"))?;
+        if long {
+            out.lost.insert(format!("{table}: {ROUNDED}"));
+        }
+        out.rows.insert(table.clone(), rows);
     }
     let there = async |name: &str| -> Result<bool> {
         Ok(tx.query_one("select to_regclass($1::text) is not null", &[&name]).await?.get(0))
     };
     if there("auth.users").await? {
-        out.accounts = read("select to_jsonb(u)::text from auth.users u").await.context("cannot read auth.users")?;
+        let sql = "select to_jsonb(u)::text from auth.users u";
+        out.accounts = read(sql).await.context("cannot read auth.users")?.0;
     }
     if there("auth.mfa_factors").await? {
         let sql = "select count(distinct user_id) from auth.mfa_factors where status::text = 'verified'";
@@ -142,12 +187,14 @@ fn new_id(table: &str, old: &str) -> String {
 }
 
 /// A value of the other database as the field takes it. `None` when it says there is nothing.
-fn fit(f: &Field, v: &Value) -> Option<Value> {
+fn fit(f: &Field, v: &Value, as_text: bool) -> Option<Value> {
     let v = match (f.kind, v) {
         (_, Value::Null) => return None,
-        // PocketBase keeps an empty text where there is no value.
         (k, Value::String(s))
-            if s.is_empty() && !matches!(k, Kind::Text | Kind::Markdown) && !f.choices.iter().any(String::is_empty) =>
+            if as_text
+                && s.is_empty()
+                && !matches!(k, Kind::Text | Kind::Markdown)
+                && !f.choices.iter().any(String::is_empty) =>
         {
             return None;
         }
@@ -157,15 +204,24 @@ fn fit(f: &Field, v: &Value) -> Option<Value> {
         (Kind::Float, Value::String(s)) => {
             s.parse::<f64>().ok().filter(|x| x.is_finite()).map_or_else(|| v.clone(), Into::into)
         }
-        (Kind::Json | Kind::Choices | Kind::Vector, Value::String(s)) => {
+        // A JSON string of Postgres is a value already, read again it would be another one.
+        (Kind::Json | Kind::Choices, Value::String(s)) if as_text => {
             serde_json::from_str(s).unwrap_or_else(|_| v.clone())
         }
+        // `to_jsonb` gives a vector as text.
+        (Kind::Vector, Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| v.clone()),
         // A time without a zone is taken as UTC, not cut to its day.
         (Kind::Datetime, Value::String(s)) if s.len() > 10 => {
             let zoned = s.get(10..).is_none_or(|t| t.contains(['Z', '+', '-']));
             if zoned { v.clone() } else { format!("{s}Z").into() }
         }
-        (Kind::Date, Value::String(s)) if s.len() > 10 => s.get(..10).unwrap_or(s).into(),
+        // Only a time of day is cut off: a year before our era or a very long one stays, and is refused.
+        (Kind::Date, Value::String(s))
+            if s.get(10..)
+                .is_some_and(|t| t.starts_with(['T', ' ']) && t[1..].starts_with(|c: char| c.is_ascii_digit())) =>
+        {
+            s[..10].into()
+        }
         (Kind::Text | Kind::Markdown | Kind::Email | Kind::Url | Kind::Choice, Value::Number(n)) => {
             n.to_string().into()
         }
@@ -186,8 +242,14 @@ fn usable(hash: &str) -> bool {
     crate::crypto::is_bcrypt(hash) && cost.is_some_and(|c| c <= 12)
 }
 
-fn millis(v: Option<&Value>) -> Option<i64> {
-    v?.as_str()?.parse::<jiff::Timestamp>().ok().map(|t| t.as_millisecond())
+/// The year 9999.
+const FOR_GOOD: i64 = 253_370_764_800_000;
+
+/// Until when a ban holds. One that cannot be read, as `infinity`, is for good.
+fn banned(v: Option<&Value>) -> Option<i64> {
+    let v = v.filter(|v| !v.is_null() && *v != "-infinity")?;
+    let time = v.as_str().and_then(|s| s.parse::<jiff::Timestamp>().ok());
+    Some(time.map_or(FOR_GOOD, |t| t.as_millisecond()))
 }
 
 /// A row on its way, by the old names where it came from.
@@ -240,7 +302,7 @@ fn people(source: &mut Source, made: &Made, notes: &mut Vec<String>) -> Vec<Inco
                 }
             }
             password = a.get("encrypted_password").and_then(Value::as_str).map(str::to_string);
-            banned_until = millis(a.get("banned_until"));
+            banned_until = banned(a.get("banned_until"));
         } else if !supabase {
             password = ["password", "encrypted_password", "password_hash", "passwordHash"]
                 .iter()
@@ -320,7 +382,7 @@ pub async fn copy(app: &App, from: &str, skip_bad: bool) -> Result<Copied> {
         !tables.is_empty() || made.tables.is_empty(),
         "none of the tables is here yet: start the server once, it applies the migrations"
     );
-    notes.extend(std::mem::take(&mut source.bytes));
+    notes.extend(std::mem::take(&mut source.lost));
     let persons = people(&mut source, &made, &mut out.notes);
     // The ids the people of the other database get here.
     let theirs: BTreeSet<String> = persons.iter().filter_map(|p| Some(new_id(USERS, p.id.as_deref()?))).collect();
@@ -332,6 +394,8 @@ pub async fn copy(app: &App, from: &str, skip_bad: bool) -> Result<Copied> {
     // People who have an account here already, by the id they would have got.
     let mut known: BTreeMap<String, String> = BTreeMap::new();
     let mut claimed = BTreeSet::new();
+    // Ids of this run: keys that differ only in how a uuid is written become one.
+    let mut taken = BTreeSet::new();
     // Optional links wait until every row is in: rows may point at each other.
     let mut later: Vec<(String, String, String, String, String)> = Vec::new();
     let mut passwords = 0;
@@ -373,6 +437,10 @@ pub async fn copy(app: &App, from: &str, skip_bad: bool) -> Result<Copied> {
                 id = known.get(&id).cloned().unwrap_or(id);
             }
             let at = format!("{table} {}", old_id.as_deref().unwrap_or("without a key").replace('\0', ", "));
+            if !taken.insert((table.clone(), id.clone())) {
+                out.errors.push(format!("{at}: another row there has the same id here"));
+                continue;
+            }
             if scope.get_in(&mut tx, &table, &id, Some("id")).await?.is_some() {
                 out.there += 1;
                 continue;
@@ -389,7 +457,7 @@ pub async fn copy(app: &App, from: &str, skip_bad: bool) -> Result<Copied> {
                 }
                 if SYSTEM_FIELDS.contains(&name.as_str()) {
                     let f = system_field(name).expect("a system field");
-                    after.extend(fit(&f, v).map(|v| (name.clone(), v)));
+                    after.extend(fit(&f, v, source.as_text).map(|v| (name.clone(), v)));
                     continue;
                 }
                 // A role of the other database would be a right in the studio of this one.
@@ -401,12 +469,13 @@ pub async fn copy(app: &App, from: &str, skip_bad: bool) -> Result<Copied> {
                     notes.insert(format!("there is no field {table}.{name} here, it is not copied"));
                     continue;
                 };
-                let Some(mut v) = fit(f, v) else {
+                let Some(mut v) = fit(f, v, source.as_text) else {
                     // Nothing there stays nothing here: a default or the time of the copy would say something new,
                     // and a rule might open on it.
                     if f.auto.is_some() {
                         after.insert(name.clone(), Value::Null);
-                    } else if !f.required && f.kind != Kind::Link && f.computed.is_none() {
+                    // `null` of JSON in a column that requires a value is refused, a default would replace it.
+                    } else if (!f.required || f.kind == Kind::Json) && f.computed.is_none() && f.kind != Kind::Link {
                         body.insert(name.clone(), Value::Null);
                     }
                     continue;

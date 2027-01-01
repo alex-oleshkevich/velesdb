@@ -54,6 +54,8 @@ struct Source {
     policies: Vec<Policy>,
     /// Privileges of `anon` and `authenticated` on the whole table.
     granted: Vec<(Action, &'static str)>,
+    /// A trigger runs on these and may refuse or change what is written.
+    triggered: Vec<Action>,
 }
 
 /// What was read of another database.
@@ -548,6 +550,23 @@ async fn policies(
         };
         t.granted.push((action, if r.get::<_, &str>(2) == "anon" { "anon" } else { "authenticated" }));
     }
+    // A rewrite rule is a trigger by another name, and a partition runs its own for the table above it.
+    let sql = "with x(rel, action) as (
+          select coalesce(pg_partition_root(g.tgrelid)::oid, g.tgrelid), e.action from pg_trigger g
+          join (values (4, 'INSERT'), (8, 'DELETE'), (16, 'UPDATE')) e(bit, action) on g.tgtype::int & e.bit <> 0
+          where not g.tgisinternal and g.tgenabled in ('O', 'A')
+          union select w.ev_class, e.action from pg_rewrite w
+          join (values ('2', 'UPDATE'), ('3', 'INSERT'), ('4', 'DELETE')) e(kind, action) on w.ev_type::text = e.kind)
+        select c.relname::text, x.action from x join pg_class c on c.oid = x.rel
+        join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public'";
+    for r in tx.query(sql, &[]).await? {
+        let Some(t) = out.get_mut(r.get::<_, &str>(0)) else { continue };
+        t.triggered.push(match r.get::<_, &str>(1) {
+            "INSERT" => Action::Create,
+            "UPDATE" => Action::Update,
+            _ => Action::Delete,
+        });
+    }
     Ok(())
 }
 
@@ -982,12 +1001,15 @@ fn kept(c: &Column, kind: Kind, field: &str, users: bool) -> Option<crate::polic
     let filled = field != "id" && SYSTEM_FIELDS.contains(&field);
     let base = c.kind.split('(').next().unwrap_or("").trim();
     let link = kind == Kind::Link;
+    // Here nothing fills a column that has a default not kept, and `users` has a row for an account without one there.
+    let empty = !link && !users && !c.required && c.default.is_none();
     // An id that is not a uuid becomes a new one here. A null of JSON is not a null of SQL there, and here it is.
     // What the database computes, people write here.
     let changed = (link || field == "id") && base != "uuid" || ["json", "jsonb"].contains(&base);
     if replaced || filled || c.made || changed {
         return None;
     }
+    let digits = c.kind.split(['(', ',', ')']).nth(1).and_then(|n| n.parse::<u32>().ok()).unwrap_or(u32::MAX);
     let holds = match base {
         _ if c.array => Holds::Other,
         _ if !c.choices.is_empty() => Holds::Text,
@@ -995,10 +1017,20 @@ fn kept(c: &Column, kind: Kind, field: &str, users: bool) -> Option<crate::polic
         "text" | "character varying" => Holds::Text,
         "boolean" => Holds::Bool,
         "smallint" | "integer" | "bigint" | "double precision" => Holds::Number,
-        "numeric" if matches!(kind, Kind::Int | Kind::Decimal) => Holds::Number,
+        // Longer numbers are compared rounded here, and two that differ may meet.
+        "numeric" if matches!(kind, Kind::Int | Kind::Decimal) && digits <= 15 => Holds::Number,
         _ => Holds::Other,
     };
-    Some(crate::policy::Column { field: field.into(), kind: base.into(), holds, link })
+    Some(crate::policy::Column { field: field.into(), kind: base.into(), holds, empty })
+}
+
+fn rule_of(rules: &mut Rules, a: Action) -> &mut Option<String> {
+    match a {
+        Action::Read => &mut rules.read,
+        Action::Create => &mut rules.create,
+        Action::Update => &mut rules.update,
+        Action::Delete => &mut rules.delete,
+    }
 }
 
 /// Writes the policies that can be rules into the schema and keeps the others for a person.
@@ -1024,7 +1056,7 @@ fn rules_of(
             let has = |r: &str| t.granted.contains(&(a, if r == "anon" { "anon" } else { "authenticated" }));
             Who { anon: has("anon"), authenticated: has("authenticated") }
         };
-        let (rules, left) = match t.secured {
+        let (mut rules, left) = match t.secured {
             true => crate::policy::rules(&t.policies, granted, &column),
             // Policies do nothing while row level security is off.
             false => {
@@ -1032,6 +1064,14 @@ fn rules_of(
                 (Rules::default(), off.collect())
             }
         };
+        // A trigger is not kept, and what it refused or filled would pass here as written.
+        for a in &t.triggered {
+            if let Some(rule) = rule_of(&mut rules, *a).take() {
+                let why = "a trigger there has a say in it and is not kept, without it the rule would be";
+                review.push(format!("-- {}.{}: {why}: {rule}", m.to, a.name()));
+                waiting += 1;
+            }
+        }
         // Without row level security the table keeps what velesdb gives it: nothing, or one's own record for `users`.
         let table = schema.tables.get_mut(&m.to).expect("built above");
         // What the copy brings from `auth.users` was never for the readers of `public.users`, whoever writes their
@@ -1056,13 +1096,7 @@ fn rules_of(
                 _ => &[Action::Create, Action::Update],
             };
             for a in gone {
-                let rule = match a {
-                    Action::Read => &mut rules.read,
-                    Action::Create => &mut rules.create,
-                    Action::Update => &mut rules.update,
-                    Action::Delete => &mut rules.delete,
-                };
-                if let Some(rule) = rule.take() {
+                if let Some(rule) = rule_of(rules, *a).take() {
                     review.push(format!("-- {}.{}: {} is not a rule here: {rule}", m.to, a.name(), problem.problem));
                     waiting += 1;
                 }

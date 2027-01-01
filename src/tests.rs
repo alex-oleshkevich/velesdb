@@ -6415,3 +6415,124 @@ both!(a_supabase_project_moves_over, s, {
     assert_eq!(v["data"][0]["at"], "2024-05-05T11:22:33.000Z");
     assert_eq!(s.get("teams", &[], As::Token(t)).await.1["data"], Value::Null);
 });
+
+// Rows written here are not filled or checked by the database they came from, and values come over as they were.
+both!(a_supabase_project_keeps_closed_what_its_database_filled, s, {
+    let Ok(pg) = std::env::var("VELESDB_TEST_PG") else {
+        return eprintln!("skipped: VELESDB_TEST_PG is not set");
+    };
+    let from = fresh_database(&pg).await;
+    let (c, conn) = tokio_postgres::connect(&from, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let old = bcrypt::hash("old secret word", 4).unwrap();
+    for role in ["anon", "authenticated"] {
+        let sql = format!(
+            "do $$ begin create role {role}; exception when duplicate_object or unique_violation then null; end $$"
+        );
+        c.batch_execute(&sql).await.unwrap();
+    }
+    c.batch_execute(&format!(
+        r#"create schema auth;
+        create table auth.users (id uuid primary key, email text, encrypted_password text, email_confirmed_at timestamptz,
+            raw_user_meta_data jsonb, created_at timestamptz, updated_at timestamptz, banned_until timestamptz,
+            deleted_at timestamptz);
+        create function auth.uid() returns uuid language sql as 'select null::uuid';
+        insert into auth.users (id, email, encrypted_password, email_confirmed_at, created_at, banned_until)
+            values (gen_random_uuid(), 'bob@x.de', '{old}', now(), now(), 'infinity');
+
+        create table notes (id int primary key, user_id uuid default auth.uid(), embargo timestamptz default now(),
+            title text not null default '', deleted text);
+        create policy "a own or shared" on notes for select using (user_id is null or user_id = auth.uid());
+        create policy "b held back" on notes for select using (embargo is null);
+        create policy "c untitled" on notes for select using (title is null);
+        create policy "d not deleted" on notes for select using (deleted is null);
+
+        create function same() returns trigger language plpgsql as 'begin return new; end';
+        create table posts (id int primary key, status text);
+        create trigger filled before insert on posts for each row execute function same();
+        create trigger guarded before update on posts for each row execute function same();
+        create table logs (id int primary key, status text);
+        create trigger off before insert on logs for each row execute function same();
+        alter table logs disable trigger off;
+        create rule stays as on delete to logs do instead nothing;
+        create table events (id int primary key, status text) partition by range (id);
+        create table events_1 partition of events for values from (0) to (10);
+        create trigger filled before insert on events_1 for each row execute function same();
+
+        create table sums (id int primary key, a numeric(18,0), b numeric(18,2), c numeric(12,2), d numeric(12,0));
+        create policy "long" on sums for select using (a = b);
+        create policy "short" on sums for select using (c = d);
+
+        create table settings (id int primary key, value jsonb, must jsonb not null default '{{}}', big bigint);
+        insert into settings (id, value) values (1, '"1.10"'), (2, '"12345"'), (3, '"true"'), (4, '"[1,2]"'),
+            (5, '"null"'), (6, '""'), (7, '{{"a":[1,"2"]}}');
+        insert into settings (id, value, big) values (8, '{{"n":0.1234567890123456789,"s":"123456789012345678901"}}',
+            9223372036854775807);"#
+    ))
+    .await
+    .unwrap();
+    for table in ["notes", "posts", "logs", "events", "sums"] {
+        let sql = format!(
+            "alter table {table} enable row level security;
+            grant select, insert, update, delete on {table} to authenticated;"
+        );
+        c.batch_execute(&sql).await.unwrap();
+    }
+    for table in ["posts", "logs", "events"] {
+        let sql = format!(
+            "create policy approved on {table} for select using (status = 'approved');
+            create policy add on {table} for insert with check (true);
+            create policy change on {table} for update using (true);
+            create policy drop on {table} for delete using (true);"
+        );
+        c.batch_execute(&sql).await.unwrap();
+    }
+
+    let made = move_to(&s, &from).await;
+    let t = &made.schema.tables;
+    // Only a column nothing there fills or requires may be asked whether it is empty.
+    assert_eq!(t["notes"].rules.read.as_deref(), Some("auth.id != null && record.deleted == null"));
+    let may = |n: &str| {
+        let r = &t[n].rules;
+        (r.read.is_some(), r.create.is_some(), r.update.is_some(), r.delete.is_some())
+    };
+    assert_eq!(may("posts"), (true, false, false, true));
+    assert_eq!(may("logs"), (true, true, true, false));
+    assert_eq!(may("events"), (true, false, true, true));
+    assert!(made.review.contains("posts.create: a trigger there has a say in it"), "{}", made.review);
+    assert_eq!(t["sums"].rules.read.as_deref(), Some("auth.id != null && record.c == record.d"));
+
+    let done = crate::transfer::copy(&s.app, &from, false).await.unwrap();
+    says(&done.notes, &["settings", "rounded"]);
+    let (_, v) = s.get("settings", &[("sort", "big")], As::Admin).await;
+    let mut rows = v["data"].as_array().unwrap().clone();
+    let big = rows.iter().find(|r| !r["big"].is_null()).unwrap();
+    assert_eq!((&big["big"], &big["value"]["s"]), (&json!(9223372036854775807i64), &json!("123456789012345678901")));
+    rows.retain(|r| r["big"].is_null());
+    let mut values: Vec<String> = rows.iter().map(|r| r["value"].to_string()).collect();
+    values.sort();
+    let kept = [r#""""#, r#""1.10""#, r#""12345""#, r#""[1,2]""#, r#""null""#, r#""true""#, r#"{"a":[1,"2"]}"#];
+    assert_eq!(values, kept);
+    assert_ne!(with_password(&s, "bob@x.de", "old secret word").await.0, 200, "a ban for ever holds");
+
+    // What cannot come over as it was is a bad row.
+    let id = "0000000a-0000-4000-8000-00000000000a";
+    let upper = id.to_uppercase();
+    c.batch_execute(&format!(
+        "insert into settings (id, must) values (9, 'null');
+        create table days (id text primary key, day date);
+        insert into days values ('old', '0044-03-15 BC'), ('{id}', null), ('{upper}', null);"
+    ))
+    .await
+    .unwrap();
+    s.ok("POST", "/admin/schema/apply", As::Admin, {
+        let made = crate::introspect::read(&from).await.unwrap();
+        Some(json!({ "name": "more", "toml": made.schema.to_toml(), "reason": "the move" }))
+    })
+    .await;
+    let done = crate::transfer::copy(&s.app, &from, true).await.unwrap();
+    let errors = done.errors.join("\n");
+    assert!(errors.contains("settings 9") && errors.contains("days old"), "{errors}");
+    assert!(errors.contains("the same id"), "{errors}");
+    assert_eq!(done.errors.len(), 3, "{errors}");
+});
