@@ -272,32 +272,38 @@ pub async fn code(app: &App) -> Result<String> {
 
 /// Takes the code and the first settings that the panel wrote into the compose file. Only a new project does:
 /// the file stays, and an instance that left its panel must not come back to it at the next start.
-pub async fn adopt(app: &App, code: &str, settings: Option<&str>, with_example: bool) -> anyhow::Result<()> {
+pub async fn adopt(app: &App, code: &str, settings: Option<&str>) -> anyhow::Result<bool> {
     if app.state("panel").await?.is_some() || crate::admin::setup_token(app).await?.is_none() {
-        return Ok(());
+        return Ok(false);
     }
     let (id, key) = code.split_once('.').context("VELESDB_PANEL_CODE is not a code of a panel")?;
     if let Some(s) = settings {
         app.set_settings(serde_json::from_str::<Settings>(s).context("VELESDB_SETTINGS")?).await?;
     }
-    // A start that failed half way comes here again.
-    if with_example && !app.schema().tables.contains_key("tasks") {
-        example(app).await?;
-    }
     let l = Link { id: id.into(), key: key.into() };
     app.put_state("panel", &seal(app, &serde_json::to_string(&l)?)).await?;
-    Ok(())
+    Ok(true)
 }
 
-/// A table and a few rows to look around in. Each person gets only their own rows, these have no author.
-pub(crate) async fn example(app: &App) -> anyhow::Result<()> {
+/// A table and a few rows to look around in. Never a reason not to start: a table `tasks` may be there already.
+pub async fn example(app: &App) {
+    if let Err(e) = fill_example(app).await {
+        tracing::warn!("no example: {e:#}");
+    }
+}
+
+/// Each person gets only their own rows, the ones made here have no author.
+async fn fill_example(app: &App) -> anyhow::Result<()> {
     let m = Migration::from_toml(include_str!("../examples/tasks.toml"))?;
-    crate::admin::apply(app, "panel", "example", &m, "").await.map_err(|e| anyhow::anyhow!("the example: {e}"))?;
+    crate::admin::apply(app, "panel", "example", &m, "").await.map_err(|e| anyhow::anyhow!("{e}"))?;
     let schema = app.schema();
     let scope = Scope { staff: true, ..app.scope(&schema, None) };
     let mut tx = app.db.write(Who::Admin).await?;
     for (table, row) in crate::codegen::seed(&schema, 3) {
-        scope.create_in(&mut tx, &table, &row).await.map_err(|e| anyhow::anyhow!("the example: {e}"))?;
+        // Rows of the project's own tables are not the example's.
+        if table == "tasks" {
+            scope.create_in(&mut tx, &table, &row).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
     }
     tx.commit().await?;
     Ok(())
@@ -645,6 +651,12 @@ async fn list(State(app): St, c: Caller) -> Out {
                 Some(Err(e)) => (Value::Null, Some(e.to_string())),
                 None => (Value::Null, None),
             };
+            // A step that failed is old news once the instance answers, the error stays until the next action.
+            if !state.is_null()
+                && let Some(Work::Failed(_, step)) = p.work.lock().expect("not poisoned").get_mut(&i.id)
+            {
+                *step = None;
+            }
             json!({
                 "id": i.id, "name": i.name, "url": i.url, "port": i.port, "host": i.host.as_ref().map(Host::to_string),
                 "wanted": i.wanted, "database": i.database, "created_at": iso(i.created_at), "state": state,
@@ -949,15 +961,13 @@ async fn join(app: &App, n: &New) -> Result<Instance> {
 }
 
 /// A test server asks no resolver: only names under `.invalid` are unknown to it.
+/// A resolver too slow to answer says nothing about the record.
 async fn resolves(app: &App, name: &str) -> bool {
     if app.config.test_services {
         return !name.ends_with(".invalid");
     }
     let found = tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((name, 443)));
-    match found.await {
-        Ok(Ok(mut all)) => all.next().is_some(),
-        _ => false,
-    }
+    !matches!(found.await, Ok(Err(_)))
 }
 
 /// Writes the compose file of a new instance, and makes its database on a shared server.
@@ -987,7 +997,7 @@ async fn make(app: &App, p: &Panel, known: &[Instance], mut n: New) -> Result<(I
     if let Some(name) = at.domain().filter(|d| d.rsplit('.').next() != Some("localhost"))
         && !resolves(app, name).await
     {
-        return Err(Error::field("address", "has no DNS record yet"));
+        return Err(Error::field("address", "does not resolve, check its DNS record"));
     }
 
     let image = if n.image.trim().is_empty() { p.setup.image.as_str() } else { n.image.trim() };

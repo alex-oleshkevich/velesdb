@@ -2029,19 +2029,19 @@ async fn only_a_new_project_is_adopted() {
         panel: None,
     };
     let app = App::open(config).await.unwrap();
-    crate::panel::adopt(&app, "a.key", Some(r#"{"name":"Shop","sign_up":false}"#), false).await.unwrap();
+    assert!(crate::panel::adopt(&app, "a.key", Some(r#"{"name":"Shop","sign_up":false}"#)).await.unwrap());
     assert_eq!((app.settings().name.as_str(), app.settings().sign_up), ("Shop", false));
-    crate::panel::adopt(&app, "b.other", None, false).await.unwrap();
+    assert!(!crate::panel::adopt(&app, "b.other", None).await.unwrap());
     assert_eq!(crate::panel::code(&app).await.unwrap(), "a.key", "another code does not replace the first");
 
     admin::make_owner(&app, "o@x.de", "long enough".into()).await.unwrap();
     crate::panel::leave(&app).await.unwrap();
-    crate::panel::adopt(&app, "a.key", None, false).await.unwrap();
+    crate::panel::adopt(&app, "a.key", None).await.unwrap();
     assert_ne!(crate::panel::code(&app).await.unwrap(), "a.key", "the file must not undo `panel leave`");
 }
 
 both!(the_example_of_a_new_instance_keeps_people_apart, s, {
-    crate::panel::example(&s.app).await.unwrap();
+    crate::panel::example(&s.app).await;
     let (id, token) = s.person("pia", "user", "acme").await;
     let seen = async |who| s.ok("GET", "/api/tasks", who, None).await["data"].as_array().unwrap().len();
     assert_eq!((seen(As::Admin).await, seen(As::Token(&token)).await, seen(As::Visitor).await), (3, 0, 0));
@@ -2052,6 +2052,16 @@ both!(the_example_of_a_new_instance_keeps_people_apart, s, {
     assert_eq!(s.send("POST", "/api/tasks", As::Token(&token), Some(theirs)).await.0, 403);
     assert_eq!(s.send("POST", "/api/tasks", As::Visitor, Some(json!({ "title": "nobody" }))).await.0, 403);
     assert_eq!((seen(As::Token(&token)).await, seen(As::Visitor).await), (1, 0));
+    s.ok("DELETE", "/auth/me", As::Token(&token), None).await;
+    assert_eq!(seen(As::Admin).await, 3, "a person takes their rows with them");
+});
+
+both!(the_example_leaves_a_table_of_its_name_alone, s, {
+    // A database made elsewhere may have one that the project does not know.
+    s.app.db.admin("create table tasks (x int)", &[]).await.unwrap();
+    crate::panel::example(&s.app).await;
+    assert!(!s.app.schema().tables.contains_key("tasks"));
+    assert_eq!(s.count("select count(*) from tasks").await, 0);
 });
 
 both!(the_panel_learns_the_size_of_an_instance, s, {
