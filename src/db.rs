@@ -79,12 +79,25 @@ pub enum Db {
 }
 
 pub struct Lite {
+    path: PathBuf,
     writer: Arc<Mutex<rusqlite::Connection>>,
     readers: Readers,
     /// Apart from `readers`: a statement the server prepared would skip the checks of written SQL.
     written: Readers,
     /// Who writes now, for the history.
     who: Arc<StdMutex<String>>,
+}
+
+impl Lite {
+    /// Page for page, so row numbers stay and the search index fits them. The server goes on writing.
+    pub fn copy_to(&self, to: &Path) -> rusqlite::Result<()> {
+        block_in_place(|| {
+            let from = rusqlite::Connection::open(&self.path)?;
+            let mut to = rusqlite::Connection::open(to)?;
+            let copy = rusqlite::backup::Backup::new(&from, &mut to)?;
+            copy.run_to_completion(i32::MAX, Duration::from_millis(10), None)
+        })
+    }
 }
 
 struct Readers {
@@ -210,6 +223,7 @@ impl Db {
             .create_scalar_function("velesdb_who", 0, flags, move |_| Ok(name.lock().expect("not poisoned").clone()))?;
         Ok(Db::Sqlite(Arc::new(Lite {
             writer: Arc::new(Mutex::new(writer)),
+            path: path.clone(),
             readers: Readers::open(&path, Mode::Read)?,
             written: Readers::open(&path, Mode::Written)?,
             who,

@@ -6,6 +6,7 @@ use crate::value::{Val, decode, encode, now_ms};
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
+use std::path::Path;
 
 /// One step of a project from schema to schema. The parts always run in the order of the fields here.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -834,55 +835,9 @@ async fn step(
             sql.retain(|s| !removed.iter().any(|r| s.contains(r)));
         }
     }
-    // What was changed by hand may be what stands in the way.
-    let why = |e: anyhow::Error| {
-        if hand.is_empty() {
-            return e;
-        }
-        let what: Vec<String> = hand.iter().map(crate::drift::Change::text).collect();
-        anyhow::anyhow!(
-            "{}. Changed by hand: {}; record or revert it first, in the studio under Changes",
-            e.root_cause(),
-            what.join(", ")
-        )
-    };
     unguard(&mut tx, db).await?;
-    if db.dialect() == Dialect::Postgres && new.has_vectors() {
-        need_pgvector(&mut tx).await?;
-    }
-    let raw: Vec<String> = m.raw.iter().filter_map(|r| r.sql(db.dialect())).collect();
-    for s in &sql {
-        let done = if raw.contains(s) { tx.raw(s).await } else { tx.batch(s).await };
-        done.with_context(|| s.trim().to_string()).map_err(why)?;
-    }
-    for r in &m.rename_table {
-        tx.query(
-            "update _files set table_name = $1 where table_name = $2",
-            &[r.to.clone().into(), r.from.clone().into()],
-        )
-        .await?;
-    }
-    for r in &m.rename_field {
-        let sql = "update _files set field = $1 where table_name = $2 and field = $3";
-        tx.query(sql, &[r.to.clone().into(), r.table.clone().into(), r.from.clone().into()]).await?;
-    }
-    for (t, d) in &m.renamed(old)?.tables {
-        let now = new.tables.get(t);
-        for (f, _) in d.fields.iter().filter(|(_, f)| f.kind == Kind::Files) {
-            if now.and_then(|n| n.fields.get(f)).is_some_and(|f| f.kind == Kind::Files) {
-                continue;
-            }
-            // Another field with the same name later must not open them. The sweep removes the content.
-            let sql = "update _files set table_name = null, record_id = null, field = null, created_at = 0 where table_name = $1 and field = $2";
-            tx.query(sql, &[t.clone().into(), f.clone().into()]).await?;
-        }
-    }
-    crate::history::follow(&mut tx, m, &m.renamed(old)?).await?;
-    crate::files::mark(&mut tx, &new).await?;
-    if db.dialect() == Dialect::Postgres {
-        check_text(&mut tx, old, m).await?;
-    }
-    guard(&mut tx, db, &new).await.map_err(why)?;
+    change(&mut tx, old, &new, m, &sql).await.map_err(|e| by_hand(&hand, e))?;
+    guard(&mut tx, db, &new).await.map_err(|e| by_hand(&hand, e))?;
     save_schema(&mut tx, &new).await?;
     if seen.is_some() {
         crate::drift::check_record(&mut tx, db.dialect(), old, &new).await?;
@@ -908,6 +863,115 @@ async fn step(
         tx.commit().await?;
     }
     Ok(Outcome { took_ms, sql, schema: new })
+}
+
+/// What a migration does to the data. A trial on a copy runs the same, so it takes as long.
+async fn change(tx: &mut Tx, old: &Schema, new: &Schema, m: &Migration, sql: &[String]) -> Res<()> {
+    if tx.dialect() == Dialect::Postgres && new.has_vectors() {
+        need_pgvector(tx).await?;
+    }
+    let raw: Vec<String> = m.raw.iter().filter_map(|r| r.sql(tx.dialect())).collect();
+    for s in sql {
+        let done = if raw.contains(s) { tx.raw(s).await } else { tx.batch(s).await };
+        done.with_context(|| s.trim().to_string())?;
+    }
+    for r in &m.rename_table {
+        tx.query(
+            "update _files set table_name = $1 where table_name = $2",
+            &[r.to.clone().into(), r.from.clone().into()],
+        )
+        .await?;
+    }
+    for r in &m.rename_field {
+        let sql = "update _files set field = $1 where table_name = $2 and field = $3";
+        tx.query(sql, &[r.to.clone().into(), r.table.clone().into(), r.from.clone().into()]).await?;
+    }
+    for (t, d) in &m.renamed(old)?.tables {
+        let now = new.tables.get(t);
+        for (f, _) in d.fields.iter().filter(|(_, f)| f.kind == Kind::Files) {
+            if now.and_then(|n| n.fields.get(f)).is_some_and(|f| f.kind == Kind::Files) {
+                continue;
+            }
+            // Another field with the same name later must not open them. The sweep removes the content.
+            let sql = "update _files set table_name = null, record_id = null, field = null, created_at = 0 where table_name = $1 and field = $2";
+            tx.query(sql, &[t.clone().into(), f.clone().into()]).await?;
+        }
+    }
+    crate::history::follow(tx, m, &m.renamed(old)?).await?;
+    crate::files::mark(tx, new).await?;
+    if tx.dialect() == Dialect::Postgres {
+        check_text(tx, old, m).await?;
+    }
+    Ok(())
+}
+
+/// What was changed by hand may be what stands in the way.
+fn by_hand(hand: &[crate::drift::Change], e: anyhow::Error) -> anyhow::Error {
+    if hand.is_empty() {
+        return e;
+    }
+    let what: Vec<String> = hand.iter().map(crate::drift::Change::text).collect();
+    anyhow::anyhow!(
+        "{}. Changed by hand: {}; record or revert it first, in the studio under Changes",
+        e.root_cause(),
+        what.join(", ")
+    )
+}
+
+/// How long writes would wait for a migration: it runs on a copy of the data, and the database in use stays as it is.
+pub async fn measure(db: &Db, old: &Schema, m: &Migration, data: &Path) -> Res<Outcome> {
+    let Db::Sqlite(lite) = db else { return measure_postgres(db, old, m).await };
+    // Readable data, so it goes with the folder, also after a crash.
+    let tmp = crate::backup::Tmp::new(data)?;
+    let path = tmp.0.join("check.db");
+    let path = path.to_str().context("the path is not text")?;
+    lite.copy_to(path.as_ref())?;
+    let copy = Db::open(path, &[]).await?;
+    let start = now_ms();
+    let done = run(&copy, old, "check", m, false).await?;
+    Ok(Outcome { took_ms: now_ms() - start, ..done })
+}
+
+/// The login of a project may not make databases, so the tables are copied into a schema of a transaction that is
+/// never committed: nobody else sees it, and writes go on. Rules and triggers are not made on the copy.
+async fn measure_postgres(db: &Db, old: &Schema, m: &Migration) -> Res<Outcome> {
+    let new = m.apply_to(old)?;
+    let sql = plan(old, m, &new, Dialect::Postgres)?;
+    let mut tx = db.write(Who::Admin).await?;
+    tx.batch("set local statement_timeout = 0; set local lock_timeout = '10s'").await?;
+    let hand = crate::drift::now(&mut tx, Dialect::Postgres).await?;
+    // Read while `public` is on the path, so that the definitions name no schema.
+    let tables =
+        "select c.oid::regclass::text, string_agg(quote_ident(a.attname), ', ' order by a.attnum) from pg_class c
+        join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped and a.attgenerated = ''
+        where c.relnamespace = 'public'::regnamespace and c.relkind = 'r' group by c.oid";
+    let tables = tx.query(tables, &[]).await?;
+    let indexes = "select pg_get_indexdef(i.indexrelid) from pg_index i join pg_class c on c.oid = i.indrelid
+        where c.relnamespace = 'public'::regnamespace and c.relkind = 'r'";
+    let indexes = tx.query(indexes, &[]).await?;
+    let links = "select conrelid::regclass::text, quote_ident(conname), pg_get_constraintdef(oid) from pg_constraint
+        where contype = 'f' and connamespace = 'public'::regnamespace";
+    let links = tx.query(links, &[]).await?;
+    tx.batch("create schema _velesdb_copy; set local search_path = _velesdb_copy, public").await?;
+    // ponytail: every table is copied, with as much disk and log as the database has; copy what the migration
+    // touches when a large database makes a check too slow.
+    for r in &tables {
+        let (t, columns) = (r[0].text(), r[1].text());
+        let copy = format!(
+            "create table {t} (like public.{t} including all excluding indexes);
+             insert into {t} ({columns}) overriding system value select {columns} from public.{t}"
+        );
+        tx.batch(&copy).await?;
+    }
+    for r in &indexes {
+        tx.batch(&r[0].text().replacen(" ON public.", " ON ", 1)).await?;
+    }
+    for r in &links {
+        tx.batch(&format!("alter table {} add constraint {} {}", r[0].text(), r[1].text(), r[2].text())).await?;
+    }
+    let start = now_ms();
+    change(&mut tx, old, &new, m, &sql).await.map_err(|e| by_hand(&hand, e))?;
+    Ok(Outcome { took_ms: now_ms() - start, sql, schema: new })
 }
 
 #[cfg(test)]

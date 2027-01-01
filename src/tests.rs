@@ -2367,6 +2367,51 @@ both!(raw_sql_needs_proof_and_a_trial_leaves_nothing, s, {
     assert_eq!(check("update visits set title = 'new'").await.0, 403);
 });
 
+both!(a_check_runs_on_a_copy_while_writes_go_on, s, {
+    // What the copy has to carry: a search index, history, a computed column and links between tables.
+    let mut n = (*s.app.schema()).clone();
+    let v = n.tables.get_mut("visits").unwrap();
+    v.options.search = vec!["title".into()];
+    v.options.history = Some(30);
+    v.fields.insert("twice".into(), toml::from_str("type = 'float'\ncomputed = 'record.hours * 2'").unwrap());
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    for code in ["1", "2"] {
+        let row = json!({ "title": "same", "code": code, "hours": 1.5 });
+        let v = s.ok("POST", "/api/visits", As::Admin, Some(row)).await;
+        s.ok("POST", "/api/photos", As::Admin, Some(json!({ "visit": v["id"] }))).await;
+    }
+
+    // Somebody in the middle of a write.
+    let mut held = s.app.db.write(crate::db::Who::Admin).await.unwrap();
+    held.query("update visits set title = 'held'", &[]).await.unwrap();
+    let check = async |b: Value| {
+        let sent = s.ok("POST", "/admin/schema/check", As::Admin, Some(b));
+        tokio::time::timeout(std::time::Duration::from_secs(20), sent).await.expect("a check does not wait for writes")
+    };
+
+    let mut unique = n.clone();
+    unique.tables.get_mut("visits").unwrap().fields["title"].unique = true;
+    let r = check(json!({ "schema": unique })).await;
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("create unique index")), "two rows have one title: {r}");
+
+    let mut next = n.clone();
+    next.tables.get_mut("visits").unwrap().fields["price"] = toml::from_str("type = 'text'").unwrap();
+    let pictures = next.tables.remove("photos").unwrap();
+    next.tables.insert("pictures".into(), pictures);
+    let r = check(json!({ "schema": next, "rename_table": [{ "from": "photos", "to": "pictures" }] })).await;
+    assert!(r.get("error").is_none() && r["took_ms"].is_number(), "{r}");
+    drop(held);
+
+    assert_eq!(*s.app.schema(), n, "a check changes nothing");
+    assert_eq!(s.count("select count(*) from photos").await, 2);
+    if s.app.db.dialect() == crate::sql::Dialect::Postgres {
+        assert_eq!(s.count("select count(*) from pg_namespace where nspname = '_velesdb_copy'").await, 0);
+    } else {
+        let left = std::fs::read_dir(&s.app.config.data).unwrap().map(|f| f.unwrap().file_name());
+        assert!(left.into_iter().all(|f| !f.to_string_lossy().starts_with("check-")));
+    }
+});
+
 both!(renames_undo_and_index_names, s, {
     let (anna, a) = s.person("anna", "user", "red").await;
     let v = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "v", "assignee": anna }))).await;

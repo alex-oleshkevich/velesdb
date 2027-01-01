@@ -139,7 +139,7 @@ async fn a_project_from_the_command_line() {
     );
     assert_eq!(p.run(&["status"], "").0, 3);
     p.ok(&["migration", "diff", "visits"], "");
-    p.ok(&["migration", "check"], "");
+    assert!(p.ok(&["migration", "check"], "").contains("writes wait "));
     p.ok(&["migration", "apply"], "");
     p.ok(&["status"], "");
 

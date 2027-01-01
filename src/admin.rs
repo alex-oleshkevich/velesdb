@@ -324,7 +324,7 @@ async fn schema_diff(State(app): St, c: Caller, Body2(s): Body2<Step>) -> Out {
     report(&app, &migration_of(&app, &s)?).map(Json)
 }
 
-/// Runs the migration for real and rolls it back, so what it says is what will happen.
+/// Runs the migration on a copy of the data and says what it will do and how long writes would wait.
 async fn schema_check(State(app): St, c: Caller, Body2(s): Body2<Step>) -> Out {
     let who = admin(&c, "developer")?;
     let m = migration_of(&app, &s)?;
@@ -335,7 +335,7 @@ async fn schema_check(State(app): St, c: Caller, Body2(s): Body2<Step>) -> Out {
     let mut r = report(&app, &m)?;
     if r["problems"].as_array().is_some_and(Vec::is_empty) {
         let _one = app.migrating.lock().await;
-        match migrate::run(&app.db, &app.schema(), "check", &m, true).await {
+        match migrate::measure(&app.db, &app.schema(), &m, &app.config.data).await {
             Ok(o) => {
                 r["sql"] = json!(o.sql);
                 r["took_ms"] = o.took_ms.into();

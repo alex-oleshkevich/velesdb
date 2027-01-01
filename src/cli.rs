@@ -821,7 +821,8 @@ async fn migration(c: MigrationCmd, out: &Output) -> Result<()> {
                 return Ok(());
             };
             let r = s.call("POST", "/admin/schema/check", Some(json!({ "migration": m.to_toml() }))).await?;
-            out.show(&r, || format!("{n}: {} ms\n{}", r["took_ms"], access(&r)))?;
+            let wait = r["took_ms"].as_i64().map(|ms| format!("writes wait {ms} ms")).unwrap_or_default();
+            out.show(&r, || format!("{n}: {wait}\n{}", access(&r)))?;
             let bad = r["problems"].as_array().is_some_and(|p| !p.is_empty()) || !r["error"].is_null();
             ensure!(!bad, "{n}: {}{}", r["error"].as_str().unwrap_or(""), table(&r["problems"]));
             Ok(())
