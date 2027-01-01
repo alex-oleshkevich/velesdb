@@ -954,7 +954,7 @@ async function driftNote() {
     return {
         note: html`<div class="note">${icon('circle-alert')}<span><div>${tables} changed outside migrations</div>${list}${d.cannot_record && d.cannot_record.split('\n').map((l) => html`<div class="faint">Cannot record ${l}</div>`)}</span><span class="sp"></span>${can('owner') && btn('Revert', { do: 'revert' })}${can('developer') && d.migration && btn('Record', { do: 'record' })}</div>`,
         on: {
-            record: () => ask('Record as a migration', [code(d.migration, 'toml'), d.data.some((c) => c.kind === 'column' && c.change === 'added') && lack('An added column is recorded as hidden: a change set opens it')], 'Record', () => post('/admin/drift/record', { hash: d.hash })).then(done('Recorded')),
+            record: () => ask('Record as a migration', [code(d.migration, 'toml'), d.data.some((c) => c.kind === 'column' && c.change === 'added') && lack('An added column is recorded as hidden and personal: a change set opens it')], 'Record', () => post('/admin/drift/record', { hash: d.hash })).then(done('Recorded')),
             revert: () => ask('Revert the changes by hand', [kv(d.data.map((c) => [c.table, c.text])), lack('What was added is dropped, what was removed comes back empty. A revert refuses to drop values')], 'Revert', () => post('/admin/drift/revert', { hash: d.hash }), { danger: true }).then(done('Reverted')),
         },
     };

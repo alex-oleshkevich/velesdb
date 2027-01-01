@@ -402,7 +402,24 @@ pub async fn apply(app: &App, who: &str, name: &str, m: &Migration, reason: &str
         });
     }
     // Lost data comes back only from a copy made before.
-    let kept = if m.loses(&old) { Some(backup::create(app, app.backups.as_ref()).await?) } else { None };
+    let kept = match m.loses(&old).then(|| backup::create(app, app.backups.as_ref())) {
+        None => None,
+        Some(copy) => match copy.await {
+            Ok(name) => Some(name),
+            Err(e) => {
+                // A column or a table removed by hand is what a copy trips over first.
+                let (hand, _) = drift::find(&app.db).await?;
+                if hand.is_empty() {
+                    return Err(e.into());
+                }
+                let what: Vec<String> = hand.iter().map(drift::Change::text).collect();
+                return Err(wrong(anyhow::anyhow!(
+                    "the copy before this change failed. Changed by hand: {}; record or revert it first",
+                    what.join(", ")
+                )));
+            }
+        },
+    };
     let o = migrate::run(&app.db, &old, name, m, false).await.map_err(wrong)?;
     app.set_schema(o.schema);
     if !m.rename_table.is_empty() {

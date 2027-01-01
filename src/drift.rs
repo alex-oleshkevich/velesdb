@@ -26,10 +26,12 @@ pub struct Item {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Def {
     Table,
+    /// `more` is what SQLite alone says of a column, in the words of its table.
     Column {
         kind: String,
         required: bool,
         default: Option<String>,
+        more: String,
     },
     /// `form` is what the index does, whatever its name. `plain` is a whole B-tree over columns in their usual order
     /// and collation, the only index a migration says.
@@ -88,16 +90,7 @@ async fn read_in(tx: &mut Tx, d: Dialect, space: &str) -> Result<Shape> {
                and m.tbl_name not like '\\_%' escape '\\' order by m.name, c.seqno",
             "select t.name, k.\"from\", k.\"table\" || ' on delete ' || k.on_delete
              from pragma_table_list t, pragma_foreign_key_list(t.name) k
-             where t.schema = 'main' and t.type = 'table' and t.name not like '\\_%' escape '\\'
-             union all select t.name, 'primary key', 'primary key (' || group_concat(p.name, ', ') || ')'
-             from pragma_table_list t, pragma_table_xinfo(t.name) p
-             where t.schema = 'main' and t.type = 'table' and t.name not like '\\_%' escape '\\' and p.pk > 0
-             group by t.name
-             union all select t.name, 'unique ' || group_concat(c.name, ', '),
-               'unique (' || group_concat(c.name, ', ') || ')'
-             from pragma_table_list t, pragma_index_list(t.name) l, pragma_index_info(l.name) c
-             where t.schema = 'main' and t.type = 'table' and t.name not like '\\_%' escape '\\' and l.origin = 'u'
-             group by t.name, l.name",
+             where t.schema = 'main' and t.type = 'table' and t.name not like '\\_%' escape '\\'",
         ),
         Dialect::Postgres => (
             "select c.relname::text, a.attname::text,
@@ -133,7 +126,7 @@ async fn read_in(tx: &mut Tx, d: Dialect, space: &str) -> Result<Shape> {
         out.insert(item(table.clone(), "table", String::new()), Def::Table);
         // `default null` says nothing.
         let default = text(&r[4]).filter(|v| !v.to_ascii_lowercase().starts_with("null"));
-        let def = Def::Column { kind: r[2].text(), required: r[3].truthy(), default };
+        let def = Def::Column { kind: r[2].text(), required: r[3].truthy(), default, more: String::new() };
         out.insert(item(table, "column", r[1].text()), def);
     }
     for r in tx.query(&here(indexes), &[]).await? {
@@ -174,29 +167,125 @@ async fn read_in(tx: &mut Tx, d: Dialect, space: &str) -> Result<Shape> {
         out.insert(item(r[0].text(), "key", r[1].text()), Def::Key(r[2].text()));
     }
     if d == Dialect::Sqlite {
-        // No pragma tells of checks and collations, and velesdb's own tables are strict and with a rowid.
+        // No pragma tells all a table holds. velesdb's own are strict and with a rowid.
         let sql = "select t.name, m.sql, t.strict, t.wr from pragma_table_list t, sqlite_master m
              where t.schema = 'main' and t.type = 'table' and m.name = t.name and t.name not like '\\_%' escape '\\'
                and t.name not like 'sqlite\\_%' escape '\\'";
         for r in tx.query(sql, &[]).await? {
-            let mut more = clauses(&r[1].text());
+            let table = r[0].text();
+            let (columns, mut constraints) = definition(&r[1].text());
+            for (name, said) in columns {
+                let at = out
+                    .iter_mut()
+                    .find(|(i, _)| i.kind == "column" && i.table == table && i.name.eq_ignore_ascii_case(&name));
+                if let Some((_, Def::Column { more, .. })) = at {
+                    *more = said;
+                }
+            }
             if !r[2].truthy() {
-                more.push(("strict".into(), "not strict".into()));
+                constraints.push("not strict".into());
             }
             if r[3].truthy() {
-                more.push(("rowid".into(), "without rowid".into()));
+                constraints.push("without rowid".into());
             }
-            for (name, def) in more {
-                out.insert(item(r[0].text(), "key", name), Def::Key(def));
+            for said in constraints {
+                out.insert(item(table.clone(), "key", said.clone()), Def::Key(said));
             }
         }
     }
     Ok(out)
 }
 
-/// The checks and collations in the text of a table of SQLite, each named after the part of the table it stands in.
-fn clauses(sql: &str) -> Vec<(String, String)> {
-    let mut words: Vec<String> = Vec::new();
+/// What the text of a table of SQLite says of each column besides its type, `not null` and default, and its
+/// constraints. All the rest of the text is compared, so that nothing depends on knowing every word of SQLite.
+fn definition(sql: &str) -> (BTreeMap<String, String>, Vec<String>) {
+    let (mut columns, mut constraints) = (BTreeMap::new(), Vec::new());
+    let (mut depth, mut part) = (0, Vec::new());
+    for (word, quoted) in words(sql) {
+        let mark = |m: &str| !quoted && word == m;
+        let ends = depth == 1 && (mark(",") || mark(")"));
+        depth += i32::from(mark("(")) - i32::from(mark(")"));
+        if ends {
+            let keyword = |w: &(String, bool)| {
+                !w.1 && ["constraint", "primary", "unique", "check", "foreign"].contains(&w.0.as_str())
+            };
+            match part.first() {
+                Some(w) if keyword(w) => constraints.push(join(&part)),
+                Some((name, _)) => drop(columns.insert(name.clone(), more(&part[1..]))),
+                None => {}
+            }
+            part.clear();
+        } else if depth > 1 || (depth == 1 && !mark("(")) || mark(")") {
+            part.push((word, quoted));
+        }
+    }
+    (columns, constraints)
+}
+
+fn join(words: &[(String, bool)]) -> String {
+    words.iter().map(|w| w.0.as_str()).collect::<Vec<_>>().join(" ")
+}
+
+/// What follows the name of a column, without what `pragma table_info` tells.
+fn more(words: &[(String, bool)]) -> String {
+    let is = |i: usize, w: &str| words.get(i).is_some_and(|x| !x.1 && x.0 == w);
+    let clause = [
+        "constraint",
+        "primary",
+        "not",
+        "null",
+        "unique",
+        "check",
+        "default",
+        "collate",
+        "references",
+        "generated",
+        "as",
+    ];
+    // The place after the parentheses that open at `i`.
+    let after = |mut i: usize| {
+        let mut depth = 0;
+        while i < words.len() {
+            depth += i32::from(is(i, "(")) - i32::from(is(i, ")"));
+            i += 1;
+            if depth == 0 {
+                break;
+            }
+        }
+        i
+    };
+    let mut i = 0;
+    while i < words.len() && !clause.iter().any(|c| is(i, c)) {
+        i = if is(i, "(") { after(i) } else { i + 1 };
+    }
+    let mut out = Vec::new();
+    while i < words.len() {
+        let set = i > 0 && is(i - 1, "set");
+        if is(i, "(") {
+            let end = after(i);
+            out.extend_from_slice(&words[i..end]);
+            i = end;
+        } else if is(i, "not") && is(i + 1, "null") {
+            i += 2;
+        } else if is(i, "null") && !set {
+            i += 1;
+        } else if is(i, "default") && !set {
+            i = match i + 1 {
+                v if is(v, "(") => after(v),
+                v if is(v, "+") || is(v, "-") || is(v, "x") => v + 2,
+                v => v + 1,
+            };
+        } else {
+            out.push(words[i].clone());
+            i += 1;
+        }
+    }
+    join(&out)
+}
+
+/// The words of SQL without its comments: a name without its quotes and marked so, a text as it is.
+fn words(sql: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
     let mut chars = sql.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
@@ -208,60 +297,30 @@ fn clauses(sql: &str) -> Vec<(String, String)> {
             }
             '\'' | '"' | '`' | '[' => {
                 let end = if c == '[' { ']' } else { c };
-                let mut word = c.to_string();
-                for c in chars.by_ref() {
-                    word.push(c);
-                    if c == end {
+                let mut word = String::new();
+                while let Some(c) = chars.next() {
+                    // Twice is the mark itself.
+                    if c == end && chars.next_if_eq(&end).is_none() {
                         break;
                     }
+                    word.push(c);
                 }
-                words.push(word);
+                if c == '\'' {
+                    out.push((format!("'{word}'"), true));
+                } else {
+                    out.push((word.to_ascii_lowercase(), true));
+                }
             }
             _ if c.is_alphanumeric() || c == '_' => {
                 let mut word = c.to_ascii_lowercase().to_string();
-                while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
+                let number = c.is_ascii_digit();
+                while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_' || (number && *c == '.')) {
                     word.push(c.to_ascii_lowercase());
                 }
-                words.push(word);
+                out.push((word, false));
             }
-            _ => words.push(c.to_string()),
+            _ => out.push((c.to_string(), false)),
         }
-    }
-    let mut out: Vec<(String, String)> = Vec::new();
-    let (mut depth, mut part, mut first) = (0, String::new(), false);
-    for (i, w) in words.iter().enumerate() {
-        if first {
-            part = w.trim_matches(['"', '`', '[', ']', '\'']).to_string();
-            first = false;
-        }
-        let def = match w.as_str() {
-            "(" => {
-                depth += 1;
-                first = depth == 1;
-                continue;
-            }
-            ")" => {
-                depth -= 1;
-                continue;
-            }
-            "," if depth == 1 => {
-                first = true;
-                continue;
-            }
-            "check" => {
-                let mut open = 0;
-                let inside = words[i + 1..].iter().take_while(|w| {
-                    let more = open > 0 || w.as_str() == "(";
-                    open += i32::from(w.as_str() == "(") - i32::from(w.as_str() == ")");
-                    more
-                });
-                format!("check {}", inside.map(String::as_str).collect::<Vec<_>>().join(" "))
-            }
-            "collate" => format!("collate {}", words.get(i + 1).map_or("", String::as_str).to_ascii_lowercase()),
-            _ => continue,
-        };
-        let name = format!("{part} {}", out.len());
-        out.push((name, def));
     }
     out
 }
@@ -293,21 +352,17 @@ fn said(s: &Shape, d: Dialect) -> BTreeSet<String> {
     s.iter()
         .map(|(Item { table, kind, name }, def)| match def {
             Def::Table => format!("table {table}"),
-            Def::Column { kind, required, default } => {
+            Def::Column { kind, required, default, more } => {
                 let not_null = if *required { " not null" } else { "" };
                 // 0 and 0.0 are one default.
                 let default = default.as_ref().map(|v| v.parse::<f64>().map_or(v.clone(), |n| n.to_string()));
                 let default = default.map(|v| format!(" default {v}")).unwrap_or_default();
-                format!("column {table}.{name} {}{not_null}{default}", plain(kind))
+                format!("column {table}.{name} {}{not_null}{default} {more}", plain(kind))
             }
             Def::Index { unique, form, .. } => {
                 format!("{}index of {table} {form}", if *unique { "unique " } else { "" })
             }
-            // The name of a check or a collation counts them, which says nothing.
-            Def::Key(k) if d == Dialect::Sqlite => {
-                let name = name.trim_end_matches(|c: char| c.is_ascii_digit());
-                format!("{kind} {table}.{name} to {k}")
-            }
+            Def::Key(k) if d == Dialect::Sqlite => format!("{kind} {table}.{name} to {k}"),
             Def::Key(k) => format!("{kind} of {table} {k}"),
         })
         .collect()
@@ -461,7 +516,7 @@ fn field_for(
                     ..new
                 },
                 // Nobody has said who may see a new one, so nobody does until a change set opens it.
-                None => Field { hidden: true, ..new },
+                None => Field { hidden: true, personal: true, ..new },
             }
         }
     };
@@ -522,12 +577,21 @@ pub fn migration(s: &Schema, d: Dialect, changes: &[Change]) -> Result<Migration
                     cannot.push(format!("{}: velesdb keeps this column for itself", c.text()));
                     continue;
                 }
-                let Some(Def::Column { kind, required, default }) = now else {
+                let Some(Def::Column { kind, required, default, more }) = now else {
                     m.drop_field.push(DropField { table: table.clone(), name: name.clone() });
                     continue;
                 };
                 if field.is_none() && !crate::schema::valid_name(name) {
                     cannot.push(format!("{}: names are up to 28 lowercase letters, digits and _", c.text()));
+                    continue;
+                }
+                // A migration writes a column as velesdb does: what else was said of it, by hand, is lost or not made.
+                let (said, computed) = match &c.was {
+                    Some(Def::Column { kind, more, .. }) => (more.as_str(), kind.ends_with(" generated")),
+                    _ => ("", false),
+                };
+                if more != said || computed != kind.ends_with(" generated") {
+                    cannot.push(format!("{}: a migration cannot say this", c.text()));
                     continue;
                 }
                 let same = matches!(&c.was, Some(Def::Column { default: was, .. }) if was == default);
@@ -538,6 +602,9 @@ pub fn migration(s: &Schema, d: Dialect, changes: &[Change]) -> Result<Migration
                     }
                     Err(e) => cannot.push(format!("{}: {e}", c.text())),
                 }
+            }
+            ("index", ..) if name.starts_with('_') => {
+                cannot.push(format!("{}: velesdb keeps this index for itself", c.text()));
             }
             ("index", was, now) => {
                 let list = indexes.entry(table).or_insert_with(|| t.indexes.clone());
@@ -560,7 +627,10 @@ pub fn migration(s: &Schema, d: Dialect, changes: &[Change]) -> Result<Migration
                 }
                 if let Some(Def::Index { unique, plain, columns, .. }) = now {
                     if *plain {
-                        list.push(Index { fields: columns.clone(), unique: *unique });
+                        let ix = Index { fields: columns.clone(), unique: *unique };
+                        if !list.contains(&ix) {
+                            list.push(ix);
+                        }
                     } else {
                         cannot.push(format!("{}: it is partial, on an expression or not a B-tree", c.text()));
                     }
@@ -813,16 +883,20 @@ async fn revert_postgres(tx: &mut Tx, s: &Schema, known: &Shape, changes: &[Chan
         changes.iter().filter(|c| c.item.kind == "column" && c.was.is_some() && !ours(c)).collect();
     back.sort_by_key(|c| generated(&c.was));
     for c in back {
-        let Some(Def::Column { kind, required, default }) = &c.was else { continue };
+        let Some(Def::Column { kind, required, default, .. }) = &c.was else { continue };
         let name = ident(&c.item.name);
         let head = format!("alter table {} alter column {name}", table(c));
+        let full = kind.trim_end_matches(" identity");
         if c.now.is_none() {
-            tx.batch(&format!("alter table {} add column {name} {kind}", table(c))).await?;
+            // In one statement, so that the rows there are get the default before `not null` looks at them.
+            let default = default.as_ref().map(|v| format!(" default {v}")).unwrap_or_default();
+            let not_null = if *required { " not null" } else { "" };
+            tx.batch(&format!("alter table {} add column {name} {full}{default}{not_null}", table(c))).await?;
+            continue;
         } else {
             if matches!(&c.now, Some(Def::Column { kind, .. }) if kind.ends_with(" identity")) {
                 tx.batch(&format!("{head} drop identity if exists")).await?;
             }
-            let full = kind.trim_end_matches(" identity");
             tx.batch(&format!("{head} drop default")).await?;
             tx.batch(&format!("{head} type {full} using {name}::{}", bare(kind))).await?;
         }

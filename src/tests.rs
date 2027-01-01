@@ -5447,11 +5447,19 @@ both!(a_record_opens_nothing_that_was_closed, s, {
     if matches!(s.app.db, crate::db::Db::Postgres(_)) {
         by_hand(&s, "alter table staff alter column phone type bigint using phone::bigint").await;
     }
+    // A developer who sees no personal data records it, and still does not see the values.
+    let person = Some(json!({ "email": "dev@x.de", "password": "long enough" }));
+    let dev = s.ok("POST", "/admin/people", As::Admin, person).await["id"].as_str().unwrap().to_string();
+    s.ok("PUT", &format!("/admin/team/{dev}"), As::Admin, Some(json!({ "role": "developer" }))).await;
+    let token = s.enter("dev@x.de").await;
     let v = drift(&s).await.1;
     s.ok("POST", "/admin/drift/record", As::Admin, Some(json!({ "hash": v["hash"] }))).await;
     assert!(!seen().await.contains("100") && !seen().await.contains("555"), "{}", seen().await);
     let t = s.app.schema().tables["staff"].clone();
-    assert!(t.fields["pay"].hidden && t.fields["phone"].hidden, "{t:?}");
+    assert!(t.fields["pay"].hidden && t.fields["pay"].personal && t.fields["phone"].hidden, "{t:?}");
+    let r = s.http.get(format!("{}/api/staff", s.url)).bearer_auth(&token).header("x-velesdb-admin", "1");
+    let list = r.send().await.unwrap().text().await.unwrap();
+    assert!(list.contains(&id) && !list.contains("\"100\""), "{list}");
 });
 
 both!(files_are_not_deleted_by_a_record, s, {
@@ -5471,6 +5479,11 @@ both!(only_what_is_in_the_way_stops_a_migration, s, {
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "name": "fresh", "toml": fresh }))).await;
     assert_eq!(drift(&s).await.0, ["index parts.label.key of parts removed"]);
     let cascade = if matches!(s.app.db, crate::db::Db::Sqlite(_)) { "" } else { " cascade" };
+    // A change that loses data makes a copy first, which a table removed by hand stops.
+    by_hand(&s, &format!("drop table fresh{cascade}")).await;
+    let body = Some(json!({ "name": "less", "toml": format!("{SCHEMA}\n[tables.parts.fields]\n") }));
+    let (st, v) = s.send("POST", "/admin/schema/apply", As::Admin, body).await;
+    assert!(st == 422 && v.to_string().contains("record or revert"), "{st} {v:#}");
     by_hand(&s, &format!("drop table parts{cascade}")).await;
     let next = format!("{fresh}\nm = {{ type = \"int\" }}");
     let body = Some(json!({ "name": "next", "toml": next }));
@@ -5505,6 +5518,15 @@ both!(what_a_migration_cannot_say_is_seen_and_not_recorded, s, {
         assert_eq!(drift(&s).await.0, [""; 0], "{sql}");
     };
     if matches!(s.app.db, crate::db::Db::Sqlite(_)) {
+        with_parts(&s, "low", "size = { type = \"int\" }\nlow = { type = \"int\", computed = \"record.size * 2\" }")
+            .await;
+        // Triggers of ours read a column, so SQLite drops none while they stand.
+        let free: String =
+            ["insert", "update", "delete"].map(|t| format!("drop trigger if exists velesdb_parts_{t};")).concat();
+        refused(&format!(
+            "{free} alter table parts drop column low; alter table parts add column low integer generated always as (size * 3) virtual"
+        ))
+        .await;
         refused("alter table parts add column a text collate nocase").await;
         refused("alter table parts add column a text check (a <> 'x,(')").await;
         // The same table without its key, with a unique column and a check.
@@ -5546,4 +5568,20 @@ both!(a_revert_on_postgres_goes_by_what_stands_on_what, s, {
         assert!(st == 422 && v.to_string().contains("parts.twice holds values"), "{st} {v:#}");
         assert_eq!(s.count("select twice from parts").await, 99);
     }
+});
+
+both!(a_revert_gives_a_required_column_back_to_the_rows_there_are, s, {
+    with_parts(&s, "parts", "label = { type = \"text\" }\non = { type = \"bool\", required = true, default = true }")
+        .await;
+    s.ok("POST", "/api/parts", As::Admin, Some(json!({ "label": "bolt" }))).await;
+    if matches!(s.app.db, crate::db::Db::Sqlite(_)) {
+        let free: String = ["insert", "update", "delete"].map(|t| format!("drop trigger velesdb_parts_{t};")).concat();
+        by_hand(&s, &format!("{free} alter table parts drop column \"on\"")).await;
+    } else {
+        by_hand(&s, "alter table parts drop column \"on\" cascade").await;
+    }
+    let v = drift(&s).await.1;
+    s.ok("POST", "/admin/drift/revert", As::Admin, Some(json!({ "hash": v["hash"] }))).await;
+    let rows = s.ok("GET", "/api/parts", As::Admin, None).await;
+    assert_eq!(rows["data"][0]["on"], true, "{rows:#}");
 });
