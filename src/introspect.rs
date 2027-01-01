@@ -453,7 +453,7 @@ fn literal(s: &str) -> Option<String> {
 }
 
 /// The default of a column as a value or as `auto`. `false` when the field cannot keep it.
-fn take_default(f: &mut Field, array: bool, sql: &str) -> bool {
+pub fn take_default(f: &mut Field, array: bool, sql: &str) -> bool {
     let mut s = sql.trim();
     // `'new'::status`, `(0)::numeric`, `((1))`
     loop {

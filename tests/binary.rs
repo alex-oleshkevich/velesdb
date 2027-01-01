@@ -143,6 +143,16 @@ async fn a_project_from_the_command_line() {
     p.ok(&["migration", "apply"], "");
     p.ok(&["status"], "");
 
+    // SQL past the server is a change by hand.
+    let behind = rusqlite::Connection::open(p.path("data/velesdb.db")).unwrap();
+    behind.execute_batch("create table stray (a text)").unwrap();
+    let o = p.command().arg("status").output().unwrap();
+    assert_eq!(o.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("table stray added"), "{o:?}");
+    behind.execute_batch("drop table stray").unwrap();
+    drop(behind);
+    p.ok(&["status"], "");
+
     std::fs::write(p.path("work/v.csv"), "title,hours\n\"a, b\",2\nc,3\n").unwrap();
     let done: Value = serde_json::from_str(&p.ok(&["--json", "db", "import", "visits", "v.csv"], "")).unwrap();
     assert_eq!(done, json!({ "table": "visits", "saved": 2, "bad": 0 }));
