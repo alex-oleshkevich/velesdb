@@ -404,6 +404,9 @@ impl Schema {
                 bad(format!("channels.{c}"), "names are up to 28 lowercase letters, digits and _");
             }
         }
+        // Rules can be read without good names here, but not without good tables.
+        let around = out.len();
+        let mut bad = |at: String, p: &str| out.push(Problem { at, problem: p.into() });
         for (tn, t) in &self.tables {
             if !valid_name(tn) {
                 bad(tn.clone(), "names are up to 28 lowercase letters, digits and _");
@@ -519,7 +522,7 @@ impl Schema {
                 }
             }
         }
-        if out.is_empty() {
+        if out.len() == around {
             out.extend(crate::sql::rule_problems(self));
         }
         out

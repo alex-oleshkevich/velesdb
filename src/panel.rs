@@ -5,6 +5,8 @@ use crate::db::Who;
 use crate::error::{Error, Result};
 use crate::http::{Body2, Caller, St, redirect, set_cookie};
 use crate::jobs;
+use crate::services::{BlobStore, Disk};
+use crate::sql::Dialect;
 use crate::value::{Row, iso, now_ms};
 use anyhow::{Context, bail, ensure};
 use axum::extract::{Path, Query, State};
@@ -14,9 +16,9 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path as File, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,6 +28,8 @@ const FIRST_PORT: i64 = 18_100;
 const TOKEN_MS: i64 = 60_000;
 
 const FILE: &str = "compose.yaml";
+/// Where in its data folder a panel keeps a folder for each instance.
+const FOLDER: &str = "instances";
 const POSTGRES: &str = "pgvector/pgvector:0.8.3-pg18";
 /// A database of its own on the Postgres server of the team.
 const SHARED: &str = "Shared Postgres";
@@ -178,7 +182,7 @@ impl Panel {
             .timeout(Duration::from_secs(4))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        let folder = std::path::absolute(data)?.join("instances");
+        let folder = std::path::absolute(data)?.join(FOLDER);
         Ok(Panel { setup, folder, work: Mutex::default(), http })
     }
 }
@@ -363,6 +367,56 @@ async fn enter(State(app): St, c: Client, Query(t): Query<Token>) -> Result<Resp
     }
 }
 
+/// Bytes behind these paths. Links are followed, a file met twice counts once, and what cannot be read is left out:
+/// `lost+found` of a mounted volume must not blank the number.
+fn weigh(mut paths: Vec<PathBuf>) -> u64 {
+    let (mut seen, mut total) = (HashSet::new(), 0);
+    while let Some(path) = paths.pop() {
+        let Ok(m) = std::fs::metadata(&path) else { continue };
+        if !seen.insert((m.dev(), m.ino())) {
+            continue;
+        }
+        if !m.is_dir() {
+            total += m.len();
+        } else if let Ok(inside) = std::fs::read_dir(&path) {
+            paths.extend(inside.flatten().map(|e| e.path()));
+        }
+    }
+    total
+}
+
+/// Bytes of the data folder and of the database, wherever it is.
+async fn taken(app: &App) -> Result<i64> {
+    let mut paths = vec![app.config.data.clone()];
+    let database: i64 = match app.db.dialect() {
+        Dialect::Sqlite => {
+            // SQLite keeps its log beside the real file, not beside a link to it.
+            if let Ok(file) = std::fs::canonicalize(&app.config.database) {
+                let mut log = file.clone().into_os_string();
+                log.push("-wal");
+                paths.extend([file, log.into()]);
+            }
+            0
+        }
+        Dialect::Postgres => app.db.admin_read("select pg_database_size(current_database())", &[]).await?[0][0].int(),
+    };
+    let stored = tokio::task::spawn_blocking(move || weigh(paths)).await.map_err(Error::internal)?;
+    Ok(database + stored as i64)
+}
+
+/// A count over a big store goes on behind the answer: the panel gives up on a state after 4 seconds.
+async fn size(app: &Arc<App>) -> Option<i64> {
+    let own = app.clone();
+    let count = tokio::spawn(async move {
+        let Ok(_one) = own.sizing.try_lock() else { return };
+        if let Ok(n) = taken(&own).await {
+            *own.size.lock().expect("not poisoned") = Some(n);
+        }
+    });
+    let _ = tokio::time::timeout(Duration::from_secs(1), count).await;
+    *app.size.lock().expect("not poisoned")
+}
+
 async fn obey(State(app): St, Body2(t): Body2<Token>) -> Out {
     let o = take(&app, &t.token).await?;
     match o.what.as_str() {
@@ -380,6 +434,7 @@ async fn obey(State(app): St, Body2(t): Body2<Token>) -> Out {
             Ok(Json(json!({
                 "name": app.settings().name, "version": env!("CARGO_PKG_VERSION"), "requests": r[0][0].int(), "errors": r[0][1].int(),
                 "failed_jobs": r[0][2].int(), "people": r[0][3].int(), "backup": backup,
+                "size": size(&app).await,
             })))
         }
         "drop" => {
@@ -588,14 +643,63 @@ async fn add(State(app): St, c: Caller, Body2(n): Body2<New>) -> Out {
     done.map_err(|_| Error::internal("the new instance was not made"))?
 }
 
+fn good_name(name: &str) -> bool {
+    name.len() <= 40
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && !name.ends_with('-')
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// The compose files of the instances the panel made, by name. They hold passwords and keys: only a sealed copy takes them.
+pub async fn composes(app: &App, tx: &mut crate::db::Tx) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut files = BTreeMap::new();
+    let Some(p) = &app.panel else { return Ok(files) };
+    for r in tx.query("select name from _instances where host is not null", &[]).await? {
+        let path = p.folder.join(r[0].text()).join(FILE);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                files.insert(r[0].text(), text);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::warn!("the copy has no {}, it is gone", path.display());
+            }
+            Err(e) => return Err(anyhow::Error::from(e).context(format!("cannot read {}", path.display()))),
+        }
+    }
+    Ok(files)
+}
+
+/// Comes before the database is filled: a restore that cannot write stops while it can still be run again.
+pub fn compose_folders(data: &File, files: &BTreeMap<String, String>) -> anyhow::Result<()> {
+    for name in files.keys() {
+        ensure!(good_name(name), "the backup names an instance {name:?}");
+        let dir = data.join(FOLDER).join(name);
+        crate::app::private_dir(&dir).with_context(|| format!("cannot make {}", dir.display()))?;
+        if !dir.join(FILE).try_exists()? {
+            tempfile::tempfile_in(&dir).with_context(|| format!("cannot write into {}", dir.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// A file that is there stays: it is newer than the copy.
+pub async fn put_composes(data: &File, files: &BTreeMap<String, String>) -> anyhow::Result<()> {
+    let folder = Disk(data.join(FOLDER));
+    for (name, text) in files {
+        let path = folder.0.join(name).join(FILE);
+        if path.try_exists()? {
+            eprintln!("{} is there, the copy does not replace it", path.display());
+        } else {
+            folder.put(&format!("{name}/{FILE}"), text.clone().into_bytes()).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn register(app: &Arc<App>, who: &str, n: New) -> Out {
     let p = panel(app)?;
     let _one = app.migrating.lock().await;
-    let good = n.name.len() <= 40
-        && n.name.starts_with(|c: char| c.is_ascii_lowercase())
-        && !n.name.ends_with('-')
-        && n.name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    if !good {
+    if !good_name(&n.name) {
         return Err(Error::field("name", "is lowercase letters, digits and -"));
     }
     let known = all(app).await?;
@@ -1227,6 +1331,22 @@ mod tests {
             wanted: true,
             created_at: 0,
         }
+    }
+
+    #[test]
+    fn weighing_follows_links_and_passes_what_it_cannot_read() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (dir, far) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (data, locked) = (dir.path().to_path_buf(), dir.path().join("lost+found"));
+        std::fs::write(data.join("db"), [0; 10]).unwrap();
+        std::fs::write(far.path().join("copy"), [0; 100]).unwrap();
+        symlink(far.path(), data.join("backups")).unwrap();
+        symlink(&data, data.join("loop")).unwrap();
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // The database is named again, as a path of its own.
+        assert_eq!(weigh(vec![data.clone(), data.join("db"), data.join("gone")]), 110);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[tokio::test]

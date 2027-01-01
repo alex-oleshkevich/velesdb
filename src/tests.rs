@@ -1756,6 +1756,83 @@ async fn a_neighbour_cannot_keep_a_login_open() {
     assert_eq!(s.count(&format!("select count(*) from pg_roles where rolname = '{planted}'")).await, 1);
 }
 
+async fn a_panel_copy_keeps_the_compose_files(database: Option<&str>) {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Server::start_as(database, Some(setup())).await;
+    for name in ["shop", "gone", "blog"] {
+        let new = json!({ "name": name, "host": "docker", "database": "sqlite", "image": "velesdb.invalid/none:1" });
+        p.ok("POST", "/panel/instances", As::Admin, Some(new)).await;
+    }
+    let file = |data: &std::path::Path, name: &str| data.join("instances").join(name).join("compose.yaml");
+    let made = p._dir.path().join("data");
+    let blog = std::fs::read_to_string(file(&made, "blog")).unwrap();
+    let text = std::fs::read_to_string(file(&made, "shop")).unwrap() + "# edited by hand\n";
+    std::fs::write(file(&made, "shop"), &text).unwrap();
+    std::fs::remove_file(file(&made, "gone")).unwrap();
+
+    let (store, key) = (p.app.backups.as_ref(), backup::key(&p.app));
+    let name = backup::create(&p.app, store).await.unwrap();
+    for (part, _) in store.list("").await.unwrap() {
+        let raw = store.get(&part).await.unwrap().unwrap();
+        assert!(!raw.windows(14).any(|w| w == b"VELESDB_PANEL_"), "{part} is readable");
+    }
+
+    // A file that cannot be read stops the backup before anything goes out.
+    std::fs::create_dir(file(&made, "gone")).unwrap();
+    let parts = store.list("").await.unwrap().len();
+    assert!(backup::create(&p.app, store).await.is_err());
+    assert_eq!(store.list("").await.unwrap().len(), parts);
+
+    let restored = async |data: &std::path::Path| {
+        let db = data.join("velesdb.db");
+        backup::restore(store, &name, &key, db.to_str().unwrap(), data).await.unwrap();
+    };
+    let empty = tempfile::tempdir().unwrap();
+    restored(empty.path()).await;
+    assert_eq!(std::fs::read_to_string(file(empty.path(), "shop")).unwrap(), text);
+    let mode = std::fs::metadata(file(empty.path(), "shop")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(!file(empty.path(), "gone").exists());
+
+    let used = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(file(used.path(), "shop").parent().unwrap()).unwrap();
+    std::fs::write(file(used.path(), "shop"), "newer").unwrap();
+    std::fs::create_dir_all(file(used.path(), "blog").parent().unwrap()).unwrap();
+    restored(used.path()).await;
+    assert_eq!(std::fs::read_to_string(file(used.path(), "shop")).unwrap(), "newer");
+    assert_eq!(std::fs::read_to_string(file(used.path(), "blog")).unwrap(), blog, "a folder alone is no file");
+
+    // What cannot be written stops the restore before the database is filled, so the same call works later.
+    let blocked = tempfile::tempdir().unwrap();
+    std::fs::write(blocked.path().join("instances"), "").unwrap();
+    let db = blocked.path().join("velesdb.db");
+    let again = || backup::restore(store, &name, &key, db.to_str().unwrap(), blocked.path());
+    assert!(again().await.is_err());
+    std::fs::remove_file(blocked.path().join("instances")).unwrap();
+    let shop = file(blocked.path(), "shop").parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&shop).unwrap();
+    std::fs::set_permissions(&shop, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // Root writes there anyway.
+    if tempfile::tempfile_in(&shop).is_err() {
+        assert!(again().await.is_err());
+    }
+    std::fs::set_permissions(&shop, std::fs::Permissions::from_mode(0o700)).unwrap();
+    again().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panel_copy_keeps_the_compose_files_on_sqlite() {
+    a_panel_copy_keeps_the_compose_files(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panel_copy_keeps_the_compose_files_on_postgres() {
+    match std::env::var("VELESDB_TEST_PG") {
+        Ok(u) => a_panel_copy_keeps_the_compose_files(Some(&u)).await,
+        Err(_) => eprintln!("skipped: VELESDB_TEST_PG is not set"),
+    }
+}
+
 /// A panel with the test server as its Postgres, and one instance on it: its address for this machine and its name.
 async fn shared_instance(p: &Server, name: &str) -> (String, String) {
     let new = json!({ "name": name, "host": "docker", "database": "shared", "image": "velesdb.invalid/none:1" });
@@ -1955,6 +2032,44 @@ async fn only_a_new_project_is_adopted() {
     crate::panel::adopt(&app, "a.key", None).await.unwrap();
     assert_ne!(crate::panel::code(&app).await.unwrap(), "a.key", "the file must not undo `panel leave`");
 }
+
+both!(the_panel_learns_the_size_of_an_instance, s, {
+    let p = Server::start_as(None, Some(setup())).await;
+    let code = crate::panel::code(&s.app).await.unwrap();
+    p.ok("POST", "/panel/instances", As::Admin, Some(json!({ "name": "shop", "url": s.url, "code": code }))).await;
+    let size = async || {
+        let l = p.ok("GET", "/panel/instances", As::Admin, None).await;
+        l["data"][0]["state"]["size"].as_i64().unwrap_or_else(|| panic!("no size in {l}"))
+    };
+    let empty = size().await;
+    assert!(empty > 0);
+
+    let upload = async |byte: u8| {
+        let part = reqwest::multipart::Part::bytes(vec![byte; 8_000_000]).file_name("big.bin");
+        let form = reqwest::multipart::Form::new().part("file", part);
+        let r = s.http.post(format!("{}/files", s.url)).bearer_auth(&s.owner).multipart(form).send().await.unwrap();
+        assert!(r.status().is_success(), "{}", r.status());
+    };
+    upload(7).await;
+    let filled = size().await;
+    assert!(filled >= empty + 8_000_000, "{empty} {filled}");
+
+    s.ok("POST", "/admin/backups", As::Admin, None).await;
+    let saved = size().await;
+    assert!(saved >= filled + 8_000_000, "{filled} {saved}");
+
+    let at = begin(&s, &s.owner, 8_000_000).await;
+    assert_eq!(tus(&s, "PATCH", &at, &s.owner, &[("upload-offset", "0")], vec![9; 4_000_000]).await.0, 204);
+    let begun = size().await;
+    assert!(begun >= saved + 4_000_000, "an unfinished upload takes space too: {saved} {begun}");
+
+    // While one count runs, the answer carries what the last one found.
+    let busy = s.app.sizing.lock().await;
+    upload(8).await;
+    assert_eq!(size().await, begun);
+    drop(busy);
+    assert!(size().await >= begun + 8_000_000);
+});
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_panel_opens_its_instances() {
@@ -3560,6 +3675,28 @@ both!(visitor_can_update_a_field_outside_a_closed_key, s, {
     assert_eq!(s.send("PATCH", &at, As::Visitor, Some(json!({ "company": "C" }))).await.0, 403);
     s.ok("PATCH", &at, As::Visitor, Some(json!({ "note": "changed" }))).await;
     probe().await;
+});
+
+both!(a_channel_is_opened_with_a_reason, s, {
+    let mut n = (*s.app.schema()).clone();
+    n.channels.get_mut("room").unwrap().listen = Some("true".into());
+    let d = s.ok("POST", "/admin/schema/diff", As::Admin, Some(json!({ "schema": n }))).await;
+    assert_eq!(d["risky"], true);
+    let (code, e) = s.send("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    assert_eq!((code, &e["error"]["code"]), (422, &json!("reason")), "{e}");
+    assert!(e["error"]["fields"]["channels.room.listen"].is_string(), "{e}");
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n, "reason": "test" }))).await;
+    let found = s.ok("GET", "/admin/advisor", As::Admin, None).await;
+    let open = json!({ "level": "warning", "kind": "open", "at": "channels.room", "action": "listen" });
+    assert!(found["data"].as_array().unwrap().contains(&open), "{found}");
+    let who = s.ok("GET", "/admin/access", As::Admin, None).await["channels"][0].clone();
+    assert_eq!(who["roles"][0], json!({ "role": null, "listen": "always", "say": "never" }));
+
+    // A bad name elsewhere does not hide a bad rule.
+    n.roles.insert("Bad".into(), Default::default());
+    n.channels.get_mut("room").unwrap().listen = Some("nope(".into());
+    let at: Vec<String> = n.problems().into_iter().map(|p| p.at).collect();
+    assert_eq!(at, ["roles.Bad", "channels.room.listen"]);
 });
 
 both!(access_is_seen_tried_and_shut, s, {
