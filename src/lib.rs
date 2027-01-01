@@ -33,6 +33,7 @@ mod saved;
 mod schema;
 mod services;
 mod sql;
+mod strip;
 mod studio;
 mod track;
 mod tus;
