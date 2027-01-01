@@ -49,6 +49,9 @@ pub struct Manifest {
     /// The compose files of the instances of a panel, by name.
     #[serde(default)]
     compose: BTreeMap<String, String>,
+    /// The limits of those instances that have their own.
+    #[serde(default)]
+    limits: BTreeMap<String, String>,
     secret: String,
     pub rows: BTreeMap<String, u64>,
     parts: Vec<String>,
@@ -121,7 +124,7 @@ pub async fn create(app: &App, store: &dyn BlobStore) -> Result<String> {
     let mut w = Writer { store, key: &key, name: &name, buf: vec![], parts: vec![] };
     let mut tx = app.db.read(Who::Admin).await?;
     // Before the first part goes out: a file that cannot be read must not leave parts without a manifest.
-    let compose = crate::panel::composes(app, &mut tx).await?;
+    let [compose, limits] = crate::panel::composes(app, &mut tx).await?;
     let scope = app.scope(&schema, None);
     let mut rows = BTreeMap::new();
     for table in schema.tables.keys() {
@@ -198,6 +201,7 @@ pub async fn create(app: &App, store: &dyn BlobStore) -> Result<String> {
         settings: app.state("settings").await?,
         state,
         compose,
+        limits,
         secret: crypto::hex(&app.secret),
         rows,
         parts: w.parts,
@@ -392,6 +396,7 @@ pub async fn restore(
         (0..m.secret.len() / 2).filter_map(|k| u8::from_str_radix(m.secret.get(k * 2..k * 2 + 2)?, 16).ok()).collect();
     ensure!(raw.len() == 32, "the backup holds a damaged secret");
     crate::panel::compose_folders(data, &m.compose)?;
+    crate::panel::compose_folders(data, &m.limits)?;
     let db = Db::open(database, &raw).await?;
     load(&db, store, name, key, &m).await?;
     let files = crate::services::Disk(data.join("files"));
@@ -399,7 +404,7 @@ pub async fn restore(
         let body = open_blob(store, sha, key).await?;
         files.put(&crate::files::blob_key(sha), body).await?;
     }
-    crate::panel::put_composes(data, &m.compose).await?;
+    crate::panel::put_composes(data, [&m.compose, &m.limits]).await?;
     // Last: with it in place the folder counts as a project.
     write_secret(&secret, &raw)?;
     Ok(m)

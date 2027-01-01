@@ -1485,7 +1485,7 @@ const newInstance = (l) => [
     { name: 'address', label: 'Address', ph: l.address },
     { name: 'database', label: 'Database', type: 'select', options: [['sqlite', 'SQLite'], ['postgres', 'New Postgres'], ...(l.postgres ? [['shared', `New database on ${l.postgres}`]] : []), ['existing', 'Existing Postgres']] },
     { name: 'database_url', label: 'Postgres address', ph: 'postgres://user:password@host/name', when: 'database=existing' },
-    ...limitFields({}),
+    ...limitFields(),
     { name: 'image', label: 'Image', ph: l.image },
     { name: 'origins', label: 'Allowed origins', ph: 'https://app.example.com' },
     { name: 'file_limit_mb', label: 'File limit, MB', type: 'number', value: 50 },
@@ -1493,7 +1493,9 @@ const newInstance = (l) => [
     { name: 'analytics', label: 'Analytics', type: 'bool', value: false },
 ];
 const limitsOf = ({ memory_mb, cpus, disk_mb }) => Object.fromEntries(Object.entries({ memory_mb, cpus, disk_mb }).map(([k, v]) => [k, v ? Number(v) : null]));
-const limitFields = (now) => [['memory_mb', 'Memory limit, MB'], ['cpus', 'CPU limit'], ['disk_mb', 'Disk limit, MB']].map(([name, label]) => ({ name, label, type: 'number', ph: 'none', value: now[name] ?? '', ...(name === 'cpus' && { step: '0.1' }) }));
+// `now` has what the panel set: `compose.yaml` rules the rest, and 0 is no limit.
+const limitFields = (now) => [['memory_mb', 'Memory limit, MB'], ['cpus', 'CPU limit'], ['disk_mb', 'Disk limit, MB']].map(([name, label]) => ({ name, label, type: 'number', ph: now && now[name] == null && name !== 'disk_mb' ? 'as in compose.yaml' : 'none', value: now?.[name] || '', ...(name === 'cpus' && { step: '0.1' }) }));
+const limit = (label, n, say) => (n == null ? [] : [[label, n ? say(n) : 'none']]);
 const makeInstance = ({ memory_mb, cpus, disk_mb, origins, file_limit_mb, sign_up, analytics, ...v }) =>
     post('/panel/instances', {
         ...v,
@@ -1502,7 +1504,7 @@ const makeInstance = ({ memory_mb, cpus, disk_mb, origins, file_limit_mb, sign_u
     });
 /** The proxy of Uncloud drops requests while a service comes or goes. */
 const instances = () => get('/panel/instances').catch((e) => (e.status ? Promise.reject(e) : new Promise((ok) => setTimeout(ok, 1500)).then(() => get('/panel/instances'))));
-const DOING = { start: 'Starting', restart: 'Restarting', stop: 'Stopping', remove: 'Removing' };
+const DOING = { start: 'Starting', restart: 'Restarting', stop: 'Stopping', remove: 'Removing', limits: 'Applying' };
 const lack = (text) => html`<div class="note">${icon('circle-alert')}<span>${text}</span></div>`;
 screens.instances = async ([id]) => {
     const l = await instances();
@@ -1543,7 +1545,12 @@ screens.instances = async ([id]) => {
             start: run('start'),
             stop: () => sure(`Stop ${it.name}`, 'Stop', () => post(`/panel/instances/${id}/stop`)).then((ok) => ok && draw()),
             restart: run('restart'),
-            limits: () => ask(`Limits of ${it.name}`, limitFields(it.limits), 'Apply', (v) => post(`/panel/instances/${id}/limits`, limitsOf(v))).then((ok) => ok && draw()),
+            limits: () => {
+                // Only what was changed goes out: another owner may have set the rest meanwhile.
+                const changed = (v) => Object.fromEntries(Object.entries(v).filter(([k, x]) => x !== String(it.limits[k] || '')).map(([k, x]) => [k, Number(x || 0)]));
+                const note = it.wanted ? [lack('A change of memory or CPU restarts it')] : [];
+                return ask(`Limits of ${it.name}`, [...note, ...limitFields(it.limits)], 'Apply', (v) => post(`/panel/instances/${id}/limits`, changed(v))).then((ok) => ok && draw());
+            },
             drop: () => sure(`Remove ${it.name}`, 'Remove', () => api('DELETE', `/panel/instances/${id}`)).then(async (r) => {
                     if (!r) return;
                     if (r.folder) await new Promise((ok) => show('Data kept', kv([...(r.database ? [['Database', mono(r.database)]] : []), ['Volumes', mono(r.volumes.join('\n'))], ['Folder', mono(r.folder)]])).addEventListener('close', ok));
@@ -1572,8 +1579,9 @@ screens.instances = async ([id]) => {
             ['Address', it.url],
             ...(it.host ? [['Host', HOSTS(it.host)], ['Database', it.database]] : []),
             ...(it.port ? [['Port', it.port]] : []),
-            ...(it.limits?.memory_mb ? [['Memory limit', `${num(it.limits.memory_mb)} MB`]] : []),
-            ...(it.limits?.cpus ? [['CPU limit', it.limits.cpus]] : []),
+            ...limit('Memory limit', it.limits?.memory_mb, (n) => `${num(n)} MB`),
+            ...limit('CPU limit', it.limits?.cpus, num),
+            ...limit('Disk limit', it.limits?.disk_mb, (n) => size(n * 1e6)),
             ...(it.state ? [['Project', it.state.name], ['Version', it.state.version], ['Requests, 24 h', num(it.state.requests)], ['Failed, 24 h', num(it.state.errors)], ['Failed jobs', num(it.state.failed_jobs)], ['Users', num(it.state.people)], ...(it.state.size != null ? [['Size', taken(it)]] : []), ['Backup', back(it)]] : []),
             ['Added', when(it.created_at)],
         ])}${it.error && html`${sec('Error')}<div class="pre bad">${it.error}</div>`}${can('owner') && !it.busy && html`<div class="end">${btn('Remove', { k: 'd', do: 'drop' })}</div>`}`,
