@@ -1052,19 +1052,20 @@ async fn measure_postgres(db: &Db, old: &Schema, m: &Migration) -> Res<Measured>
 /// Copies the tables a migration writes, those of the schema and two of the service, and puts them first on the path.
 /// What was made by hand beside them stays out. Constraints come after the rows, so that `not valid` stays so.
 async fn copy_tables(tx: &mut Tx, old: &Schema) -> Res<()> {
-    let ours: Vec<String> = old.tables.keys().map(String::as_str).chain(["_files", "_history"]).map(quote).collect();
-    let (ours, count) = (ours.join(", "), ours.len());
+    let names: Vec<&str> = old.tables.keys().map(String::as_str).chain(["_files", "_history"]).collect();
+    let ours = names.iter().map(|n| quote(n)).collect::<Vec<_>>().join(", ");
     let mine = |c: &str| format!("{c}.relnamespace = 'public'::regnamespace and {c}.relname in ({ours})");
     // Read while `public` is on the path, so that the definitions name no schema.
     let tables = format!(
-        "select c.oid::regclass::text, string_agg(quote_ident(a.attname), ', ' order by a.attnum)
+        "select c.oid::regclass::text, string_agg(quote_ident(a.attname), ', ' order by a.attnum), c.relname::text
          from pg_class c join pg_attribute a
            on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped and a.attgenerated = ''
          where c.relkind = 'r' and {} group by c.oid order by c.oid",
         mine("c")
     );
     let tables = tx.query(&tables, &[]).await?;
-    ensure!(tables.len() == count, "a table of the schema was changed by hand");
+    let gone: Vec<&str> = names.into_iter().filter(|n| !tables.iter().any(|r| r[2].text() == *n)).collect();
+    ensure!(gone.is_empty(), "{} was changed by hand", gone.join(", "));
     // A unique index that a failed build left invalid holds nothing: it is copied under its name, not unique.
     let indexes = format!(
         "select case when i.indisvalid then pg_get_indexdef(i.indexrelid)
@@ -1086,17 +1087,18 @@ async fn copy_tables(tx: &mut Tx, old: &Schema) -> Res<()> {
     // migration touches when a large database makes a check too slow.
     for r in &tables {
         let (t, columns) = (r[0].text(), r[1].text());
-        tx.batch(&format!(
+        let fill = format!(
             "create table {t} (like public.{t} including all excluding indexes excluding constraints);
              insert into {t} ({columns}) overriding system value select {columns} from only public.{t}"
-        ))
-        .await?;
+        );
+        tx.batch(&fill).await.map_err(|e| anyhow::anyhow!("{t}: {e}"))?;
     }
     for r in &indexes {
         tx.batch(&r[0].text().replacen(" ON public.", " ON ", 1)).await?;
     }
     for r in &constraints {
-        tx.batch(&format!("alter table {} add constraint {} {}", r[0].text(), r[1].text(), r[2].text())).await?;
+        let (t, add) = (r[0].text(), format!("add constraint {} {}", r[1].text(), r[2].text()));
+        tx.batch(&format!("alter table {t} {add}")).await.map_err(|e| anyhow::anyhow!("{t}: {e}"))?;
     }
     Ok(())
 }

@@ -2514,7 +2514,10 @@ both!(a_check_runs_on_a_copy_while_writes_go_on, s, {
     if !matches!(s.app.db.dialect(), crate::sql::Dialect::Sqlite) {
         s.app.db.admin("drop table photos cascade", &[]).await.unwrap();
         let r = check(json!({ "schema": n })).await;
-        assert!(r.get("error").is_none() && r["unmeasured"].as_str().unwrap().contains("by hand"), "{r}");
+        assert!(
+            r.get("error").is_none() && r["unmeasured"].as_str().unwrap().ends_with("photos was changed by hand"),
+            "{r}"
+        );
     }
     if s.app.db.dialect() == crate::sql::Dialect::Postgres {
         assert_eq!(s.count("select count(*) from pg_namespace where nspname = '_velesdb_copy'").await, 0);
