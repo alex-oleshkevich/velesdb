@@ -251,7 +251,7 @@ async fn load(
     let used = db.admin_read("select count(*) from \"users\"", &[]).await?[0][0].int();
     ensure!(base == Schema::base() && used == 0, "this database is not empty");
     let step = Migration::diff(&base, &schema, vec![], vec![])?;
-    migrate::run(db, &base, "restore", &step, false).await?;
+    migrate::run(db, &base, "restore", &step).await?;
     let mut tx = db.write(Who::Admin).await?;
     tx.without_links().await?;
     if d == Dialect::Postgres {
@@ -427,8 +427,7 @@ async fn open_blob(store: &dyn BlobStore, sha: &str, key: &[u8; 32]) -> Result<V
 /// Loads a backup into a throwaway database and opens every file: the only proof that it restores.
 pub async fn check(store: &dyn BlobStore, name: &str, key: &[u8; 32], dir: &Path) -> Result<Manifest> {
     let m = manifest(store, name, key).await?;
-    let tmp = Tmp(dir.join(format!("check-{}", crypto::hex(&crypto::random::<6>()))));
-    crate::app::private_dir(&tmp.0)?;
+    let tmp = Tmp::new(dir)?;
     let db = Db::open(tmp.0.join("check.db").to_str().context("the path is not text")?, &[0; 32]).await?;
     load(&db, store, name, key, &m).await?;
     for sha in &m.blobs {
@@ -438,7 +437,15 @@ pub async fn check(store: &dyn BlobStore, name: &str, key: &[u8; 32], dir: &Path
 }
 
 /// Holds readable data, so it goes even when the check is cut short.
-struct Tmp(std::path::PathBuf);
+pub(crate) struct Tmp(pub(crate) std::path::PathBuf);
+
+impl Tmp {
+    pub(crate) fn new(dir: &Path) -> std::io::Result<Tmp> {
+        let tmp = Tmp(dir.join(format!("check-{}", crypto::hex(&crypto::random::<6>()))));
+        crate::app::private_dir(&tmp.0)?;
+        Ok(tmp)
+    }
+}
 
 impl Drop for Tmp {
     fn drop(&mut self) {

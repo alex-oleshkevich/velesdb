@@ -2387,17 +2387,144 @@ both!(raw_sql_needs_proof_and_a_trial_leaves_nothing, s, {
     let check = async |sql: &str| s.send("POST", "/admin/schema/check", As::Admin, raw(sql)).await;
     let (st, r) = check("update visits set title = 'new'").await;
     assert!(st == 200 && r.get("error").is_none(), "{r}");
+    // On Postgres the copy is inside the database in use, so SQL of your own is not run there.
+    let tried = s.app.db.dialect() == crate::sql::Dialect::Sqlite;
+    assert_eq!((r["took_ms"].is_number(), r["unmeasured"].is_string()), (tried, !tried), "{r}");
     for sql in [
         "update visits set title = 'new'; commit",
         "update visits set title = 'new'; commit; begin",
         "update visits set title = 'new'; rollback",
         "update visits set title = 'new'; begin",
     ] {
-        assert!(check(sql).await.1["error"].is_string(), "{sql}");
+        assert_eq!(check(sql).await.1["error"].is_string(), tried, "{sql}");
+        assert_eq!(s.send("POST", "/admin/schema/apply", As::Admin, raw(sql)).await.0, 422, "{sql}");
     }
     assert_eq!(s.titles("title != null", As::Admin).await, ["old"]);
     s.app.db.admin("update _sessions set sudo_at = 0", &[]).await.unwrap();
     assert_eq!(check("update visits set title = 'new'").await.0, 403);
+});
+
+both!(a_check_runs_on_a_copy_while_writes_go_on, s, {
+    // What the copy has to carry: a search index, history, a computed column and links between tables.
+    let mut n = (*s.app.schema()).clone();
+    let v = n.tables.get_mut("visits").unwrap();
+    v.options.search = vec!["title".into()];
+    v.options.history = Some(30);
+    v.fields.insert("twice".into(), toml::from_str("type = 'float'\ncomputed = 'record.hours * 2'").unwrap());
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    for code in ["1", "2"] {
+        let row = json!({ "title": "same", "code": code, "hours": 1.5 });
+        let v = s.ok("POST", "/api/visits", As::Admin, Some(row)).await;
+        s.ok("POST", "/api/photos", As::Admin, Some(json!({ "visit": v["id"] }))).await;
+    }
+
+    // Somebody in the middle of a write.
+    let mut held = s.app.db.write(crate::db::Who::Admin).await.unwrap();
+    held.query("update visits set title = 'held'", &[]).await.unwrap();
+    let check = async |b: Value| {
+        let sent = s.ok("POST", "/admin/schema/check", As::Admin, Some(b));
+        tokio::time::timeout(std::time::Duration::from_secs(20), sent).await.expect("a check does not wait for writes")
+    };
+
+    let mut unique = n.clone();
+    unique.tables.get_mut("visits").unwrap().fields["title"].unique = true;
+    let r = check(json!({ "schema": unique })).await;
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("create unique index")), "two rows have one title: {r}");
+
+    let mut next = n.clone();
+    next.tables.get_mut("visits").unwrap().fields["price"] = toml::from_str("type = 'text'").unwrap();
+    let pictures = next.tables.remove("photos").unwrap();
+    next.tables.insert("pictures".into(), pictures);
+    let r = check(json!({ "schema": next, "rename_table": [{ "from": "photos", "to": "pictures" }] })).await;
+    assert!(r.get("error").is_none() && r["took_ms"].is_number(), "{r}");
+    drop(held);
+    assert_eq!(*s.app.schema(), n, "a check changes nothing");
+
+    // A row and what links to it come between two tables of the copy. Tables go as they were made: filling `gate`
+    // stops the copy with `customers` done and `kid` still to come. SQLite copies the file as of one moment.
+    if s.app.db.dialect() == crate::sql::Dialect::Postgres {
+        for sql in [
+            "create function held() returns int language plpgsql immutable as $$ begin perform pg_advisory_xact_lock(7); return 1; end $$",
+            "create table gate (a int, b int generated always as (held()) stored)",
+            "insert into gate (a) values (1)",
+            "create table kid (parent text references customers (id))",
+        ] {
+            s.app.db.admin(sql, &[]).await.unwrap();
+        }
+        let mut late = s.app.db.write(crate::db::Who::Admin).await.unwrap();
+        late.batch("select pg_advisory_xact_lock(7)").await.unwrap();
+        let add = async {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            for sql in [
+                "insert into customers (id, created_at, updated_at, name) values ('late', now(), now(), 'late')",
+                "insert into kid (parent) values ('late')",
+            ] {
+                late.batch(sql).await.unwrap();
+            }
+            late.commit().await.unwrap();
+        };
+        let (r, ()) = tokio::join!(check(json!({ "schema": next })), add);
+        assert!(r.get("error").is_none(), "{r}");
+    }
+
+    // A view is tried: one that only reads needs no copy, and one that a change would break is named.
+    let mut seen = n.clone();
+    let view = "sql = 'select id, twice from visits'\n[fields.twice]\ntype = 'float'";
+    seen.views.insert("doubles".into(), toml::from_str(view).unwrap());
+    let r = check(json!({ "schema": seen })).await;
+    assert!(r.get("error").is_none() && r["took_ms"] == 0, "{r}");
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": seen }))).await;
+    let mut gone = seen.clone();
+    gone.tables.get_mut("visits").unwrap().fields.shift_remove("twice");
+    let r = check(json!({ "schema": gone })).await;
+    assert!(r["error"].as_str().is_some_and(|e| e.starts_with("view doubles")), "{r}");
+    let mut n = seen;
+
+    // An index removed by hand is not made again, also not on the copy.
+    s.app.db.admin("drop index \"visits.code.key\"", &[]).await.unwrap();
+    s.app.db.admin("update visits set code = 'twin'", &[]).await.unwrap();
+    // A table made by hand whose rows Postgres keeps in parts, linked to a table that is copied.
+    if !matches!(s.app.db.dialect(), crate::sql::Dialect::Sqlite) {
+        for sql in [
+            "create table parted (k int, visit text references visits (id)) partition by list (k)",
+            "create table parted_1 partition of parted for values in (1)",
+            // A link to rows in parts has one more entry in the catalog for each part.
+            "create table shelf (k int primary key) partition by list (k)",
+            "create table shelf_1 partition of shelf for values in (1)",
+            "create table shelf_2 partition of shelf for values in (2)",
+            "create table book (k int references shelf (k))",
+            "insert into shelf values (1)",
+            "insert into book values (1)",
+            // Constraints that the rows there do not keep: Postgres lets them be.
+            "alter table visits add constraint nobody check (title = 'nobody') not valid",
+            "create unique index halfway on customers (company)",
+            "update pg_index set indisvalid = false, indisready = false where indexrelid = 'halfway'::regclass",
+            "insert into customers (id, created_at, updated_at, name, company) values ('c1', now(), now(), 'a', 'same')",
+            "insert into customers (id, created_at, updated_at, name, company) values ('c2', now(), now(), 'b', 'same')",
+        ] {
+            s.app.db.admin(sql, &[]).await.unwrap();
+        }
+    }
+    let more = &mut n;
+    more.tables.get_mut("photos").unwrap().fields.insert("credit".into(), toml::from_str("type = 'text'").unwrap());
+    let r = check(json!({ "schema": n })).await;
+    assert!(r.get("error").is_none() && r["took_ms"].is_number(), "{r}");
+
+    // A table of the schema that is not what the schema says leaves nothing to copy: that says nothing of the change.
+    if !matches!(s.app.db.dialect(), crate::sql::Dialect::Sqlite) {
+        s.app.db.admin("drop table photos cascade", &[]).await.unwrap();
+        let r = check(json!({ "schema": n })).await;
+        assert!(
+            r.get("error").is_none() && r["unmeasured"].as_str().unwrap().ends_with("photos was changed by hand"),
+            "{r}"
+        );
+    }
+    if s.app.db.dialect() == crate::sql::Dialect::Postgres {
+        assert_eq!(s.count("select count(*) from pg_namespace where nspname = '_velesdb_copy'").await, 0);
+    } else {
+        let left = std::fs::read_dir(&s.app.config.data).unwrap().map(|f| f.unwrap().file_name());
+        assert!(left.into_iter().all(|f| !f.to_string_lossy().starts_with("check-")));
+    }
 });
 
 both!(renames_undo_and_index_names, s, {
@@ -4953,7 +5080,7 @@ async fn takes(schema: &Schema) {
         let db = crate::db::Db::open(&url, &[0; 32]).await.unwrap();
         let base = crate::migrate::prepare(&db).await.unwrap();
         let m = crate::migrate::Migration::diff(&base, schema, vec![], vec![]).unwrap();
-        crate::migrate::run(&db, &base, "start", &m, false).await.unwrap();
+        crate::migrate::run(&db, &base, "start", &m).await.unwrap();
     }
 }
 

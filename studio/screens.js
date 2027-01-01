@@ -1137,7 +1137,7 @@ screens.changes = async ([n]) => {
             drop: () => sure(`Discard ${n}`, 'Discard', () => api('DELETE', `/admin/changes/${enc(n)}`)).then(async (ok) => ok && (mine && setChange(''), await loadSchema(), go('changes'))),
             check: async () => {
                 const r = await post('/admin/schema/check', { migration: c.migration });
-                show('Check', html`${r.error ? html`<div class="note bad"><span>${r.error}</span></div>` : kv([['Took', `${num(r.took_ms)} ms`]])}${code((r.sql || []).join('\n'), 'sql')}`);
+                show('Check', html`${r.error ? html`<div class="note bad"><span>${r.error}</span></div>` : kv([['Writes wait', r.unmeasured ? `Not measured: ${r.unmeasured}` : `${num(r.took_ms)} ms`]])}${code((r.sql || []).join('\n'), 'sql')}`);
             },
             apply: () =>
                 ask(`Apply ${n}`, opens ? [{ name: 'reason', label: 'Why is it open to everyone' }] : [], 'Apply', (v) => post(`/admin/changes/${enc(n)}/apply`, { reason: v.reason || '', hash: c.hash })).then(

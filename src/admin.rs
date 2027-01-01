@@ -324,7 +324,7 @@ async fn schema_diff(State(app): St, c: Caller, Body2(s): Body2<Step>) -> Out {
     report(&app, &migration_of(&app, &s)?).map(Json)
 }
 
-/// Runs the migration for real and rolls it back, so what it says is what will happen.
+/// Runs the migration on a copy of the data and says what it will do and how long writes would wait.
 async fn schema_check(State(app): St, c: Caller, Body2(s): Body2<Step>) -> Out {
     let who = admin(&c, "developer")?;
     let m = migration_of(&app, &s)?;
@@ -335,10 +335,13 @@ async fn schema_check(State(app): St, c: Caller, Body2(s): Body2<Step>) -> Out {
     let mut r = report(&app, &m)?;
     if r["problems"].as_array().is_some_and(Vec::is_empty) {
         let _one = app.migrating.lock().await;
-        match migrate::run(&app.db, &app.schema(), "check", &m, true).await {
-            Ok(o) => {
-                r["sql"] = json!(o.sql);
-                r["took_ms"] = o.took_ms.into();
+        match migrate::measure(&app.db, &app.schema(), &m, &app.config.data).await {
+            Ok((sql, took)) => {
+                r["sql"] = json!(sql);
+                match took {
+                    Ok(ms) => r["took_ms"] = ms.into(),
+                    Err(why) => r["unmeasured"] = why.into(),
+                }
             }
             Err(e) => r["error"] = format!("{e:#}").into(),
         }
@@ -420,7 +423,7 @@ pub async fn apply(app: &App, who: &str, name: &str, m: &Migration, reason: &str
             }
         },
     };
-    let o = migrate::run(&app.db, &old, name, m, false).await.map_err(wrong)?;
+    let o = migrate::run(&app.db, &old, name, m).await.map_err(wrong)?;
     app.set_schema(o.schema);
     if !m.rename_table.is_empty() {
         let mut s = (*app.settings()).clone();
@@ -2202,7 +2205,7 @@ async fn import(State(app): St, c: Caller, Path(t): Path<String>, Body2(i): Body
 }
 
 /// Applies migrations from a folder that this database does not have yet, in the order of their names.
-pub async fn apply_folder(app: &App, dir: &std::path::Path, trial: bool) -> anyhow::Result<Vec<String>> {
+pub async fn apply_folder(app: &App, dir: &std::path::Path) -> anyhow::Result<Vec<String>> {
     let mut files: Vec<_> = match std::fs::read_dir(dir) {
         Ok(d) => {
             d.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "toml")).collect()
@@ -2224,11 +2227,6 @@ pub async fn apply_folder(app: &App, dir: &std::path::Path, trial: bool) -> anyh
             continue;
         }
         let _one = app.migrating.lock().await;
-        if trial {
-            migrate::run(&app.db, &app.schema(), &name, &m, true).await.with_context(|| name.clone())?;
-            done.push(name);
-            break;
-        }
         apply(app, "cli", &name, &m, "file").await.map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
         done.push(name);
     }

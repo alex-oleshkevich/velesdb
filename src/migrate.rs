@@ -7,6 +7,7 @@ use crate::value::{Val, decode, encode, now_ms};
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
+use std::path::Path;
 
 /// One step of a project from schema to schema. The parts always run in the order of the fields here.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -748,7 +749,6 @@ pub struct Outcome {
     pub schema: Schema,
 }
 
-/// Runs a migration in one transaction. A trial does everything and leaves nothing.
 /// Ours on SQLite. They come back with `ddl::sqlite_events`.
 pub async fn drop_triggers(tx: &mut Tx) -> Res<()> {
     let sql = "select name from sqlite_master where type = 'trigger' and name like 'velesdb\\_%' escape '\\'";
@@ -786,6 +786,11 @@ async fn need_pgvector(tx: &mut Tx) -> Res<()> {
             "a vector field needs the extension pgvector, let an administrator run this in the database: {PGVECTOR}"
         )
     })
+}
+
+fn views_only(m: &Migration) -> bool {
+    !(m.set_view.is_empty() && m.drop_view.is_empty())
+        && Migration { set_view: vec![], drop_view: vec![], ..m.clone() }.is_empty()
 }
 
 /// The database takes each view the migration may have broken, tried on no rows.
@@ -841,24 +846,17 @@ pub async fn guard(tx: &mut Tx, db: &Db, s: &Schema) -> Res<()> {
     after_tables(tx, db, s).await
 }
 
-pub async fn run(db: &Db, old: &Schema, name: &str, m: &Migration, trial: bool) -> Res<Outcome> {
-    step(db, old, name, m, None, trial).await
+pub async fn run(db: &Db, old: &Schema, name: &str, m: &Migration) -> Res<Outcome> {
+    step(db, old, name, m, None).await
 }
 
 /// A migration for what the database already has: only `sql` runs, and the database is taken as it then is. `seen` is
 /// the mark of the changes by hand that it says.
 pub async fn record(db: &Db, old: &Schema, name: &str, m: &Migration, sql: Vec<String>, seen: String) -> Res<Outcome> {
-    step(db, old, name, m, Some((sql, seen)), false).await
+    step(db, old, name, m, Some((sql, seen))).await
 }
 
-async fn step(
-    db: &Db,
-    old: &Schema,
-    name: &str,
-    m: &Migration,
-    given: Option<(Vec<String>, String)>,
-    trial: bool,
-) -> Res<Outcome> {
+async fn step(db: &Db, old: &Schema, name: &str, m: &Migration, given: Option<(Vec<String>, String)>) -> Res<Outcome> {
     let new = m.apply_to(old)?;
     let problems = new.problems();
     if !problems.is_empty() {
@@ -872,9 +870,7 @@ async fn step(
     // Views are no objects of the database, so a change of views alone leaves it be. That is also the way out when a
     // table was changed by hand under a view, as its indexes and policies could not be made again until it is recorded.
     // Asked of the migration, not of the schemas: a column dropped and made again ends at the same schema.
-    let views_only = seen.is_none()
-        && !(m.set_view.is_empty() && m.drop_view.is_empty())
-        && Migration { set_view: vec![], drop_view: vec![], ..m.clone() }.is_empty();
+    let views_only = seen.is_none() && views_only(m);
     if views_only {
         sql.clear();
     }
@@ -886,38 +882,70 @@ async fn step(
         Some(seen) => {
             ensure!(crate::drift::mark(&hand) == *seen, "the database changed since you looked at it")
         }
-        // An index removed by hand stays removed: making it again would undo that for a migration about something else.
-        None => {
-            let removed: Vec<String> = hand
-                .iter()
-                .filter(|c| c.item.kind == "index" && c.now.is_none())
-                .map(|c| format!("index if not exists {} on ", ident(&c.item.name)))
-                .collect();
-            sql.retain(|s| !removed.iter().any(|r| s.contains(r)));
-        }
+        None => leave_removed(&mut sql, &hand),
     }
-    // What was changed by hand may be what stands in the way.
-    let why = |e: anyhow::Error| {
-        if hand.is_empty() {
-            return e;
-        }
-        let what: Vec<String> = hand.iter().map(crate::drift::Change::text).collect();
-        anyhow::anyhow!(
-            "{}. Changed by hand: {}; record or revert it first, in the studio under Changes",
-            e.root_cause(),
-            what.join(", ")
-        )
-    };
     if !views_only {
         unguard(&mut tx, db).await?;
     }
-    if db.dialect() == Dialect::Postgres && new.has_vectors() {
-        need_pgvector(&mut tx).await?;
+    change(&mut tx, old, &new, m, &sql, &hand).await?;
+    if !views_only {
+        guard(&mut tx, db, &new).await.map_err(|e| by_hand(&hand, e))?;
     }
-    let raw: Vec<String> = m.raw.iter().filter_map(|r| r.sql(db.dialect())).collect();
-    for s in &sql {
+    try_views(&mut tx, db, old, &new, m).await.map_err(|e| match seen {
+        Some(_) => anyhow::anyhow!("{e}; delete the view first, then record"),
+        None => by_hand(&hand, e),
+    })?;
+    save_schema(&mut tx, &new).await?;
+    if seen.is_some() {
+        crate::drift::check_record(&mut tx, db.dialect(), old, &new).await?;
+        crate::drift::accept(&mut tx, db.dialect()).await?;
+    } else {
+        crate::drift::keep(&mut tx, db.dialect(), &before).await?;
+    }
+    let took_ms = now_ms() - start;
+    let body = m.to_toml();
+    tx.query(
+        "insert into _migrations (name, hash, body, schema, at, took_ms) values ($1, $2, $3, $4, $5, $6)",
+        &[
+            name.into(),
+            crate::crypto::sha(&body).into(),
+            body.into(),
+            old.to_toml().into(),
+            now_ms().into(),
+            took_ms.into(),
+        ],
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Outcome { took_ms, sql, schema: new })
+}
+
+/// An index removed by hand stays removed: making it again would undo that for a migration about something else.
+fn leave_removed(sql: &mut Vec<String>, hand: &[crate::drift::Change]) {
+    let removed: Vec<String> = hand
+        .iter()
+        .filter(|c| c.item.kind == "index" && c.now.is_none())
+        .map(|c| format!("index if not exists {} on ", ident(&c.item.name)))
+        .collect();
+    sql.retain(|s| !removed.iter().any(|r| s.contains(r)));
+}
+
+/// What a migration does to the data. A trial on a copy runs the same, so it takes as long.
+async fn change(
+    tx: &mut Tx,
+    old: &Schema,
+    new: &Schema,
+    m: &Migration,
+    sql: &[String],
+    hand: &[crate::drift::Change],
+) -> Res<()> {
+    if tx.dialect() == Dialect::Postgres && new.has_vectors() {
+        need_pgvector(tx).await?;
+    }
+    let raw: Vec<String> = m.raw.iter().filter_map(|r| r.sql(tx.dialect())).collect();
+    for s in sql {
         let done = if raw.contains(s) { tx.raw(s).await } else { tx.batch(s).await };
-        done.with_context(|| s.trim().to_string()).map_err(why)?;
+        done.with_context(|| s.trim().to_string()).map_err(|e| by_hand(hand, e))?;
     }
     for r in &m.rename_table {
         tx.query(
@@ -941,43 +969,138 @@ async fn step(
             tx.query(sql, &[t.clone().into(), f.clone().into()]).await?;
         }
     }
-    crate::history::follow(&mut tx, m, &m.renamed(old)?).await?;
-    crate::files::mark(&mut tx, &new).await?;
-    if db.dialect() == Dialect::Postgres {
-        check_text(&mut tx, old, m).await?;
+    crate::history::follow(tx, m, &m.renamed(old)?).await?;
+    crate::files::mark(tx, new).await?;
+    if tx.dialect() == Dialect::Postgres {
+        check_text(tx, old, m).await?;
     }
-    if !views_only {
-        guard(&mut tx, db, &new).await.map_err(why)?;
+    Ok(())
+}
+
+/// What was changed by hand may be what stands in the way.
+fn by_hand(hand: &[crate::drift::Change], e: anyhow::Error) -> anyhow::Error {
+    if hand.is_empty() {
+        return e;
     }
-    try_views(&mut tx, db, old, &new, m).await.map_err(|e| match seen {
-        Some(_) => anyhow::anyhow!("{e}; delete the view first, then record"),
-        None => why(e),
-    })?;
-    save_schema(&mut tx, &new).await?;
-    if seen.is_some() {
-        crate::drift::check_record(&mut tx, db.dialect(), old, &new).await?;
-        crate::drift::accept(&mut tx, db.dialect()).await?;
-    } else {
-        crate::drift::keep(&mut tx, db.dialect(), &before).await?;
+    let what: Vec<String> = hand.iter().map(crate::drift::Change::text).collect();
+    anyhow::anyhow!(
+        "{}. Changed by hand: {}; record or revert it first, in the studio under Changes",
+        e.root_cause(),
+        what.join(", ")
+    )
+}
+
+/// The SQL of a migration and how long writes would wait for it, or why that cannot be said.
+type Measured = (Vec<String>, Result<i64, String>);
+
+/// Runs the migration on a copy of the data, so the database in use stays as it is.
+pub async fn measure(db: &Db, old: &Schema, m: &Migration, data: &Path) -> Res<Measured> {
+    // Writes do not wait for views, and a view is tried by reading: no copy is needed.
+    if views_only(m) {
+        let mut tx = db.read(Who::Admin).await?;
+        if let Err(e) = try_views(&mut tx, db, old, &m.apply_to(old)?, m).await {
+            drop(tx);
+            // SQLite looks for changes by hand only where it may write.
+            let hand = crate::drift::now(&mut db.write(Who::Admin).await?, db.dialect()).await?;
+            return Err(by_hand(&hand, e));
+        }
+        return Ok((vec![], Ok(0)));
     }
-    let took_ms = now_ms() - start;
-    let body = m.to_toml();
-    tx.query(
-        "insert into _migrations (name, hash, body, schema, at, took_ms) values ($1, $2, $3, $4, $5, $6)",
-        &[
-            name.into(),
-            crate::crypto::sha(&body).into(),
-            body.into(),
-            old.to_toml().into(),
-            now_ms().into(),
-            took_ms.into(),
-        ],
+    let Db::Sqlite(lite) = db else { return measure_postgres(db, old, m).await };
+    // Readable data, so it goes with the folder, also after a crash.
+    let tmp = crate::backup::Tmp::new(data)?;
+    // A full disk would stop the writes of the database in use as well.
+    let disk = rustix::fs::statvfs(data)?;
+    let (free, need) = (disk.f_bavail * disk.f_frsize, 3 * lite.size()?);
+    ensure!(free > need, "a check needs {} MB of free disk for a copy of the database", need >> 20);
+    let path = tmp.0.join("check.db");
+    let path = path.to_str().context("the path is not text")?;
+    lite.copy_to(path.as_ref())?;
+    let copy = Db::open(path, &[]).await?;
+    let start = now_ms();
+    let done = run(&copy, old, "check", m).await?;
+    Ok((done.sql, Ok(now_ms() - start)))
+}
+
+/// The login of a project may not make databases, so the tables are copied into a schema of a transaction that is
+/// never committed: nobody else sees it, and writes go on. Rules and triggers are not made on the copy.
+async fn measure_postgres(db: &Db, old: &Schema, m: &Migration) -> Res<Measured> {
+    let new = m.apply_to(old)?;
+    let mut sql = plan(old, m, &new, Dialect::Postgres)?;
+    // The copy is in the database in use, so SQL of your own could reach past it and hold the real tables.
+    if m.raw.iter().any(|r| r.sql(Dialect::Postgres).is_some()) {
+        return Ok((sql, Err("SQL of your own is not tried on Postgres".into())));
+    }
+    let mut tx = db.write(Who::Admin).await?;
+    // All tables as of one moment: else the copy can hold a row and miss the one it links to.
+    tx.batch(
+        "set transaction isolation level repeatable read; set local statement_timeout = 0; set local lock_timeout = '10s'",
     )
     .await?;
-    if !trial {
-        tx.commit().await?;
+    let hand = crate::drift::now(&mut tx, Dialect::Postgres).await?;
+    leave_removed(&mut sql, &hand);
+    // A copy that cannot be made says nothing about the migration.
+    if let Err(e) = copy_tables(&mut tx, old).await {
+        return Ok((sql, Err(format!("the copy could not be made: {}", e.root_cause()))));
     }
-    Ok(Outcome { took_ms, sql, schema: new })
+    let start = now_ms();
+    change(&mut tx, old, &new, m, &sql, &hand).await?;
+    try_views(&mut tx, db, old, &new, m).await.map_err(|e| by_hand(&hand, e))?;
+    Ok((sql, Ok(now_ms() - start)))
+}
+
+/// Copies the tables a migration writes, those of the schema and two of the service, and puts them first on the path.
+/// What was made by hand beside them stays out. Constraints come after the rows, so that `not valid` stays so.
+async fn copy_tables(tx: &mut Tx, old: &Schema) -> Res<()> {
+    let names: Vec<&str> = old.tables.keys().map(String::as_str).chain(["_files", "_history"]).collect();
+    let ours = names.iter().map(|n| quote(n)).collect::<Vec<_>>().join(", ");
+    let mine = |c: &str| format!("{c}.relnamespace = 'public'::regnamespace and {c}.relname in ({ours})");
+    // Read while `public` is on the path, so that the definitions name no schema.
+    let tables = format!(
+        "select c.oid::regclass::text, string_agg(quote_ident(a.attname), ', ' order by a.attnum), c.relname::text
+         from pg_class c join pg_attribute a
+           on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped and a.attgenerated = ''
+         where c.relkind = 'r' and {} group by c.oid order by c.oid",
+        mine("c")
+    );
+    let tables = tx.query(&tables, &[]).await?;
+    let gone: Vec<&str> = names.into_iter().filter(|n| !tables.iter().any(|r| r[2].text() == *n)).collect();
+    ensure!(gone.is_empty(), "{} was changed by hand", gone.join(", "));
+    // A unique index that a failed build left invalid holds nothing: it is copied under its name, not unique.
+    let indexes = format!(
+        "select case when i.indisvalid then pg_get_indexdef(i.indexrelid)
+           else replace(pg_get_indexdef(i.indexrelid), 'CREATE UNIQUE INDEX', 'CREATE INDEX') end
+         from pg_index i join pg_class c on c.oid = i.indrelid where {}",
+        mine("c")
+    );
+    let indexes = tx.query(&indexes, &[]).await?;
+    let constraints = format!(
+        "select k.conrelid::regclass::text, quote_ident(k.conname), pg_get_constraintdef(k.oid)
+         from pg_constraint k join pg_class a on a.oid = k.conrelid left join pg_class b on b.oid = k.confrelid
+         where {} and (k.contype = 'c' or k.contype = 'f' and {})",
+        mine("a"),
+        mine("b")
+    );
+    let constraints = tx.query(&constraints, &[]).await?;
+    tx.batch("create schema _velesdb_copy; set local search_path = _velesdb_copy, public").await?;
+    // ponytail: every table of the schema is copied, with as much disk and log as its rows take; copy what the
+    // migration touches when a large database makes a check too slow.
+    for r in &tables {
+        let (t, columns) = (r[0].text(), r[1].text());
+        let fill = format!(
+            "create table {t} (like public.{t} including all excluding indexes excluding constraints);
+             insert into {t} ({columns}) overriding system value select {columns} from only public.{t}"
+        );
+        tx.batch(&fill).await.map_err(|e| anyhow::anyhow!("{t}: {e}"))?;
+    }
+    for r in &indexes {
+        tx.batch(&r[0].text().replacen(" ON public.", " ON ", 1)).await?;
+    }
+    for r in &constraints {
+        let (t, add) = (r[0].text(), format!("add constraint {} {}", r[1].text(), r[2].text()));
+        tx.batch(&format!("alter table {t} {add}")).await.map_err(|e| anyhow::anyhow!("{t}: {e}"))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
