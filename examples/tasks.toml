@@ -1,0 +1,9 @@
+[[add_table]]
+name = "tasks"
+[add_table.table]
+rules = { read = "record.author == auth.id", create = "record.author == auth.id", update = "record.author == auth.id && next.author == record.author", delete = "record.author == auth.id" }
+
+[add_table.table.fields]
+title = { type = "text", required = true }
+done = { type = "bool", required = true, default = false }
+author = { type = "link", to = "users", on_delete = "cascade" }
