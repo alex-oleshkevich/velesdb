@@ -5497,7 +5497,9 @@ both!(the_ordinary_columns_of_a_hand_are_recorded, s, {
     with_parts(&s, "parts", "label = { type = \"text\" }").await;
     let sql = if matches!(s.app.db, crate::db::Db::Sqlite(_)) {
         "alter table parts add column n int; alter table parts add column z real not null default 0;
-         alter table parts add column t text default null"
+         alter table parts add column t text default null; alter table parts add column e real default 1e-5;
+         alter table parts add column h real default .5;
+         alter table parts add column k int constraint nn not null default 0"
     } else {
         "alter table parts add column n bigint; alter table parts add column z float8 not null default 0;
          alter table parts add column t text default null"

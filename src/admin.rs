@@ -414,7 +414,7 @@ pub async fn apply(app: &App, who: &str, name: &str, m: &Migration, reason: &str
                 }
                 let what: Vec<String> = hand.iter().map(drift::Change::text).collect();
                 return Err(wrong(anyhow::anyhow!(
-                    "the copy before this change failed. Changed by hand: {}; record or revert it first",
+                    "the copy before this change failed: {e:#}. Changed by hand: {}; if that is the cause, record or revert it first",
                     what.join(", ")
                 )));
             }

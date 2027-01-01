@@ -261,7 +261,10 @@ fn more(words: &[(String, bool)]) -> String {
     let mut out = Vec::new();
     while i < words.len() {
         let set = i > 0 && is(i - 1, "set");
-        if is(i, "(") {
+        // The name of a `not null` or a default goes with it.
+        if is(i, "constraint") && (is(i + 2, "not") || is(i + 2, "null") || is(i + 2, "default")) {
+            i += 2;
+        } else if is(i, "(") {
             let end = after(i);
             out.extend_from_slice(&words[i..end]);
             i = end;
@@ -311,10 +314,15 @@ fn words(sql: &str) -> Vec<(String, bool)> {
                     out.push((word.to_ascii_lowercase(), true));
                 }
             }
-            _ if c.is_alphanumeric() || c == '_' => {
+            // `1e-5` and `.5` are one word each.
+            _ if c.is_alphanumeric() || c == '_' || (c == '.' && chars.peek().is_some_and(char::is_ascii_digit)) => {
                 let mut word = c.to_ascii_lowercase().to_string();
-                let number = c.is_ascii_digit();
-                while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_' || (number && *c == '.')) {
+                let number = c.is_ascii_digit() || c == '.';
+                while let Some(c) = chars.next_if(|c| {
+                    c.is_alphanumeric()
+                        || *c == '_'
+                        || number && (*c == '.' || matches!(c, '+' | '-') && word.ends_with('e'))
+                }) {
                     word.push(c.to_ascii_lowercase());
                 }
                 out.push((word, false));
