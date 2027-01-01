@@ -270,8 +270,9 @@ case " $* " in
     if grep -qs 'cpus: 64$' limits.yaml; then echo "range of CPUs is from 0.01 to 20.00" >&2; exit 1; fi
     off; mkdir -p "$at"
     port=$(sed -n 's/.*127.0.0.1:\([0-9]*\):8090.*/\1/p' compose.yaml)
+    # Like `up -d`, which returns before the server inside listens.
     VELESDB_URL=$(value VELESDB_URL) VELESDB_PANEL_CODE=$(value VELESDB_PANEL_CODE) VELESDB_SETTINGS=$(value VELESDB_SETTINGS) VELESDB_EXAMPLE=$(value VELESDB_EXAMPLE) \
-      "$SERVER" serve --data "$at/data" --listen "127.0.0.1:$port" > "$at/log" 2>&1 &
+      sh -c 'sleep 1; exec "$SERVER" serve --data "$0" --listen "$1"' "$at/data" "127.0.0.1:$port" > "$at/log" 2>&1 &
     echo $! > "$at/pid" ;;
   *" stop "* | *" down "* | *" rm "*) off ;;
 esac

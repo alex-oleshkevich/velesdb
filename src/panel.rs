@@ -1452,6 +1452,11 @@ async fn start_up(app: &App, i: &Instance, host: &Host, dir: &File, again: bool)
     at_step(app, i, "containers");
     host.up(dir, &i.base(), again).await?;
     at_step(app, i, "answer");
+    answer(app, i, host, dir).await
+}
+
+/// A container that is up does not answer yet, so whoever brings one up waits here before the work is done.
+async fn answer(app: &App, i: &Instance, host: &Host, dir: &File) -> anyhow::Result<()> {
     let mut last = None;
     for _ in 0..60 {
         match send(app, i, i.ask("state", "")).await {
@@ -1483,8 +1488,15 @@ async fn relimit(app: &App, i: &Instance, host: &Host, dir: &File, new: Limits) 
             Some(old) => write_limits(dir, i, old)?,
             None => std::fs::remove_file(dir.join(LIMITS))?,
         }
-        if started && let Err(e) = host.up(dir, &i.base(), true).await {
-            tracing::warn!("instance {} does not start with its old limits: {e:#}", i.name);
+        // Not `start_up`: the step shown is the one where the new limits failed.
+        if started {
+            let back = async {
+                host.up(dir, &i.base(), true).await?;
+                answer(app, i, host, dir).await
+            };
+            if let Err(e) = back.await {
+                tracing::warn!("instance {} does not start with its old limits: {e:#}", i.name);
+            }
         }
     }
     done
