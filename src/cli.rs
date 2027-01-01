@@ -534,12 +534,17 @@ async fn serve(s: Run, panel: Option<crate::panel::Setup>) -> Result<()> {
         tokio::net::TcpListener::bind(s.listen).await.with_context(|| format!("cannot listen on {}", s.listen))?;
     let app = App::open(config(&s, panel)).await?;
     if app.panel.is_none() {
+        let mut new = false;
         if let Ok(code) = std::env::var("VELESDB_PANEL_CODE") {
             let settings = std::env::var("VELESDB_SETTINGS").ok();
-            crate::panel::adopt(&app, &code, settings.as_deref()).await?;
+            new = crate::panel::adopt(&app, &code, settings.as_deref()).await?;
         }
         for m in admin::apply_folder(&app, &s.migrations, false).await? {
             tracing::info!("applied {m}");
+        }
+        // After the project's own migrations, so its own `tasks` wins.
+        if new && std::env::var("VELESDB_EXAMPLE").is_ok_and(|v| v == "true") {
+            crate::panel::example(&app).await;
         }
     }
     backup::clean(&app.config.data);

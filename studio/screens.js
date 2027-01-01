@@ -1662,6 +1662,7 @@ const newInstance = (l) => [
     { name: 'file_limit_mb', label: 'File limit, MB', type: 'number', value: 50 },
     { name: 'sign_up', label: 'Sign-up', type: 'bool', value: true },
     { name: 'analytics', label: 'Analytics', type: 'bool', value: false },
+    { name: 'example', label: 'Example table', type: 'bool', value: false },
 ];
 const limitsOf = ({ memory_mb, cpus, disk_mb }) => Object.fromEntries(Object.entries({ memory_mb, cpus, disk_mb }).map(([k, v]) => [k, v ? Number(v) : null]));
 // `now` has what the panel set: `compose.yaml` rules the rest, and 0 is no limit.
@@ -1675,6 +1676,11 @@ const makeInstance = ({ memory_mb, cpus, disk_mb, origins, file_limit_mb, sign_u
     });
 /** The proxy of Uncloud drops requests while a service comes or goes. */
 const instances = () => get('/panel/instances').catch((e) => (e.status ? Promise.reject(e) : new Promise((ok) => setTimeout(ok, 1500)).then(() => get('/panel/instances'))));
+const STEPS = [['containers', 'Containers'], ['answer', 'First answer']];
+const steps = (r) => {
+    const at = STEPS.findIndex(([k]) => k === r.step);
+    return kv(STEPS.map(([, name], n) => [name, n < at ? st('Done', 'blue') : n > at ? st('Waiting') : r.busy ? st('Now', 'light') : st('Failed', 'bad')]));
+};
 const DOING = { start: 'Starting', restart: 'Restarting', stop: 'Stopping', remove: 'Removing', limits: 'Applying' };
 const lack = (text) => html`<div class="note">${icon('circle-alert')}<span>${text}</span></div>`;
 screens.instances = async ([id]) => {
@@ -1755,7 +1761,7 @@ screens.instances = async ([id]) => {
             ...limit('Disk limit', it.limits?.disk_mb, (n) => size(n * 1e6)),
             ...(it.state ? [['Project', it.state.name], ['Version', it.state.version], ['Requests, 24 h', num(it.state.requests)], ['Failed, 24 h', num(it.state.errors)], ['Failed jobs', num(it.state.failed_jobs)], ['Users', num(it.state.people)], ...(it.state.size != null ? [['Size', taken(it)]] : []), ['Backup', back(it)]] : []),
             ['Added', when(it.created_at)],
-        ])}${it.error && html`${sec('Error')}<div class="pre bad">${it.error}</div>`}${can('owner') && !it.busy && html`<div class="end">${btn('Remove', { k: 'd', do: 'drop' })}</div>`}`,
+        ])}${it.step && (it.busy || !it.state) && html`${sec('Start')}${steps(it)}`}${it.error && html`${sec('Error')}<div class="pre bad">${it.error}</div>`}${can('owner') && !it.busy && html`<div class="end">${btn('Remove', { k: 'd', do: 'drop' })}</div>`}`,
     };
 };
 
