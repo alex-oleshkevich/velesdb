@@ -23,6 +23,10 @@ struct Column {
     made: bool,
     /// The field it becomes, when that is not its own name.
     here: Option<&'static str>,
+    /// PocketBase shows it to nobody.
+    hidden: bool,
+    /// The table whose ids a list of PocketBase holds.
+    many: Option<String>,
 }
 
 struct Key {
@@ -62,6 +66,8 @@ pub struct Made {
     pub review: String,
     /// By the old name of a table: where its rows go.
     pub tables: BTreeMap<String, Mapped>,
+    /// New names of the tables whose `id` is the id of a person, `users` among them.
+    pub people: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -71,6 +77,8 @@ pub struct Mapped {
     pub fields: BTreeMap<String, String>,
     /// The old primary key.
     pub key: Vec<String>,
+    /// Fields that hold a list of ids, with the table the ids are of.
+    pub many: BTreeMap<String, String>,
 }
 
 pub fn is_postgres(from: &str) -> bool {
@@ -94,10 +102,10 @@ pub async fn read(from: &str) -> Result<Made> {
     let made = if tables.is_empty() { None } else { Some(build(tables, &mut notes, &mut review)?) };
     // Names come from the other side and go to the terminal.
     notes.iter_mut().for_each(|n| *n = n.replace(char::is_control, " "));
-    let (schema, tables) =
+    let (schema, tables, people) =
         made.with_context(|| [vec!["this database has no tables to read".into()], notes.clone()].concat().join("\n"))?;
     let review = review.iter().map(|r| r.replace(|c: char| c.is_control() && c != '\n', " ") + "\n").collect();
-    Ok(Made { schema, notes, review, tables })
+    Ok(Made { schema, notes, review, tables, people })
 }
 
 fn action(word: &str) -> OnDelete {
@@ -254,6 +262,7 @@ fn pocketbase(
             // PocketBase keeps an empty text instead of nothing, so its column defaults say nothing.
             column.default = None;
             column.required = f["required"] == json!(true);
+            column.hidden = f["hidden"] == json!(true);
             column.kind = match of("type") {
                 "bool" => "boolean",
                 "number" if f["onlyInt"] == json!(true) => "integer",
@@ -279,6 +288,7 @@ fn pocketbase(
                     column.here = (!has.contains(here)).then_some(here);
                 }
                 "relation" if many => {
+                    column.many = names.get(of("collectionId")).map(|to| to.to_string());
                     notes.push(format!("{name}.{} holds the ids of many rows, here it is json", column.name));
                 }
                 "relation" => {
@@ -406,6 +416,8 @@ async fn postgres(url: &str, notes: &mut Vec<String>) -> Result<Vec<Source>> {
             made: r.get(6),
             choices: r.get(7),
             here: None,
+            hidden: false,
+            many: None,
         });
     }
 
@@ -713,7 +725,7 @@ fn build(
     tables: Vec<Source>,
     notes: &mut Vec<String>,
     review: &mut Vec<String>,
-) -> Result<(Schema, BTreeMap<String, Mapped>)> {
+) -> Result<(Schema, BTreeMap<String, Mapped>, BTreeSet<String>)> {
     let mut mapped: BTreeMap<String, Mapped> = BTreeMap::new();
     let mut schema = Schema::base();
     // Old names of tables to the new ones.
@@ -808,6 +820,7 @@ fn build(
                 }
             };
             notes.extend(note.map(|n| format!("{at}: {n}")));
+            f.hidden = c.hidden;
             let filled = match &c.default {
                 _ if c.made => false,
                 Some(d) => take_default(&mut f, c.array, d),
@@ -917,8 +930,13 @@ fn build(
             notes.push(format!("{tn}.{n} is not required here: {why}"));
         }
         schema.tables.insert(tn.clone(), table);
-        let fields = fields.into_iter().map(|(old, new)| (old.to_string(), new)).collect();
-        mapped.insert(t.name.clone(), Mapped { to: tn.clone(), fields, key: primary(t) });
+        let fields: BTreeMap<String, String> = fields.into_iter().map(|(old, new)| (old.to_string(), new)).collect();
+        let many = t.columns.iter().filter_map(|c| {
+            let to = names.get(c.many.as_ref()?)?;
+            Some((fields.get(&c.name)?.clone(), to.clone()))
+        });
+        let many = many.collect();
+        mapped.insert(t.name.clone(), Mapped { to: tn.clone(), fields, key: primary(t), many });
     }
     if !numbered.is_empty() {
         notes.push(format!(
@@ -944,14 +962,39 @@ fn build(
         .filter_map(|t| names.get(&t.name).cloned())
         .chain([USERS.into()])
         .collect();
-    rules_of(&tables, &mut schema, &mapped, &people, notes, review);
+    rules_of(&tables, &mut schema, &mapped, notes, review);
     let left = schema.problems();
     ensure!(
         left.is_empty(),
         "this schema cannot be written: {}",
         left.iter().map(|p| format!("{}: {}", p.at, p.problem)).collect::<Vec<_>>().join(", ")
     );
-    Ok((schema, mapped))
+    Ok((schema, mapped, people))
+}
+
+/// What a rule may ask of a column: only of values the copy keeps as they are. `None` for the others.
+fn kept(c: &Column, kind: Kind, field: &str, users: bool) -> Option<crate::policy::Column> {
+    use crate::policy::Holds;
+    // The copy takes these from `auth.users`, fills them itself, or does not take them at all.
+    let replaced = users && ["email", "verified", "role"].contains(&field);
+    let filled = field != "id" && SYSTEM_FIELDS.contains(&field);
+    let base = c.kind.split('(').next().unwrap_or("").trim();
+    let link = kind == Kind::Link;
+    // An id that is not a uuid becomes a new one here. A null of JSON is not a null of SQL there, and here it is.
+    if replaced || filled || (link || field == "id") && base != "uuid" || ["json", "jsonb"].contains(&base) {
+        return None;
+    }
+    let holds = match base {
+        _ if c.array => Holds::Other,
+        _ if !c.choices.is_empty() => Holds::Text,
+        "uuid" => Holds::Id,
+        "text" | "character varying" => Holds::Text,
+        "boolean" => Holds::Bool,
+        "smallint" | "integer" | "bigint" | "double precision" => Holds::Number,
+        "numeric" if matches!(kind, Kind::Int | Kind::Decimal) => Holds::Number,
+        _ => Holds::Other,
+    };
+    Some(crate::policy::Column { field: field.into(), holds, link })
 }
 
 /// Writes the policies that can be rules into the schema and keeps the others for a person.
@@ -959,7 +1002,6 @@ fn rules_of(
     tables: &[Source],
     schema: &mut Schema,
     mapped: &BTreeMap<String, Mapped>,
-    people: &BTreeSet<String>,
     notes: &mut Vec<String>,
     review: &mut Vec<String>,
 ) {
@@ -969,23 +1011,34 @@ fn rules_of(
         if !t.secured && (!t.policies.is_empty() || t.granted.iter().any(|g| g.0 == Action::Read)) {
             notes.push(format!("row level security of {} is off there, here the table is closed", t.name));
         }
-        let column = |c: &str| m.fields.get(c).cloned();
+        let column = |name: &str| {
+            let c = t.columns.iter().find(|c| c.name == name)?;
+            let field = m.fields.get(name)?;
+            kept(c, schema.tables[&m.to].field(field)?.kind, field, m.to == USERS)
+        };
         let granted = |a: Action| {
             let has = |r: &str| t.granted.contains(&(a, if r == "anon" { "anon" } else { "authenticated" }));
             Who { anon: has("anon"), authenticated: has("authenticated") }
         };
         let (rules, left) = match t.secured {
-            true => {
-                let on = crate::policy::Seen { table: &schema.tables[&m.to], column: &column, people };
-                crate::policy::rules(&t.policies, granted, &on)
-            }
+            true => crate::policy::rules(&t.policies, granted, &column),
             // Policies do nothing while row level security is off.
             false => {
                 let off = (0..t.policies.len()).map(|k| (k, "row level security is off".into()));
                 (Rules::default(), off.collect())
             }
         };
-        schema.tables.get_mut(&m.to).expect("built above").rules = rules;
+        // Without row level security the table keeps what velesdb gives it: nothing, or one's own record for `users`.
+        if t.secured {
+            let table = schema.tables.get_mut(&m.to).expect("built above");
+            // What the copy brings from `auth.users` was never for the readers of `public.users`.
+            if m.to == USERS && rules.read.is_some() {
+                for name in ["email", "verified"] {
+                    table.fields[name].read = Some("record.id == auth.id".into());
+                }
+            }
+            table.rules = rules;
+        }
         // A rule this schema cannot hold is taken back.
         for problem in crate::sql::rule_problems(schema) {
             let Some(rest) = problem.at.strip_prefix(&format!("{}.", m.to)) else { continue };

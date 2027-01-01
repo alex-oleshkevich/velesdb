@@ -1,8 +1,7 @@
 //! Row level policies of Supabase as rules. Only what means the same here is translated, the rest waits for a person.
-//! A rule may open less than the policies did, never more.
+//! A rule may open less than the policies did, never more. So it asks only about values the copy keeps as they are.
 
-use crate::schema::{Action, Kind, Rules, Table};
-use std::collections::BTreeSet;
+use crate::schema::{Action, Rules};
 
 pub struct Policy {
     pub name: String,
@@ -97,20 +96,33 @@ impl Cond {
     }
 }
 
-/// The field a column of the table became.
-type Columns<'a> = dyn Fn(&str) -> Option<String> + 'a;
-
-/// One table as its policies see it.
-pub struct Seen<'a> {
-    pub table: &'a Table,
-    pub column: &'a Columns<'a>,
-    /// Tables whose `id` is the id of a person, `users` among them.
-    pub people: &'a BTreeSet<String>,
+/// What the values of a column are, as far as a rule may ask about them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Holds {
+    /// A uuid, which may be the id of a person.
+    Id,
+    Text,
+    Number,
+    Bool,
+    /// Only whether there is a value.
+    Other,
 }
+
+/// The field a column of the table became.
+#[derive(Clone)]
+pub struct Column {
+    pub field: String,
+    pub holds: Holds,
+    /// A copy leaves a link empty when its row does not come over, so its emptiness says nothing.
+    pub link: bool,
+}
+
+/// The columns a rule may ask about, by their old names.
+type Columns<'a> = dyn Fn(&str) -> Option<Column> + 'a;
 
 /// The rules that the policies of one table make, and which of the policies did not go into them.
 /// `granted` says who may do an action at all: a policy gives nothing without the privilege on the whole table.
-pub fn rules(policies: &[Policy], granted: impl Fn(Action) -> Who, on: &Seen) -> (Rules, Vec<(usize, String)>) {
+pub fn rules(policies: &[Policy], granted: impl Fn(Action) -> Who, on: &Columns) -> (Rules, Vec<(usize, String)>) {
     let mut out = Rules::default();
     let mut left: Vec<(usize, String)> = Vec::new();
     let mut leave = |k: usize, why: String| {
@@ -256,8 +268,8 @@ fn lex(src: &str) -> Option<Vec<Tok>> {
 enum Value {
     Uid,
     Role,
-    /// Path in the rule and what it holds.
-    Field(String, Holds),
+    /// Path in the rule, what it holds, and whether it is a link.
+    Field(String, Holds, bool),
     Text(String),
     Num(String),
     Bool(bool),
@@ -265,21 +277,11 @@ enum Value {
     Cond(Cond),
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Holds {
-    /// An id of a person, or what may hold one.
-    Person,
-    Text,
-    Number,
-    Bool,
-    Other,
-}
-
 struct Parser<'a> {
     toks: &'a [Tok],
     at: usize,
     record: &'a str,
-    on: &'a Seen<'a>,
+    on: &'a Columns<'a>,
     depth: u8,
 }
 
@@ -288,13 +290,13 @@ fn cond(v: Value) -> Option<Cond> {
     match v {
         Value::Cond(c) => Some(c),
         Value::Bool(b) => Some(if b { Cond::default() } else { Cond::atom("false") }),
-        Value::Field(p, Holds::Bool) => Some(Cond::atom(format!("{p} == true"))),
+        Value::Field(p, Holds::Bool, _) => Some(Cond::atom(format!("{p} == true"))),
         _ => None,
     }
 }
 
 /// `expr` as Postgres prints it, about the row `record` or `next`. `None` when it says more than is understood.
-fn translate(expr: &str, record: &str, on: &Seen) -> Option<Cond> {
+fn translate(expr: &str, record: &str, on: &Columns) -> Option<Cond> {
     let toks = lex(expr)?;
     let mut p = Parser { toks: &toks, at: 0, record, on, depth: 0 };
     let out = cond(p.or()?)?;
@@ -365,7 +367,7 @@ impl Parser<'_> {
             }
             let path = match a {
                 Value::Uid => "auth.id".into(),
-                Value::Field(p, _) => p,
+                Value::Field(p, _, false) => p,
                 _ => return None,
             };
             let op = if not { "!=" } else { "==" };
@@ -373,7 +375,7 @@ impl Parser<'_> {
         }
         let Some(op) = ["=", "<>", "<=", ">=", "<", ">"].into_iter().find(|s| self.sym(s)) else { return Some(a) };
         if op == "=" && self.word("any") {
-            let (Value::Field(p, holds), list) = (a, self.array()?) else { return None };
+            let (Value::Field(p, holds, _), list) = (a, self.array()?) else { return None };
             let list: Option<Vec<String>> = list.into_iter().map(|v| literal(v, holds)).collect();
             return Some(Value::Cond(Cond::atom(format!("{p} in [{}]", list?.join(", ")))));
         }
@@ -404,34 +406,45 @@ impl Parser<'_> {
 
     fn value(&mut self) -> Option<Value> {
         let v = self.primary()?;
-        self.casts()?;
-        Some(v)
+        let casts = self.casts()?;
+        // A cast of a column may round or cut it. Only reading a text or a uuid as text keeps it.
+        let kept = match &v {
+            // Postgres prints a literal with the type of what it meets.
+            Value::Text(_) | Value::Num(_) | Value::Bool(_) => true,
+            Value::Uid | Value::Role => casts.iter().all(|c| c == "text"),
+            Value::Field(_, holds, _) => {
+                casts.is_empty() || matches!(holds, Holds::Text | Holds::Id) && casts.iter().all(|c| c == "text")
+            }
+            Value::Cond(_) => casts.is_empty(),
+        };
+        kept.then_some(v)
     }
 
-    fn casts(&mut self) -> Option<()> {
+    /// The types of `::` after a value: `character varying`, `timestamp with time zone`, `public.status`, `text[]`.
+    fn casts(&mut self) -> Option<Vec<String>> {
+        let mut out = Vec::new();
         while self.sym("::") {
-            // `character varying`, `timestamp with time zone`, `public.status`, `text[]`
-            let mut words = 0;
+            let mut words: Vec<&str> = Vec::new();
             while let Some(Tok::Word(w) | Tok::Name(w)) = self.toks.get(self.at) {
                 if ["and", "or", "is", "not"].iter().any(|k| w.eq_ignore_ascii_case(k)) {
                     break;
                 }
                 self.at += 1;
-                words += 1;
+                words.push(w);
                 self.sym(".");
             }
             // Letter case does not count there, and here it does.
-            if matches!(&self.toks[self.at - 1], Tok::Word(w) | Tok::Name(w) if w.eq_ignore_ascii_case("citext")) {
+            if words.is_empty() || words.iter().any(|w| w.eq_ignore_ascii_case("citext")) {
                 return None;
             }
+            let mut kind = words.join(" ");
             if self.sym("[") {
                 self.need("]")?;
+                kind += "[]";
             }
-            if words == 0 {
-                return None;
-            }
+            out.push(kind);
         }
-        Some(())
+        Some(out)
     }
 
     fn primary(&mut self) -> Option<Value> {
@@ -473,21 +486,8 @@ impl Parser<'_> {
                 if matches!(self.toks.get(self.at), Some(Tok::Sym("(" | "."))) {
                     return None;
                 }
-                let name = (self.on.column)(c)?;
-                let holds = match self.on.table.field(&name) {
-                    _ if name == "id" => Holds::Person,
-                    Some(f) => match f.kind {
-                        Kind::Link if f.to.as_ref().is_some_and(|to| self.on.people.contains(to)) => Holds::Person,
-                        Kind::Uuid => Holds::Person,
-                        Kind::Text => Holds::Person,
-                        Kind::Choice => Holds::Text,
-                        Kind::Int | Kind::Float | Kind::Decimal => Holds::Number,
-                        Kind::Bool => Holds::Bool,
-                        _ => Holds::Other,
-                    },
-                    None => return None,
-                };
-                Some(Value::Field(format!("{}.{name}", self.record), holds))
+                let column = (self.on)(c)?;
+                Some(Value::Field(format!("{}.{}", self.record, column.field), column.holds, column.link))
             }
             Tok::Sym(_) => None,
         }
@@ -498,7 +498,8 @@ impl Parser<'_> {
 fn literal(v: Value, holds: Holds) -> Option<String> {
     let number = |n: &str| n.parse::<f64>().ok().filter(|x| x.is_finite()).map(|_| n.to_string());
     match (v, holds) {
-        (Value::Text(s), Holds::Person | Holds::Text) => {
+        // No uuid is compared with a written one: ids of people may change in a copy.
+        (Value::Text(s), Holds::Text) => {
             (!s.contains(['"', '\\']) && !s.contains(char::is_control)).then(|| format!("\"{s}\""))
         }
         // Postgres writes a negative number as `'-1'::integer`.
@@ -516,7 +517,9 @@ fn pair(a: Value, op: &str, b: Value) -> Option<String> {
         _ => None,
     };
     match (a, b) {
-        (Uid, Field(p, Holds::Person)) | (Field(p, Holds::Person), Uid) => Some(format!("{p} {} auth.id", same?)),
+        (Uid, Field(p, Holds::Id | Holds::Text, _)) | (Field(p, Holds::Id | Holds::Text, _), Uid) => {
+            Some(format!("{p} {} auth.id", same?))
+        }
         (Role, Text(r)) | (Text(r), Role) => {
             let signed = match r.as_str() {
                 "authenticated" => true,
@@ -526,16 +529,17 @@ fn pair(a: Value, op: &str, b: Value) -> Option<String> {
             let equal = same? == "==";
             Some(format!("auth.id {} null", if signed == equal { "!=" } else { "==" }))
         }
-        (Field(x, h), Field(y, i)) if h == i && h != Holds::Other => {
+        // One of two ids may follow a person who has an account here already: equal then means less, never more.
+        (Field(x, h, _), Field(y, i, _)) if h == i && h != Holds::Other && (h != Holds::Id || op == "=") => {
             let op = same.or((h == Holds::Number).then_some(op))?;
             Some(format!("{x} {op} {y}"))
         }
         // Order of texts depends on the collation, so only numbers are compared for order.
-        (Field(p, h), v) => {
+        (Field(p, h, _), v) => {
             let op = same.or((h == Holds::Number).then_some(op))?;
             Some(format!("{p} {op} {}", literal(v, h)?))
         }
-        (v, Field(p, h)) => {
+        (v, Field(p, h, _)) => {
             let turned = match op {
                 "<" => ">",
                 ">" => "<",
@@ -553,27 +557,22 @@ fn pair(a: Value, op: &str, b: Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{Field, USERS};
 
-    fn people() -> BTreeSet<String> {
-        [USERS.to_string()].into()
-    }
-
-    fn table() -> Table {
-        let mut t = Table::default();
-        let owner = Field { to: Some(USERS.into()), ..Field::of(Kind::Link) };
-        t.fields.insert("owner".into(), owner);
-        let state = Field { choices: vec!["open".into(), "done".into()], ..Field::of(Kind::Choice) };
-        t.fields.insert("state".into(), state);
-        t.fields.insert("shown".into(), Field::of(Kind::Bool));
-        t.fields.insert("rank".into(), Field::of(Kind::Int));
-        t.fields.insert("meta".into(), Field::of(Kind::Json));
-        t
+    fn column(c: &str) -> Option<Column> {
+        let (field, holds, link) = match c {
+            "id" => ("id", Holds::Id, false),
+            "owner" | "Owner" => ("owner", Holds::Id, true),
+            "state" => ("state", Holds::Text, false),
+            "shown" => ("shown", Holds::Bool, false),
+            "rank" => ("rank", Holds::Number, false),
+            "meta" => ("meta", Holds::Other, false),
+            _ => return None,
+        };
+        Some(Column { field: field.into(), holds, link })
     }
 
     fn one(e: &str) -> Option<String> {
-        let column = |c: &str| (c != "gone").then(|| if c == "Owner" { "owner".to_string() } else { c.to_string() });
-        translate(e, "record", &Seen { table: &table(), column: &column, people: &people() }).map(|c| c.text())
+        translate(e, "record", &column).map(|c| c.text())
     }
 
     #[test]
@@ -609,6 +608,12 @@ mod tests {
             "((auth.jwt() ->> 'email'::text) = state)",
             "(auth.role() = 'admin'::text)",
             "(auth.uid() = rank)",
+            "(owner IS NULL)",
+            "(owner <> id)",
+            "(id <> '7'::text)",
+            "(owner = '00000000-0000-4000-8000-00000000000a'::uuid)",
+            "((rank)::integer <> 5)",
+            "((meta)::text = 'x'::text)",
             "(auth.uid() = gone)",
             "(state > 'a'::text)",
             "(state = 'say \"hi\"'::text)",
@@ -641,9 +646,7 @@ mod tests {
     const BOTH: Who = Who { anon: true, authenticated: true };
 
     fn made(policies: &[Policy], who: Who) -> (Rules, Vec<usize>) {
-        let column = |c: &str| Some(c.to_string());
-        let on = Seen { table: &table(), column: &column, people: &people() };
-        let (r, left) = rules(policies, |_| who, &on);
+        let (r, left) = rules(policies, |_| who, &column);
         (r, left.into_iter().map(|x| x.0).collect())
     }
 

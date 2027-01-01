@@ -294,7 +294,8 @@ pub async fn sign_in(app: &App, email: &str, password: String, c: &Client) -> Re
     }
     let entry = enter(app, &id, c, "password", false, &[Way::Password(&hash)]).await?;
     // A password that came from another database is hashed our way the first time it is shown.
-    if crypto::is_bcrypt(&hash) {
+    // bcrypt reads 72 bytes only: a longer password that passed may end in anything.
+    if crypto::is_bcrypt(&hash) && password.len() < 72 {
         let new = crypto::hash_password(password).await?;
         let sql = "update _accounts set password = $1 where user_id = $2 and password = $3";
         app.db.admin(sql, &[new.into(), id.into(), hash.into()]).await?;

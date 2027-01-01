@@ -32,6 +32,8 @@ struct Source {
     /// `auth.users` of Supabase.
     accounts: Vec<Row>,
     second_factors: i64,
+    /// Columns that held bytes where a text belongs.
+    bytes: BTreeSet<String>,
 }
 
 fn sqlite(path: &str, made: &Made) -> Result<Source> {
@@ -45,7 +47,7 @@ fn sqlite(path: &str, made: &Made) -> Result<Source> {
         let mut s = c.prepare(&format!("select * from {}", ident(table)))?;
         let names: Vec<String> = s.column_names().map(String::from).collect();
         let mut rows = s.query([])?;
-        let all = out.rows.entry(table.clone()).or_default();
+        let mut all = Vec::new();
         while let Some(r) = rows.next()? {
             let mut row = Row::new();
             for (k, name) in names.iter().enumerate() {
@@ -53,13 +55,23 @@ fn sqlite(path: &str, made: &Made) -> Result<Source> {
                     ValueRef::Integer(n) => n.into(),
                     ValueRef::Real(x) => x.into(),
                     ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned().into(),
-                    // No field keeps bytes.
-                    ValueRef::Null | ValueRef::Blob(_) => Value::Null,
+                    ValueRef::Null => Value::Null,
+                    // SQLite keeps a text as bytes when it was written so.
+                    ValueRef::Blob(b) => match std::str::from_utf8(b) {
+                        Ok(t) => t.into(),
+                        Err(_) => {
+                            if made.tables[table].fields.contains_key(name) {
+                                out.bytes.insert(format!("{table}.{name}: bytes that are no text are not copied"));
+                            }
+                            Value::Null
+                        }
+                    },
                 };
                 row.insert(name.clone(), v);
             }
             all.push(row);
         }
+        out.rows.insert(table.clone(), all);
     }
     Ok(out)
 }
@@ -143,7 +155,7 @@ fn fit(f: &Field, v: &Value) -> Option<Value> {
         }
         // A time without a zone is taken as UTC, not cut to its day.
         (Kind::Datetime, Value::String(s)) if s.len() > 10 => {
-            let zoned = s[10..].contains(['Z', '+', '-']);
+            let zoned = s.get(10..).is_none_or(|t| t.contains(['Z', '+', '-']));
             if zoned { v.clone() } else { format!("{s}Z").into() }
         }
         (Kind::Date, Value::String(s)) if s.len() > 10 => s.get(..10).unwrap_or(s).into(),
@@ -164,7 +176,7 @@ struct Account {
 /// Only bcrypt, which PocketBase and Supabase use, and no cost that would stall a sign-in.
 fn usable(hash: &str) -> bool {
     let cost = hash.get(4..6).and_then(|c| c.parse::<u32>().ok());
-    crate::crypto::is_bcrypt(hash) && cost.is_some_and(|c| c <= 14)
+    crate::crypto::is_bcrypt(hash) && cost.is_some_and(|c| c <= 12)
 }
 
 fn millis(v: Option<&Value>) -> Option<i64> {
@@ -190,6 +202,9 @@ fn people(source: &mut Source, made: &Made, notes: &mut Vec<String>) -> Vec<Inco
     let mut accounts: BTreeMap<String, Row> =
         std::mem::take(&mut source.accounts).into_iter().filter_map(|a| Some((old_key(a.get("id")?)?, a))).collect();
     let supabase = !accounts.is_empty();
+    // Without a table of the people, what `auth.users` says of them is all there is. With one, it is their row:
+    // whoever may read it must not find there what was only in `auth.users`.
+    let public = old.is_some();
     let mut without = 0;
     let mut out = Vec::new();
     let mut take = |mut row: Row, id: Option<String>, account: Option<Row>| {
@@ -205,14 +220,15 @@ fn people(source: &mut Source, made: &Made, notes: &mut Vec<String>) -> Vec<Inco
             let verified = !a.get("email_confirmed_at").unwrap_or(&Value::Null).is_null();
             row.insert(column("verified"), verified.into());
             let name = column("name");
-            if row.get(&name).and_then(Value::as_str).is_none_or(str::is_empty)
+            if !public
+                && row.get(&name).and_then(Value::as_str).is_none_or(str::is_empty)
                 && let Some(meta) = a.get("raw_user_meta_data")
                 && let Some(n) = meta["name"].as_str().or_else(|| meta["full_name"].as_str())
             {
                 row.insert(name, n.into());
             }
             for (field, theirs) in [("created_at", "created_at"), ("updated_at", "updated_at")] {
-                if let Some(t) = a.get(theirs).filter(|t| !t.is_null()) {
+                if let Some(t) = a.get(theirs).filter(|t| !public && !t.is_null()) {
                     row.entry(column(field)).or_insert_with(|| t.clone());
                 }
             }
@@ -247,8 +263,10 @@ fn people(source: &mut Source, made: &Made, notes: &mut Vec<String>) -> Vec<Inco
 
 /// Tables in the order their required links can be filled.
 fn order(schema: &crate::schema::Schema, names: BTreeSet<String>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    // The people first: who has an account here already is known before a row points at them.
+    let mut out: Vec<String> = names.get(USERS).cloned().into_iter().collect();
     let mut left = names.clone();
+    left.remove(USERS);
     while !left.is_empty() {
         let ready = |t: &&String| {
             schema.tables[*t].fields.values().all(|f| {
@@ -295,7 +313,10 @@ pub async fn copy(app: &App, from: &str, skip_bad: bool) -> Result<Copied> {
         !tables.is_empty() || made.tables.is_empty(),
         "none of the tables is here yet: start the server once, it applies the migrations"
     );
+    notes.extend(std::mem::take(&mut source.bytes));
     let persons = people(&mut source, &made, &mut out.notes);
+    // The ids the people of the other database get here.
+    let theirs: BTreeSet<String> = persons.iter().filter_map(|p| Some(new_id(USERS, p.id.as_deref()?))).collect();
     tables.entry(USERS.into()).or_insert(None);
     let mut persons = Some(persons);
 
@@ -303,6 +324,7 @@ pub async fn copy(app: &App, from: &str, skip_bad: bool) -> Result<Copied> {
     let mut tx = app.db.write(Who::Admin).await?;
     // People who have an account here already, by the id they would have got.
     let mut known: BTreeMap<String, String> = BTreeMap::new();
+    let mut claimed = BTreeSet::new();
     // Optional links wait until every row is in: rows may point at each other.
     let mut later: Vec<(String, String, String, String, String)> = Vec::new();
     let mut passwords = 0;
@@ -338,7 +360,11 @@ pub async fn copy(app: &App, from: &str, skip_bad: bool) -> Result<Copied> {
         }
         for incoming in rows {
             let Incoming { id: old_id, row, account } = incoming;
-            let id = old_id.as_deref().map_or_else(|| uuid::Uuid::now_v7().to_string(), |o| new_id(&table, o));
+            let mut id = old_id.as_deref().map_or_else(|| uuid::Uuid::now_v7().to_string(), |o| new_id(&table, o));
+            // A row about a person, as a profile, follows their account.
+            if table != USERS && made.people.contains(&table) {
+                id = known.get(&id).cloned().unwrap_or(id);
+            }
             let at = format!("{table} {}", old_id.as_deref().unwrap_or("without a key").replace('\0', ", "));
             if scope.get_in(&mut tx, &table, &id, Some("id")).await?.is_some() {
                 out.there += 1;
@@ -368,7 +394,16 @@ pub async fn copy(app: &App, from: &str, skip_bad: bool) -> Result<Copied> {
                     notes.insert(format!("there is no field {table}.{name} here, it is not copied"));
                     continue;
                 };
-                let Some(mut v) = fit(f, v) else { continue };
+                let Some(mut v) = fit(f, v) else {
+                    // Nothing there stays nothing here: a default or the time of the copy would say something new,
+                    // and a rule might open on it.
+                    if f.auto.is_some() {
+                        after.insert(name.clone(), Value::Null);
+                    } else if !f.required && f.kind != Kind::Link && f.computed.is_none() {
+                        body.insert(name.clone(), Value::Null);
+                    }
+                    continue;
+                };
                 if f.kind == Kind::Files {
                     notes.insert(format!("{table}.{name}: files are not copied"));
                     continue;
@@ -380,11 +415,21 @@ pub async fn copy(app: &App, from: &str, skip_bad: bool) -> Result<Copied> {
                     after.insert(name.clone(), v);
                     continue;
                 }
+                if let Some(to) = mapped.and_then(|m| m.many.get(name))
+                    && let Value::Array(ids) = &mut v
+                {
+                    for one in ids.iter_mut() {
+                        let Some(key) = old_key(one) else { continue };
+                        let target = new_id(to, &key);
+                        let mine = known.get(&target).filter(|_| made.people.contains(to));
+                        *one = mine.cloned().unwrap_or(target).into();
+                    }
+                }
                 if f.kind == Kind::Link {
                     let to = f.to.as_deref().expect("a link has a table");
                     let Some(key) = old_key(&v) else { continue };
                     let target = new_id(to, &key);
-                    let target = known.get(&target).filter(|_| to == USERS).cloned().unwrap_or(target);
+                    let target = known.get(&target).filter(|_| made.people.contains(to)).cloned().unwrap_or(target);
                     if !f.required {
                         links.push((name.clone(), to.to_string(), target));
                         continue;
@@ -396,11 +441,22 @@ pub async fn copy(app: &App, from: &str, skip_bad: bool) -> Result<Copied> {
             if table == USERS
                 && let Some(email) = body.get("email").and_then(Value::as_str)
             {
-                let sql = "select \"id\" from \"users\" where \"email\" = $1";
-                if let Some(mine) = tx.query(sql, &[email.into()]).await?.first().map(|r| r[0].text()) {
-                    notes.insert(format!("{email} has an account here already, it stays as it is"));
-                    known.insert(id, mine);
-                    out.there += 1;
+                let sql = "select \"id\", \"verified\" from \"users\" where \"email\" = $1";
+                if let Some(mine) = tx.query(sql, &[email.into()]).await?.first() {
+                    let (mine, proven) = (mine[0].text(), mine[1].truthy());
+                    // Only an account that was here before and proved the address is taken for the same person:
+                    // anybody may sign up with an address of another.
+                    let why = if theirs.contains(&mine) || !claimed.insert(mine.clone()) {
+                        "two people there have this address"
+                    } else if !proven {
+                        "an account here has this address and has not confirmed it: delete it, or confirm it"
+                    } else {
+                        notes.insert(format!("{email} has an account here already, it stays as it is"));
+                        known.insert(id, mine);
+                        out.there += 1;
+                        continue;
+                    };
+                    out.errors.push(format!("{at}, {email}: {why}"));
                     continue;
                 }
             }
