@@ -809,7 +809,7 @@ async fn migration(c: MigrationCmd, out: &Output) -> Result<()> {
         }
         MigrationCmd::Apply { reason } => {
             let s = Server::saved()?;
-            warn_by_hand(&s).await;
+            warn_by_hand(&s).await?;
             for (n, m) in new_ones(&s).await?.0 {
                 let b = json!({ "name": n, "migration": m.to_toml(), "reason": reason });
                 let r = s.call("POST", "/admin/schema/apply", Some(b)).await?;
@@ -850,17 +850,21 @@ async fn take_schema(from: &str, out: &Output) -> Result<()> {
     })
 }
 
-/// Best effort: a server older than this program does not know the question.
-async fn by_hand(s: &Server) -> Vec<String> {
-    let v = s.call("GET", "/admin/drift", None).await.unwrap_or_default();
-    v["data"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str().map(String::from)).collect()
+/// A server older than this program does not know the question. Any other failure is not an answer of "nothing".
+async fn by_hand(s: &Server) -> Result<Vec<String>> {
+    let v = match s.call("GET", "/admin/drift", None).await {
+        Err(e) if e.downcast_ref::<Stop>().is_some_and(|s| s.0 == "not found") => Value::Null,
+        v => v?,
+    };
+    Ok(v["data"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str().map(String::from)).collect())
 }
 
 /// Said before an apply, which goes on: the change by hand stays until it is recorded or reverted.
-async fn warn_by_hand(s: &Server) {
-    for c in by_hand(s).await {
+async fn warn_by_hand(s: &Server) -> Result<()> {
+    for c in by_hand(s).await? {
         eprintln!("changed outside migrations: {c} (record or revert it in the studio, under Changes)");
     }
+    Ok(())
 }
 
 async fn status(out: &Output) -> Result<()> {
@@ -868,7 +872,7 @@ async fn status(out: &Output) -> Result<()> {
     let v = s.call("GET", "/admin/overview", None).await?;
     let (new, _) = new_ones(&s).await?;
     let main = s.call("GET", "/admin/schema", None).await?;
-    let by_hand = by_hand(&s).await;
+    let by_hand = by_hand(&s).await?;
     let here = Path::new("schema.toml").exists().then(|| read_schema(Path::new("schema.toml"))).transpose()?;
     let there = Schema::from_toml(main["toml"].as_str().unwrap_or(""))?;
     let word = if here.is_none() { "no schema.toml here" } else { "same" };
@@ -909,7 +913,7 @@ async fn changes(c: ChangesCmd, out: &Output) -> Result<()> {
             s.call("PUT", &at(&name), Some(json!({ "toml": t }))).await?
         }
         ChangesCmd::Apply { name, reason } => {
-            warn_by_hand(&s).await;
+            warn_by_hand(&s).await?;
             s.call("POST", &format!("{}/apply", at(&name)), Some(json!({ "reason": reason }))).await?
         }
         ChangesCmd::Discard { name } => s.call("DELETE", &at(&name), None).await?,

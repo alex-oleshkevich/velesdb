@@ -512,12 +512,12 @@ async fn drift_record(State(app): St, c: Caller, Body2(seen): Body2<Seen>) -> Ou
     Ok(Json(json!({ "name": name, "migration": m.to_toml() })))
 }
 
-/// Owners only: it drops what was added by hand, and no backup holds that.
+/// Owners only: it undoes what somebody did in the database.
 async fn drift_revert(State(app): St, c: Caller, Body2(seen): Body2<Seen>) -> Out {
     let who = careful(&c, "owner")?;
     let _one = app.migrating.lock().await;
     let changes = drifted(&app, &seen).await?;
-    drift::revert(&app.db, &app.schema()).await.map_err(wrong)?;
+    drift::revert(&app.db, &app.schema(), &drift::mark(&changes)).await.map_err(wrong)?;
     let what: Vec<String> = changes.iter().map(drift::Change::text).collect();
     app.audit(&who.user, "schema.revert", "database", json!({ "changes": what })).await?;
     app.written.notify_waiters();

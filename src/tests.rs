@@ -5167,3 +5167,131 @@ both!(a_link_dropped_by_hand_is_recorded, s, {
     assert_eq!(drift(&s).await.0, [""; 0]);
     s.ok("POST", "/api/parts", As::Admin, Some(json!({ "label": "nut" }))).await;
 });
+
+both!(no_migration_and_no_revert_takes_what_was_done_by_hand, s, {
+    let fields = "label = { type = \"text\", unique = true }";
+    with_parts(&s, "parts", fields).await;
+    s.ok("POST", "/api/parts", As::Admin, Some(json!({ "label": "bolt" }))).await;
+    by_hand(&s, "alter table parts add column sku text; update parts set sku = 'n-1';").await;
+    let apply = async |name: &str, toml: String| {
+        s.send("POST", "/admin/schema/apply", As::Admin, Some(json!({ "name": name, "toml": toml }))).await
+    };
+    let (st, v) = apply("gone", SCHEMA.into()).await;
+    assert!(st == 422 && v.to_string().contains("changed by hand"), "{st} {v:#}");
+    if matches!(s.app.db, crate::db::Db::Sqlite(_)) {
+        // Making the field required copies the table, without the column.
+        let toml = format!("{SCHEMA}\n[tables.parts.fields]\nlabel = {{ type = \"text\", required = true }}");
+        let (st, v) = apply("copy", toml).await;
+        assert!(st == 422 && v.to_string().contains("changed by hand"), "{st} {v:#}");
+    }
+    assert_eq!(s.count("select count(*) from parts where sku = 'n-1'").await, 1);
+
+    let revert = async || {
+        let hash = drift(&s).await.1["hash"].clone();
+        s.send("POST", "/admin/drift/revert", As::Admin, Some(json!({ "hash": hash }))).await
+    };
+    let (st, v) = revert().await;
+    assert!(st == 422 && v.to_string().contains("parts.sku holds values"), "{st} {v:#}");
+    by_hand(&s, "update parts set sku = null").await;
+    assert_eq!(revert().await.0, 200);
+
+    by_hand(&s, "alter table parts rename to pieces").await;
+    let (st, v) = revert().await;
+    assert!(st == 422 && v.to_string().contains("pieces holds rows"), "{st} {v:#}");
+    assert_eq!(s.count("select count(*) from pieces").await, 1);
+    by_hand(&s, "delete from pieces").await;
+    let (st, v) = revert().await;
+    assert_eq!(st, 200, "{v:#}");
+    assert_eq!(drift(&s).await.0, [""; 0]);
+    s.ok("POST", "/api/parts", As::Admin, Some(json!({ "label": "nut" }))).await;
+});
+
+both!(a_revert_makes_again_what_stands_on_other_things, s, {
+    let toml = format!(
+        "{SCHEMA}\n[tables.alpha.fields]\nof = {{ type = \"link\", to = \"beta\" }}\n[tables.beta.fields]\n\
+         size = {{ type = \"int\" }}\ntwice = {{ type = \"int\", computed = \"record.size * 2\" }}"
+    );
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "name": "linked", "toml": toml }))).await;
+    let revert = async || {
+        let v = drift(&s).await.1;
+        s.ok("POST", "/admin/drift/revert", As::Admin, Some(json!({ "hash": v["hash"] }))).await;
+        assert_eq!(drift(&s).await.0, [""; 0]);
+    };
+    if matches!(s.app.db, crate::db::Db::Postgres(_)) {
+        by_hand(&s, "alter table beta drop column size cascade").await;
+        revert().await;
+    }
+    by_hand(&s, "drop table alpha; drop table beta;").await;
+    revert().await;
+    let beta = s.ok("POST", "/api/beta", As::Admin, Some(json!({ "size": 2 }))).await;
+    assert_eq!(beta["twice"], 4);
+    s.ok("POST", "/api/alpha", As::Admin, Some(json!({ "of": beta["id"] }))).await;
+});
+
+both!(a_record_says_exactly_what_the_database_has_or_nothing, s, {
+    with_parts(&s, "parts", "label = { type = \"text\" }\nsize = { type = \"int\", unique = true }").await;
+    let sqlite = matches!(s.app.db, crate::db::Db::Sqlite(_));
+    let odd = if sqlite {
+        [
+            "create unique index by_label on parts (label collate nocase)",
+            "create index by_label on parts (label desc)",
+            "alter table parts add column twice integer generated always as (size * 2) virtual",
+        ]
+    } else {
+        [
+            "create unique index by_label on parts (label) include (size)",
+            "create index by_label on parts (label desc)",
+            "alter table parts add column twice bigint generated always as (size * 2) stored",
+        ]
+    };
+    for sql in odd {
+        by_hand(&s, sql).await;
+        let v = drift(&s).await.1;
+        let hash = Some(json!({ "hash": v["hash"] }));
+        assert_eq!(s.send("POST", "/admin/drift/record", As::Admin, hash.clone()).await.0, 422, "{sql}");
+        s.ok("POST", "/admin/drift/revert", As::Admin, hash).await;
+    }
+    let record = async || {
+        let v = drift(&s).await.1;
+        s.ok("POST", "/admin/drift/record", As::Admin, Some(json!({ "hash": v["hash"] }))).await;
+        assert_eq!(drift(&s).await.0, [""; 0]);
+    };
+    by_hand(&s, "alter table parts add column sku text default 'none'").await;
+    record().await;
+    if !sqlite {
+        // One field changed in two ways is one change of the migration.
+        by_hand(&s, "drop index \"parts.size.key\"; alter table parts alter column size type text").await;
+        record().await;
+        let f = s.app.schema().tables["parts"].fields["size"].clone();
+        assert!(f.kind == crate::schema::Kind::Text && !f.unique, "{f:?}");
+    }
+    // The next migration starts from what was recorded.
+    let size = if sqlite { "int" } else { "text" };
+    let unique = if sqlite { ", unique = true" } else { "" };
+    let next = format!(
+        "label = {{ type = \"text\" }}\nsize = {{ type = \"{size}\"{unique} }}\n\
+         sku = {{ type = \"text\", default = \"none\" }}\nnote = {{ type = \"text\" }}"
+    );
+    with_parts(&s, "next", &next).await;
+    assert_eq!(drift(&s).await.0, [""; 0]);
+});
+
+both!(a_start_shows_a_change_by_hand_and_does_not_repair_it, s, {
+    let toml = format!(
+        "{SCHEMA}\n[tables.parts.rules]\nread = \"record.label == 'x'\"\n[tables.parts.fields]\n\
+         label = {{ type = \"text\", unique = true }}"
+    );
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "name": "parts", "toml": toml }))).await;
+    let start = async || drop(App::open(s.app.config.clone()).await.unwrap());
+    by_hand(&s, "drop index \"parts.label.key\"").await;
+    start().await;
+    assert_eq!(drift(&s).await.0, ["index parts.label.key of parts removed"]);
+    let cascade = if matches!(s.app.db, crate::db::Db::Sqlite(_)) { "" } else { " cascade" };
+    by_hand(&s, &format!("drop table parts{cascade}")).await;
+    start().await;
+    assert_eq!(drift(&s).await.0, ["table parts removed"]);
+    let v = drift(&s).await.1;
+    s.ok("POST", "/admin/drift/revert", As::Admin, Some(json!({ "hash": v["hash"] }))).await;
+    assert_eq!(drift(&s).await.0, [""; 0]);
+    start().await;
+});

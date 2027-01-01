@@ -627,14 +627,18 @@ pub async fn prepare(db: &Db) -> Res<Schema> {
                 }
             }
         }
-        let before = crate::drift::read(&mut tx, db.dialect()).await?;
-        for (_, sql) in s.tables.iter().flat_map(|(n, t)| ddl::indexes(n, t)) {
-            tx.batch(&sql.replacen("index ", "index if not exists ", 1)).await?;
-        }
-        crate::files::mark(&mut tx, &s).await?;
-        after_tables(&mut tx, db, &s).await?;
-        crate::drift::keep(&mut tx, db.dialect(), &before).await?;
+        // A table changed by hand keeps what was done to it: making an index again would hide the change.
+        let hand: Vec<String> =
+            crate::drift::now(&mut tx, db.dialect()).await?.into_iter().map(|c| c.item.table).collect();
         tx.commit().await?;
+        if let Err(e) = renew(db, &s, &hand).await {
+            // What was made by hand may be in the way. The server starts, so that it can be recorded or reverted, and
+            // the rules of the last migration stay.
+            if hand.is_empty() {
+                return Err(e);
+            }
+            tracing::error!("rules and indexes were not renewed: {e:#}");
+        }
         return Ok(s);
     }
     let s = Schema::base();
@@ -648,6 +652,19 @@ pub async fn prepare(db: &Db) -> Res<Schema> {
     crate::drift::accept(&mut tx, db.dialect()).await?;
     tx.commit().await?;
     Ok(s)
+}
+
+/// Makes the indexes, triggers and rules of the schema again, as a new version may bring others.
+async fn renew(db: &Db, s: &Schema, hand: &[String]) -> Res<()> {
+    let mut tx = db.write(Who::Admin).await?;
+    let before = crate::drift::read(&mut tx, db.dialect()).await?;
+    for (_, sql) in s.tables.iter().filter(|(n, _)| !hand.contains(n)).flat_map(|(n, t)| ddl::indexes(n, t)) {
+        tx.batch(&sql.replacen("index ", "index if not exists ", 1)).await?;
+    }
+    crate::files::mark(&mut tx, s).await?;
+    after_tables(&mut tx, db, s).await?;
+    crate::drift::keep(&mut tx, db.dialect(), &before).await?;
+    Ok(tx.commit().await?)
 }
 
 fn app_role(db: &Db) -> &str {
@@ -774,9 +791,10 @@ pub async fn run(db: &Db, old: &Schema, name: &str, m: &Migration, trial: bool) 
     step(db, old, name, m, None, trial).await
 }
 
-/// A migration for what the database already has: only `sql` runs, and the database is taken as it then is.
-pub async fn record(db: &Db, old: &Schema, name: &str, m: &Migration, sql: Vec<String>) -> Res<Outcome> {
-    step(db, old, name, m, Some(sql), false).await
+/// A migration for what the database already has: only `sql` runs, and the database is taken as it then is. `seen` is
+/// the mark of the changes by hand that it says.
+pub async fn record(db: &Db, old: &Schema, name: &str, m: &Migration, sql: Vec<String>, seen: String) -> Res<Outcome> {
+    step(db, old, name, m, Some((sql, seen)), false).await
 }
 
 async fn step(
@@ -784,7 +802,7 @@ async fn step(
     old: &Schema,
     name: &str,
     m: &Migration,
-    given: Option<Vec<String>>,
+    given: Option<(Vec<String>, String)>,
     trial: bool,
 ) -> Res<Outcome> {
     let new = m.apply_to(old)?;
@@ -793,14 +811,17 @@ async fn step(
         let list: Vec<String> = problems.iter().map(|p| format!("{}: {}", p.at, p.problem)).collect();
         bail!("{}", list.join("\n"));
     }
-    let by_hand = given.is_some();
-    let sql = match given {
-        Some(sql) => sql,
-        None => plan(old, m, &new, db.dialect())?,
+    let (sql, seen) = match given {
+        Some((sql, seen)) => (sql, Some(seen)),
+        None => (plan(old, m, &new, db.dialect())?, None),
     };
     let start = now_ms();
     let mut tx = db.write(Who::Admin).await?;
     let before = crate::drift::read(&mut tx, db.dialect()).await?;
+    if let Some(seen) = &seen {
+        let hand = crate::drift::now(&mut tx, db.dialect()).await?;
+        ensure!(crate::drift::mark(&hand) == *seen, "the database changed since you looked at it");
+    }
     unguard(&mut tx, db).await?;
     if db.dialect() == Dialect::Postgres && new.has_vectors() {
         need_pgvector(&mut tx).await?;
@@ -839,7 +860,8 @@ async fn step(
     }
     guard(&mut tx, db, &new).await?;
     save_schema(&mut tx, &new).await?;
-    if by_hand {
+    if seen.is_some() {
+        crate::drift::check_record(&mut tx, db.dialect(), old, &new).await?;
         crate::drift::accept(&mut tx, db.dialect()).await?;
     } else {
         crate::drift::keep(&mut tx, db.dialect(), &before).await?;
