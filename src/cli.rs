@@ -228,6 +228,9 @@ enum BackupCmd {
         db: Option<String>,
         #[arg(long)]
         data: PathBuf,
+        /// `velesdb-panel` takes only a backup of a panel.
+        #[arg(skip)]
+        panel: bool,
     },
 }
 /// Look into the database
@@ -352,7 +355,7 @@ pub async fn panel_main() -> ExitCode {
         }
         PanelOnly::Owner { email, s } => owner(&email, &s, false).await.map(|id| println!("{id}")),
         PanelOnly::Restore { name, from, db, data } => {
-            backups(BackupCmd::Restore { name, from, db, data }, &Output { json: false }, false).await
+            backups(BackupCmd::Restore { name, from, db, data, panel: true }, &Output { json: false }, false).await
         }
     };
     finish(done)
@@ -1007,10 +1010,14 @@ async fn rules(c: RulesCmd, out: &Output) -> Result<()> {
 }
 
 async fn backups(c: BackupCmd, out: &Output, no_input: bool) -> Result<()> {
-    if let BackupCmd::Restore { name, from, db, data } = c {
+    if let BackupCmd::Restore { name, from, db, data, panel } = c {
         let key = backup::key_from_text(&secret("Recovery key", no_input)?)?;
         let db = db.unwrap_or_else(|| data.join("velesdb.db").to_string_lossy().into_owned());
-        let m = backup::restore(&Disk(from), &name, &key, &db, &data).await?;
+        let store = Disk(from);
+        if panel && !backup::manifest(&store, &name, &key).await?.of_a_panel() {
+            bail!("{name} is the backup of an instance, restore it with velesdb");
+        }
+        let m = backup::restore(&store, &name, &key, &db, &data).await?;
         let r = json!({ "at": m.at, "rows": m.rows, "files": m.blobs.len() });
         return out.show(&r, || m.rows.iter().filter(|r| *r.1 > 0).map(|(t, n)| format!("{t} {n}\n")).collect());
     }

@@ -43,7 +43,7 @@ pub struct Manifest {
     pub at: String,
     pub schema: String,
     pub settings: Option<String>,
-    /// Secrets of functions, the link to a panel and the Postgres server of a panel, sealed as they are in the database.
+    /// What functions, the link to a panel and the Postgres server of a panel keep, as it is in the database.
     #[serde(default)]
     state: BTreeMap<String, String>,
     /// The compose files of the instances of a panel, by name.
@@ -217,6 +217,12 @@ pub async fn list(store: &dyn BlobStore) -> Result<Vec<(String, u64)>> {
     }
     out.reverse();
     Ok(out)
+}
+
+impl Manifest {
+    pub fn of_a_panel(&self) -> bool {
+        self.rows.contains_key(INSTANCES.0)
+    }
 }
 
 pub async fn manifest(store: &dyn BlobStore, name: &str, key: &[u8; 32]) -> Result<Manifest> {

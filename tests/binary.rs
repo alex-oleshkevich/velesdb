@@ -187,6 +187,19 @@ async fn a_project_from_the_command_line() {
         ],
         &key,
     );
+    p.program = env!("CARGO_BIN_EXE_velesdb-panel");
+    let no = p.path("panel");
+    let args = [
+        "restore",
+        list[0]["name"].as_str().unwrap(),
+        "--from",
+        from.to_str().unwrap(),
+        "--data",
+        no.to_str().unwrap(),
+    ];
+    assert_eq!(p.run(&args, &key).0, 1, "not the backup of a panel");
+    assert!(!no.exists());
+    p.program = env!("CARGO_BIN_EXE_velesdb");
 
     let key = p.ok(&["key", "create", "k", "--can", "visits:read"], "");
     let r = reqwest::Client::new().get(format!("{url}/api/visits")).bearer_auth(key.trim()).send().await.unwrap();
@@ -322,7 +335,8 @@ async fn a_panel_comes_back_from_its_backup() {
     wait(&format!("{}/health", made["url"].as_str().unwrap()), false).await;
     owner.idle(id).await;
     assert_eq!(owner.call("POST", &format!("/panel/instances/{id}/start"), json!({})).await.0, 204);
-    assert_eq!(owner.idle(id).await["state"]["name"], "shop", "and its data is where it was");
+    // Only its database knows that the owner once opened it: the name comes from the compose file.
+    assert_eq!(owner.idle(id).await["state"]["people"], 1, "and its data is where it was");
 }
 
 #[tokio::test]
