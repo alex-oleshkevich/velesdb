@@ -1,5 +1,6 @@
 //! Takes the place and the camera out of uploaded pictures and videos.
-//! Each format keeps only what is needed to show it, so a new kind of metadata goes too.
+//! Only a file known to be a picture or a movie is rewritten. It keeps what is needed to show it,
+//! so a new kind of metadata goes too.
 
 use crate::error::{Error, Result};
 use axum::http::StatusCode;
@@ -176,15 +177,17 @@ fn vint(b: &[u8], at: usize) -> Option<(u64, u64, usize)> {
     Some((raw, raw & !(1 << (7 * n)), n))
 }
 
-/// Blanks the tags of WebM and MKV, where a place is written.
+/// Blanks the tags of WebM and MKV, where a place is written. The one that makes a video a sphere stays.
 fn webm(mut b: Vec<u8>) -> Vec<u8> {
     const SEGMENT: u64 = 0x1853_8067;
     const TAGS: u64 = 0x1254_c367;
+    const TAG: u64 = 0x7373;
+    const CRC: u64 = 0xbf;
     let mut at = 0;
     while let Some((id, _, i)) = vint(&b, at) {
         let Some((_, size, s)) = vint(&b, at + i) else { break };
-        // The segment is entered: its children follow its head.
-        if id == SEGMENT {
+        // The segment and its tags are entered: their children follow the head.
+        if id == SEGMENT || id == TAGS {
             at += i + s;
             continue;
         }
@@ -196,20 +199,25 @@ fn webm(mut b: Vec<u8>) -> Vec<u8> {
         else {
             break;
         };
-        if id == TAGS {
-            // A `Void` element of the same length, so nothing else moves.
-            let len = end - at;
-            b[at..end].fill(0);
-            b[at] = 0xec;
-            if len < 9 {
-                b[at + 1] = 0x80 | (len - 2) as u8;
-            } else {
-                b[at + 1..at + 9].copy_from_slice(&((len - 9) as u64 | 1 << 56).to_be_bytes());
-            }
+        // A checksum of the tags would not match what is left of them.
+        if id == CRC || id == TAG && !b[at..end].windows(9).any(|w| w == b"SPHERICAL") {
+            void(&mut b[at..end]);
         }
         at = end;
     }
     b
+}
+
+/// A `Void` element of the same length, so nothing else moves.
+fn void(b: &mut [u8]) {
+    let len = b.len();
+    b.fill(0);
+    b[0] = 0xec;
+    if len < 9 {
+        b[1] = 0x80 | (len - 2) as u8;
+    } else {
+        b[1..9].copy_from_slice(&((len - 9) as u64 | 1 << 56).to_be_bytes());
+    }
 }
 
 /// A box of MP4 and its relatives.
@@ -261,8 +269,11 @@ fn dirty() -> Error {
 
 fn boxes(mut b: Vec<u8>) -> Result<Vec<u8>> {
     const FILE: &[&[u8]] = &[b"ftyp", b"styp", b"mdat", b"moof", b"mfra", b"sidx", b"ssix", b"prft", b"pdin"];
-    const MOVIE: &[&[u8]] = &[b"mvhd", b"mvex", b"iods", b"pssh", b"cmov", b"prfl", b"clip", b"ctab"];
+    const MOVIE: &[&[u8]] = &[b"mvhd", b"mvex", b"iods", b"pssh", b"cmov", b"rmra", b"prfl", b"clip", b"ctab"];
     let top = atoms(&b, 0, b.len());
+    if !viewable(&b, &top) {
+        return Ok(b);
+    }
     let mut dropped = HashSet::new();
     for a in &top {
         match &a.kind {
@@ -296,6 +307,26 @@ fn boxes(mut b: Vec<u8>) -> Result<Vec<u8>> {
     Ok(b)
 }
 
+/// Whether this is a movie or a HEIF picture. Other files are built of boxes too, and camera raw keeps
+/// in its boxes what it takes to open it.
+fn viewable(b: &[u8], top: &[Atom]) -> bool {
+    // Canon and Blackmagic raw.
+    let raw = |trak: &Atom| {
+        let table = child(b, *trak, b"mdia").and_then(|a| child(b, a, b"minf")).and_then(|a| child(b, a, b"stbl"));
+        table.and_then(|a| child(b, a, b"stsd")).is_some_and(|a| b.get(a.body + 12..a.body + 14) == Some(b"br"))
+    };
+    b.get(4..12) != Some(b"ftypcrx ")
+        && top.iter().any(|a| match &a.kind {
+            b"moov" => {
+                let inside = atoms(b, a.body, a.end);
+                inside.iter().any(|c| matches!(&c.kind, b"mvhd" | b"cmov" | b"rmra"))
+                    && !inside.iter().any(|c| &c.kind == b"trak" && raw(c))
+            }
+            b"meta" => items(b, *a).iter().any(|c| &c.kind == b"iinf"),
+            _ => false,
+        })
+}
+
 /// Keeps the tracks a player shows. Any other one carries data, such as the place of each frame,
 /// and is blanked with its samples; its id is returned.
 fn track(b: &mut [u8], trak: Atom) -> Result<Option<usize>> {
@@ -304,8 +335,11 @@ fn track(b: &mut [u8], trak: Atom) -> Result<Option<usize>> {
     const PLAYED: &[&[u8]] =
         &[b"vide", b"soun", b"text", b"subt", b"sbtl", b"clcp", b"hint", b"tmcd", b"pict", b"auxv"];
     if PLAYED.contains(&handler) {
+        // The one `uuid` a player needs: it says that a video is a sphere.
+        const SPHERICAL: &[u8] = b"\xff\xcc\x82\x63\xf8\x55\x4a\x93\x88\x14\x58\x7a\x02\x52\x1f\xdd";
         for c in atoms(b, trak.body, trak.end) {
-            if matches!(&c.kind, b"udta" | b"meta" | b"uuid") {
+            let sphere = &c.kind == b"uuid" && b[c.body..c.end].starts_with(SPHERICAL);
+            if matches!(&c.kind, b"udta" | b"meta" | b"uuid") && !sphere {
                 blank(b, c);
             }
         }
@@ -360,12 +394,16 @@ fn wipe(b: &mut [u8], table: Atom) -> Result<()> {
     Ok(())
 }
 
+/// The boxes of a `meta` box: its version and flags are there in HEIF and missing in QuickTime.
+fn items(b: &[u8], meta: Atom) -> Vec<Atom> {
+    let skip = if number(b, meta.body, 4) == 0 { 4 } else { 0 };
+    atoms(b, (meta.body + skip).min(meta.end), meta.end)
+}
+
 /// The `meta` box of a HEIC or AVIF picture holds the picture itself, so only its EXIF and XMP items are zeroed.
 /// Any other `meta` box is metadata alone.
 fn still(b: &mut [u8], meta: Atom) -> Result<()> {
-    // The version and flags are there in HEIF and missing in QuickTime.
-    let skip = if number(b, meta.body, 4) == 0 { 4 } else { 0 };
-    let inside = atoms(b, (meta.body + skip).min(meta.end), meta.end);
+    let inside = items(b, meta);
     let find = |kind: &[u8; 4]| inside.iter().find(|a| &a.kind == kind).copied();
     let Some(info) = find(b"iinf") else {
         blank(b, meta);
@@ -543,6 +581,7 @@ mod tests {
         let moov = atom(
             b"moov",
             &[
+                &atom(b"mvhd", &[&words(&[0; 25])]),
                 &atom(b"udta", &[&atom(b"\xa9xyz", &[PLACE])]),
                 &atom(b"meta", &[&words(&[0]), &atom(b"keys", &[PLACE])]),
                 &track_of(b"vide", 1, frames, 6),
@@ -582,7 +621,9 @@ mod tests {
 
     fn mkv() -> Vec<u8> {
         let head = element(b"\x1a\x45\xdf\xa3", b"webm");
-        let tags = element(b"\x12\x54\xc3\x67", &[&b"LOCATION "[..], PLACE].concat());
+        let tag = element(b"\x73\x73", &[&b"LOCATION "[..], PLACE].concat());
+        let sphere = element(b"\x73\x73", b"SPHERICAL-VIDEO");
+        let tags = element(b"\x12\x54\xc3\x67", &[element(b"\xbf", b"sums"), tag, sphere].concat());
         let segment = element(b"\x18\x53\x80\x67", &[tags, element(b"\x1f\x43\xb6\x75", b"FRAMES")].concat());
         [head, segment].concat()
     }
@@ -601,6 +642,7 @@ mod tests {
             assert!(has(&file, PLACE), "{name}");
             assert!(!has(&out, PLACE) && !has(&out, b"Pixel 9"), "{name}");
             assert!(has(&out, picture), "{name}");
+            assert_eq!(name == "webm", has(&out, b"SPHERICAL"), "{name}");
             assert_eq!(cleaned(&out), out, "{name}");
         }
         // Where an offset may point, nothing moves.
@@ -618,10 +660,34 @@ mod tests {
         assert!(!has(&out, PLACE) && has(&out, b"PIXELS"));
         assert_eq!(out.len(), file.len());
         // A video cut short keeps its frames.
-        let cut = [atom(b"ftyp", &[b"isom"]), b"\0\0\x40\x00mdatFRAMES".to_vec()].concat();
-        assert_eq!(cleaned(&cut), cut);
-        // Text that looks like a box is left alone.
-        assert_eq!(cleaned(b"The free plan"), b"The free plan");
+        let cut = [mp4(), b"\0\0\x40\x00mdatFRAMES".to_vec()].concat();
+        assert!(cleaned(&cut).ends_with(b"\0\0\x40\x00mdatFRAMES"));
+    }
+
+    #[test]
+    fn only_a_picture_or_a_movie_is_rewritten() {
+        let movie = |brand: &[u8], inside: &[u8]| {
+            [atom(b"ftyp", &[brand]), atom(b"moov", &[&atom(b"mvhd", &[]), inside])].concat()
+        };
+        let stsd = atom(b"stsd", &[&words(&[0, 1, 16]), b"brhq"]);
+        let raw = atom(b"trak", &[&atom(b"mdia", &[&atom(b"minf", &[&atom(b"stbl", &[&stsd])])])]);
+        for file in [
+            b"The free plan".to_vec(),
+            // An XDR string: a length, then text that reads as a box and what follows it.
+            b"\0\0\0\x08freeform".to_vec(),
+            movie(b"crx ", &atom(b"uuid", &[PLACE])),
+            movie(b"qt  ", &[raw, atom(b"meta", &[PLACE])].concat()),
+            // A movie that only names another one, and a sphere.
+            movie(b"qt  ", &atom(b"rmra", &[b"elsewhere"])),
+        ] {
+            assert_eq!(cleaned(&file), file);
+        }
+        let uuid = b"\xff\xcc\x82\x63\xf8\x55\x4a\x93\x88\x14\x58\x7a\x02\x52\x1f\xdd";
+        let hdlr = atom(b"hdlr", &[&words(&[0, 0]), b"vide"]);
+        let trak = |u: &[u8]| atom(b"trak", &[&atom(b"mdia", &[&hdlr]), &atom(b"uuid", &[u, b"equirectangular"])]);
+        let sphere = movie(b"isom", &trak(uuid));
+        assert_eq!(cleaned(&sphere), sphere);
+        assert!(!has(&cleaned(&movie(b"isom", &trak(&[0; 16]))), b"equirectangular"));
     }
 
     #[test]
@@ -633,7 +699,8 @@ mod tests {
         ];
         let minf = atom(b"minf", &[&atom(b"stbl", &[&stbl.concat()])]);
         let hdlr = atom(b"hdlr", &[&words(&[0, 0]), b"meta"]);
-        let moov = atom(b"moov", &[&atom(b"trak", &[&atom(b"mdia", &[&hdlr, &minf])])]);
+        let trak = atom(b"trak", &[&atom(b"mdia", &[&hdlr, &minf])]);
+        let moov = atom(b"moov", &[&atom(b"mvhd", &[]), &trak]);
         assert!(clean([atom(b"ftyp", &[b"isom"]), moov].concat()).is_err());
     }
 
