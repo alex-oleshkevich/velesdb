@@ -2050,25 +2050,27 @@ both!(the_panel_learns_the_size_of_an_instance, s, {
         let r = s.http.post(format!("{}/files", s.url)).bearer_auth(&s.owner).multipart(form).send().await.unwrap();
         assert!(r.status().is_success(), "{}", r.status());
     };
+    // On Postgres the database is in the size too, and it moves by itself, down as well.
+    let grown = |from: i64, by: i64| from + by - 1_000_000;
     upload(7).await;
     let filled = size().await;
-    assert!(filled >= empty + 8_000_000, "{empty} {filled}");
+    assert!(filled >= grown(empty, 8_000_000), "{empty} {filled}");
 
     s.ok("POST", "/admin/backups", As::Admin, None).await;
     let saved = size().await;
-    assert!(saved >= filled + 8_000_000, "{filled} {saved}");
+    assert!(saved >= grown(filled, 8_000_000), "{filled} {saved}");
 
     let at = begin(&s, &s.owner, 8_000_000).await;
     assert_eq!(tus(&s, "PATCH", &at, &s.owner, &[("upload-offset", "0")], vec![9; 4_000_000]).await.0, 204);
     let begun = size().await;
-    assert!(begun >= saved + 4_000_000, "an unfinished upload takes space too: {saved} {begun}");
+    assert!(begun >= grown(saved, 4_000_000), "an unfinished upload takes space too: {saved} {begun}");
 
     // While one count runs, the answer carries what the last one found.
     let busy = s.app.sizing.lock().await;
     upload(8).await;
     assert_eq!(size().await, begun);
     drop(busy);
-    assert!(size().await >= begun + 8_000_000);
+    assert!(size().await >= grown(begun, 8_000_000));
 });
 
 #[tokio::test(flavor = "multi_thread")]
