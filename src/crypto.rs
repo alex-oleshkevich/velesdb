@@ -70,19 +70,33 @@ pub async fn hash_password(p: String) -> anyhow::Result<String> {
     .await?
 }
 
+/// A hash of PocketBase or Supabase, kept until its person signs in.
+pub fn is_bcrypt(hash: &str) -> bool {
+    hash.len() == 60 && ["$2a$", "$2b$", "$2y$"].iter().any(|p| hash.starts_with(p))
+}
+
 /// Takes the same time for an unknown person, so an address cannot be guessed by the clock.
 pub async fn check_password(p: String, hash: Option<String>) -> bool {
+    // A hash of another system takes its own time, so every "no" waits until the same moment.
+    let answer = tokio::time::Instant::now() + std::time::Duration::from_millis(400);
     const NOBODY: &str =
         "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$G7Qn2nCvXlZ1c7o6Jt0v1fQ5yq5o6sQ0b6c3JkQmZ2E";
-    tokio::task::spawn_blocking(move || {
+    let ok = tokio::task::spawn_blocking(move || {
         let known = hash.is_some();
         let hash = hash.unwrap_or_else(|| NOBODY.into());
-        let ok =
-            PasswordHash::new(&hash).is_ok_and(|h| argon2::Argon2::default().verify_password(p.as_bytes(), &h).is_ok());
+        let ok = if is_bcrypt(&hash) {
+            bcrypt::verify(p.as_bytes(), &hash).unwrap_or(false)
+        } else {
+            PasswordHash::new(&hash).is_ok_and(|h| argon2::Argon2::default().verify_password(p.as_bytes(), &h).is_ok())
+        };
         ok && known
     })
     .await
-    .unwrap_or(false)
+    .unwrap_or(false);
+    if !ok {
+        tokio::time::sleep_until(answer).await;
+    }
+    ok
 }
 
 /// RFC 6238, 6 digits, 30 seconds. Gives the time step that matched, so a code works once.

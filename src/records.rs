@@ -997,6 +997,18 @@ impl<'a> Scope<'a> {
         Ok(seen.unwrap_or_else(|| Row::from_iter([("id".to_string(), id.into())])))
     }
 
+    /// Writes values into a row without asking anything: what the server fills itself, and links that waited for
+    /// their row. Only for a copy from another database.
+    pub async fn put_in(&self, tx: &mut Tx, table: &str, id: &str, values: &Row) -> Result<()> {
+        let mut params = Vec::new();
+        let set: Vec<String> =
+            self.stored(table, values, &mut params)?.into_iter().map(|(c, v)| format!("{c} = {v}")).collect();
+        let id = self.compiler(&mut params).bind(id.into(), Ty::Text);
+        let sql = format!("update {} set {} where \"id\" = {id}", ident(table), set.join(", "));
+        tx.query(&sql, &params).await?;
+        Ok(())
+    }
+
     /// The row that holds this value of a unique field.
     pub async fn same(&self, tx: &mut Tx, table: &str, name: &str, v: &Json) -> Result<Option<String>> {
         let f = self.table(table)?.field(name).ok_or_else(|| Error::field(name, "does not exist"))?;
