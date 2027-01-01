@@ -74,51 +74,6 @@ pub fn inline(mime: &str) -> bool {
     ["image/", "video/", "audio/", "application/pdf"].iter().any(|p| mime.starts_with(p))
 }
 
-/// Cuts the EXIF part out of a JPEG: it holds the place and the camera. The turn of the picture stays.
-pub fn without_exif(b: Vec<u8>) -> Vec<u8> {
-    if !b.starts_with(b"\xff\xd8") {
-        return b;
-    }
-    let mut out = b[..2].to_vec();
-    let mut at = 2;
-    while let Some(&[0xff, kind, hi, lo]) = b.get(at..at + 4) {
-        let end = at + 2 + usize::from(u16::from_be_bytes([hi, lo]));
-        // The length counts its own two bytes, so less than two is a broken file.
-        if kind == 0xda || end < at + 4 || end > b.len() {
-            break;
-        }
-        let part = &b[at..end];
-        if kind == 0xe1 && part[4..].starts_with(b"Exif\0\0") {
-            if let Some(turn) = orientation(&part[10..]).filter(|t| (2..=8).contains(t)) {
-                out.extend(
-                    b"\xff\xe1\x00\x22Exif\0\0MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00",
-                );
-                out.push(turn);
-                out.extend([0; 6]);
-            }
-        } else if kind != 0xe1 && kind != 0xed {
-            out.extend(part);
-        }
-        at = end;
-    }
-    out.extend(&b[at..]);
-    out
-}
-
-fn orientation(tiff: &[u8]) -> Option<u8> {
-    let big = tiff.starts_with(b"MM");
-    let short = |at: usize| {
-        let p = [*tiff.get(at)?, *tiff.get(at + 1)?];
-        Some(if big { u16::from_be_bytes(p) } else { u16::from_le_bytes(p) })
-    };
-    let first = if big { short(6)? } else { short(4)? } as usize;
-    (0..short(first)? as usize)
-        .map(|k| first + 2 + k * 12)
-        .find(|at| short(*at) == Some(0x0112))
-        .and_then(|at| short(at + 8))
-        .and_then(|t| u8::try_from(t).ok())
-}
-
 pub fn blob_key(sha: &str) -> String {
     format!("{}/{}/{sha}", &sha[..2], &sha[2..4])
 }
@@ -153,7 +108,7 @@ impl Form {
             let problem = format!("a file is at most {limit} MB");
             return Err(Error::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", problem));
         }
-        let body = without_exif(body);
+        let body = crate::strip::clean(body)?;
         let name: String = name.chars().filter(|c| !c.is_control() && !"/\\\"".contains(*c)).take(200).collect();
         self.spool.write_all(&body).await.map_err(Error::internal)?;
         let name = if name.is_empty() { "file".into() } else { name };
@@ -385,31 +340,5 @@ mod tests {
         assert_eq!(sniff(b"<html><script>alert(1)</script>"), "text/plain; charset=utf-8");
         assert!(!inline(sniff(b"<svg onload=alert(1)>")));
         assert_eq!(sniff(b"\x89PNG\r\n\x1a\n...."), "image/png");
-    }
-
-    #[test]
-    fn a_broken_picture_stays_as_it_is() {
-        for b in [&b"\xff\xd8\xff\xe1\x00\x00"[..], b"\xff\xd8\xff\xe1\x00\x01xx", b"\xff\xd8\xff"] {
-            assert_eq!(without_exif(b.to_vec()), b);
-        }
-    }
-
-    #[test]
-    fn exif_goes_and_the_turn_stays() {
-        let mut tiff = b"MM\x00\x2a\x00\x00\x00\x08\x00\x02".to_vec();
-        tiff.extend(b"\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00");
-        tiff.extend(b"\x88\x25\x00\x04\x00\x00\x00\x01SECRETGPS");
-        let mut jpg = b"\xff\xd8\xff\xe1".to_vec();
-        jpg.extend(((tiff.len() + 8) as u16).to_be_bytes());
-        jpg.extend(b"Exif\0\0");
-        jpg.extend(&tiff);
-        jpg.extend(b"\xff\xda\x00\x02pixels");
-        let out = without_exif(jpg);
-        assert!(!out.windows(6).any(|w| w == b"SECRET"));
-        assert!(out.ends_with(b"pixels"));
-        let at = out.windows(6).position(|w| w == b"Exif\0\0").unwrap();
-        assert_eq!(orientation(&out[at + 6..]), Some(6));
-        let len = u16::from_be_bytes([out[4], out[5]]) as usize;
-        assert_eq!(&out[4 + len..4 + len + 2], b"\xff\xda");
     }
 }
