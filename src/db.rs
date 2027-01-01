@@ -176,6 +176,14 @@ fn open_lite(path: &Path, mode: Mode) -> rusqlite::Result<rusqlite::Connection> 
     Ok(c)
 }
 
+/// A database in memory, to build something in and look at it.
+pub async fn scratch() -> Result<Tx> {
+    let c = rusqlite::Connection::open_in_memory()?;
+    crate::geo::register(&c)?;
+    let conn = Arc::new(Mutex::new(c)).lock_owned().await;
+    Ok(Tx::Write { conn, open: false, who: Arc::default() })
+}
+
 impl Db {
     pub async fn open(url: &str, secret: &[u8]) -> anyhow::Result<Db> {
         if url.starts_with("postgres://") || url.starts_with("postgresql://") {

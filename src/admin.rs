@@ -8,7 +8,7 @@ use crate::http::{Body2, Caller, St};
 use crate::migrate::{self, Migration, Rename, RenameField};
 use crate::schema::{Schema, USERS};
 use crate::value::{Row, Val, iso, now_ms};
-use crate::{backup, crypto, saved, track};
+use crate::{backup, crypto, drift, saved, track};
 use anyhow::Context;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -32,6 +32,9 @@ pub fn router() -> Router<Arc<App>> {
         .route("/admin/schema/apply", post(schema_apply))
         .route("/admin/migrations", get(migrations))
         .route("/admin/migrations/undo", post(undo))
+        .route("/admin/drift", get(drift_show))
+        .route("/admin/drift/record", post(drift_record))
+        .route("/admin/drift/revert", post(drift_revert))
         .route("/admin/changes", get(changes).post(change_open))
         .route("/admin/changes/{name}", get(change_show).put(change_save).delete(change_drop))
         .route("/admin/changes/{name}/apply", post(change_apply))
@@ -399,7 +402,24 @@ pub async fn apply(app: &App, who: &str, name: &str, m: &Migration, reason: &str
         });
     }
     // Lost data comes back only from a copy made before.
-    let kept = if m.loses(&old) { Some(backup::create(app, app.backups.as_ref()).await?) } else { None };
+    let kept = match m.loses(&old).then(|| backup::create(app, app.backups.as_ref())) {
+        None => None,
+        Some(copy) => match copy.await {
+            Ok(name) => Some(name),
+            Err(e) => {
+                // A column or a table removed by hand is what a copy trips over first.
+                let (hand, _) = drift::find(&app.db).await?;
+                if hand.is_empty() {
+                    return Err(e.into());
+                }
+                let what: Vec<String> = hand.iter().map(drift::Change::text).collect();
+                return Err(wrong(anyhow::anyhow!(
+                    "the copy before this change failed: {e:#}. Changed by hand: {}; if that is the cause, record or revert it first",
+                    what.join(", ")
+                )));
+            }
+        },
+    };
     let o = migrate::run(&app.db, &old, name, m, false).await.map_err(wrong)?;
     app.set_schema(o.schema);
     if !m.rename_table.is_empty() {
@@ -455,6 +475,72 @@ async fn undo(State(app): St, c: Caller, Body2(last): Body2<Last>) -> Out {
     let mut done = apply(&app, &who.user, &migrate::stamped("undo"), &back, "undo").await?;
     done["migration"] = back.to_toml().into();
     Ok(Json(done))
+}
+
+/// What was changed in the database outside migrations, and the migration that would say it.
+async fn drift_show(State(app): St, c: Caller) -> Out {
+    admin(&c, "viewer")?;
+    // A migration between the two looks of `find` would show as a change by hand.
+    let _one = app.migrating.lock().await;
+    let (changes, hash) = drift::find(&app.db).await?;
+    let m = (!changes.is_empty()).then(|| drift::migration(&app.schema(), app.db.dialect(), &changes));
+    let data: Vec<Value> = changes
+        .iter()
+        .map(|c| {
+            let mut v = json!(c);
+            v["text"] = c.text().into();
+            v
+        })
+        .collect();
+    Ok(Json(json!({
+        "data": data, "hash": hash,
+        "migration": m.as_ref().and_then(|m| m.as_ref().ok()).map(Migration::to_toml),
+        "cannot_record": m.and_then(|m| m.err()).map(|e| e.to_string()),
+    })))
+}
+
+#[derive(Deserialize)]
+struct Seen {
+    /// The mark of the changes the caller has seen.
+    hash: String,
+}
+
+async fn drifted(app: &App, seen: &Seen) -> Result<Vec<drift::Change>> {
+    let (changes, hash) = drift::find(&app.db).await?;
+    if hash != seen.hash {
+        return Err(Error::conflict("moved", "the database changed again, look once more"));
+    }
+    if changes.is_empty() {
+        return Err(Error::bad("nothing was changed by hand"));
+    }
+    Ok(changes)
+}
+
+async fn drift_record(State(app): St, c: Caller, Body2(seen): Body2<Seen>) -> Out {
+    let who = careful(&c, "developer")?;
+    let _one = app.migrating.lock().await;
+    let changes = drifted(&app, &seen).await?;
+    let old = app.schema();
+    let m = drift::migration(&old, app.db.dialect(), &changes).map_err(wrong)?;
+    may_migrate(&app, &c, &m)?;
+    let name = migrate::stamped("record");
+    let o = drift::record(&app.db, &old, &name, &m, &changes).await.map_err(wrong)?;
+    app.set_schema(o.schema);
+    app.audit(&who.user, "schema.record", &name, json!({})).await?;
+    app.written.notify_waiters();
+    Ok(Json(json!({ "name": name, "migration": m.to_toml() })))
+}
+
+/// Owners only: it undoes what somebody did in the database.
+async fn drift_revert(State(app): St, c: Caller, Body2(seen): Body2<Seen>) -> Out {
+    let who = careful(&c, "owner")?;
+    let _one = app.migrating.lock().await;
+    let changes = drifted(&app, &seen).await?;
+    drift::revert(&app.db, &app.schema(), &drift::mark(&changes)).await.map_err(wrong)?;
+    let what: Vec<String> = changes.iter().map(drift::Change::text).collect();
+    app.audit(&who.user, "schema.revert", "database", json!({ "changes": what })).await?;
+    app.written.notify_waiters();
+    Ok(Json(json!({ "reverted": what })))
 }
 
 const CHANGE: [&str; 6] = ["name", "title", "author", "status", "created_at", "updated_at"];
