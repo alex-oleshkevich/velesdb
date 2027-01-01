@@ -749,7 +749,6 @@ pub struct Outcome {
     pub schema: Schema,
 }
 
-/// Runs a migration in one transaction. A trial does everything and leaves nothing.
 /// Ours on SQLite. They come back with `ddl::sqlite_events`.
 pub async fn drop_triggers(tx: &mut Tx) -> Res<()> {
     let sql = "select name from sqlite_master where type = 'trigger' and name like 'velesdb\\_%' escape '\\'";
@@ -991,14 +990,21 @@ fn by_hand(hand: &[crate::drift::Change], e: anyhow::Error) -> anyhow::Error {
     )
 }
 
-/// The SQL of a migration and how long writes would wait for it: it runs on a copy of the data, and the database in
-/// use stays as it is. No time where it cannot be tried.
-pub async fn measure(db: &Db, old: &Schema, m: &Migration, data: &Path) -> Res<(Vec<String>, Option<i64>)> {
+/// The SQL of a migration and how long writes would wait for it, or why that cannot be said.
+type Measured = (Vec<String>, Result<i64, String>);
+
+/// Runs the migration on a copy of the data, so the database in use stays as it is.
+pub async fn measure(db: &Db, old: &Schema, m: &Migration, data: &Path) -> Res<Measured> {
     // Writes do not wait for views, and a view is tried by reading: no copy is needed.
     if views_only(m) {
         let mut tx = db.read(Who::Admin).await?;
-        try_views(&mut tx, db, old, &m.apply_to(old)?, m).await?;
-        return Ok((vec![], Some(0)));
+        if let Err(e) = try_views(&mut tx, db, old, &m.apply_to(old)?, m).await {
+            drop(tx);
+            // SQLite looks for changes by hand only where it may write.
+            let hand = crate::drift::now(&mut db.write(Who::Admin).await?, db.dialect()).await?;
+            return Err(by_hand(&hand, e));
+        }
+        return Ok((vec![], Ok(0)));
     }
     let Db::Sqlite(lite) = db else { return measure_postgres(db, old, m).await };
     // Readable data, so it goes with the folder, also after a crash.
@@ -1013,17 +1019,17 @@ pub async fn measure(db: &Db, old: &Schema, m: &Migration, data: &Path) -> Res<(
     let copy = Db::open(path, &[]).await?;
     let start = now_ms();
     let done = run(&copy, old, "check", m).await?;
-    Ok((done.sql, Some(now_ms() - start)))
+    Ok((done.sql, Ok(now_ms() - start)))
 }
 
 /// The login of a project may not make databases, so the tables are copied into a schema of a transaction that is
-/// never committed: nobody else sees it, and writes go on. Rules, triggers and views are not made on the copy.
-async fn measure_postgres(db: &Db, old: &Schema, m: &Migration) -> Res<(Vec<String>, Option<i64>)> {
+/// never committed: nobody else sees it, and writes go on. Rules and triggers are not made on the copy.
+async fn measure_postgres(db: &Db, old: &Schema, m: &Migration) -> Res<Measured> {
     let new = m.apply_to(old)?;
     let mut sql = plan(old, m, &new, Dialect::Postgres)?;
     // The copy is in the database in use, so SQL of your own could reach past it and hold the real tables.
     if m.raw.iter().any(|r| r.sql(Dialect::Postgres).is_some()) {
-        return Ok((sql, None));
+        return Ok((sql, Err("SQL of your own is not tried on Postgres".into())));
     }
     let mut tx = db.write(Who::Admin).await?;
     // All tables as of one moment: else the copy can hold a row and miss the one it links to.
@@ -1033,45 +1039,66 @@ async fn measure_postgres(db: &Db, old: &Schema, m: &Migration) -> Res<(Vec<Stri
     .await?;
     let hand = crate::drift::now(&mut tx, Dialect::Postgres).await?;
     leave_removed(&mut sql, &hand);
-    // Read while `public` is on the path, so that the definitions name no schema. Of the service tables a migration
-    // writes two, the others are made empty: logs are large, sessions and password hashes need no copy.
-    let tables = "select c.oid::regclass::text, string_agg(quote_ident(a.attname), ', ' order by a.attnum),
-          not starts_with(c.relname, '_') or c.relname in ('_files', '_history')
-        from pg_class c join pg_attribute a
-          on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped and a.attgenerated = ''
-        where c.relnamespace = 'public'::regnamespace and c.relkind = 'r' group by c.oid order by c.oid";
-    let tables = tx.query(tables, &[]).await?;
-    let indexes = "select pg_get_indexdef(i.indexrelid) from pg_index i join pg_class c on c.oid = i.indrelid
-        where c.relnamespace = 'public'::regnamespace and c.relkind = 'r'";
-    let indexes = tx.query(indexes, &[]).await?;
-    // Only between copied tables: a link of another one would be added to the real table again.
-    let links = "select k.conrelid::regclass::text, quote_ident(k.conname), pg_get_constraintdef(k.oid)
-        from pg_constraint k join pg_class a on a.oid = k.conrelid join pg_class b on b.oid = k.confrelid
-        where k.contype = 'f' and a.relkind = 'r' and b.relkind = 'r'
-          and a.relnamespace = 'public'::regnamespace and b.relnamespace = 'public'::regnamespace";
-    let links = tx.query(links, &[]).await?;
-    tx.batch("create schema _velesdb_copy; set local search_path = _velesdb_copy, public").await?;
-    // ponytail: every table is copied, with as much disk and log as their rows take; copy what the migration
-    // touches when a large database makes a check too slow.
-    for r in &tables {
-        let (t, columns) = (r[0].text(), r[1].text());
-        tx.batch(&format!("create table {t} (like public.{t} including all excluding indexes)")).await?;
-        if r[2].truthy() {
-            let fill =
-                format!("insert into {t} ({columns}) overriding system value select {columns} from only public.{t}");
-            tx.batch(&fill).await?;
-        }
-    }
-    for r in &indexes {
-        tx.batch(&r[0].text().replacen(" ON public.", " ON ", 1)).await?;
-    }
-    for r in &links {
-        tx.batch(&format!("alter table {} add constraint {} {}", r[0].text(), r[1].text(), r[2].text())).await?;
+    // A copy that cannot be made says nothing about the migration.
+    if let Err(e) = copy_tables(&mut tx, old).await {
+        return Ok((sql, Err(format!("the copy could not be made: {}", e.root_cause()))));
     }
     let start = now_ms();
     change(&mut tx, old, &new, m, &sql, &hand).await?;
     try_views(&mut tx, db, old, &new, m).await.map_err(|e| by_hand(&hand, e))?;
-    Ok((sql, Some(now_ms() - start)))
+    Ok((sql, Ok(now_ms() - start)))
+}
+
+/// Copies the tables a migration writes, those of the schema and two of the service, and puts them first on the path.
+/// What was made by hand beside them stays out. Constraints come after the rows, so that `not valid` stays so.
+async fn copy_tables(tx: &mut Tx, old: &Schema) -> Res<()> {
+    let ours: Vec<String> = old.tables.keys().map(String::as_str).chain(["_files", "_history"]).map(quote).collect();
+    let (ours, count) = (ours.join(", "), ours.len());
+    let mine = |c: &str| format!("{c}.relnamespace = 'public'::regnamespace and {c}.relname in ({ours})");
+    // Read while `public` is on the path, so that the definitions name no schema.
+    let tables = format!(
+        "select c.oid::regclass::text, string_agg(quote_ident(a.attname), ', ' order by a.attnum)
+         from pg_class c join pg_attribute a
+           on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped and a.attgenerated = ''
+         where c.relkind = 'r' and {} group by c.oid order by c.oid",
+        mine("c")
+    );
+    let tables = tx.query(&tables, &[]).await?;
+    ensure!(tables.len() == count, "a table of the schema was changed by hand");
+    // A unique index that a failed build left invalid holds nothing: it is copied under its name, not unique.
+    let indexes = format!(
+        "select case when i.indisvalid then pg_get_indexdef(i.indexrelid)
+           else replace(pg_get_indexdef(i.indexrelid), 'CREATE UNIQUE INDEX', 'CREATE INDEX') end
+         from pg_index i join pg_class c on c.oid = i.indrelid where {}",
+        mine("c")
+    );
+    let indexes = tx.query(&indexes, &[]).await?;
+    let constraints = format!(
+        "select k.conrelid::regclass::text, quote_ident(k.conname), pg_get_constraintdef(k.oid)
+         from pg_constraint k join pg_class a on a.oid = k.conrelid left join pg_class b on b.oid = k.confrelid
+         where {} and (k.contype = 'c' or k.contype = 'f' and {})",
+        mine("a"),
+        mine("b")
+    );
+    let constraints = tx.query(&constraints, &[]).await?;
+    tx.batch("create schema _velesdb_copy; set local search_path = _velesdb_copy, public").await?;
+    // ponytail: every table of the schema is copied, with as much disk and log as its rows take; copy what the
+    // migration touches when a large database makes a check too slow.
+    for r in &tables {
+        let (t, columns) = (r[0].text(), r[1].text());
+        tx.batch(&format!(
+            "create table {t} (like public.{t} including all excluding indexes excluding constraints);
+             insert into {t} ({columns}) overriding system value select {columns} from only public.{t}"
+        ))
+        .await?;
+    }
+    for r in &indexes {
+        tx.batch(&r[0].text().replacen(" ON public.", " ON ", 1)).await?;
+    }
+    for r in &constraints {
+        tx.batch(&format!("alter table {} add constraint {} {}", r[0].text(), r[1].text(), r[2].text())).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -2488,6 +2488,19 @@ both!(a_check_runs_on_a_copy_while_writes_go_on, s, {
         for sql in [
             "create table parted (k int, visit text references visits (id)) partition by list (k)",
             "create table parted_1 partition of parted for values in (1)",
+            // A link to rows in parts has one more entry in the catalog for each part.
+            "create table shelf (k int primary key) partition by list (k)",
+            "create table shelf_1 partition of shelf for values in (1)",
+            "create table shelf_2 partition of shelf for values in (2)",
+            "create table book (k int references shelf (k))",
+            "insert into shelf values (1)",
+            "insert into book values (1)",
+            // Constraints that the rows there do not keep: Postgres lets them be.
+            "alter table visits add constraint nobody check (title = 'nobody') not valid",
+            "create unique index halfway on customers (company)",
+            "update pg_index set indisvalid = false, indisready = false where indexrelid = 'halfway'::regclass",
+            "insert into customers (id, created_at, updated_at, name, company) values ('c1', now(), now(), 'a', 'same')",
+            "insert into customers (id, created_at, updated_at, name, company) values ('c2', now(), now(), 'b', 'same')",
         ] {
             s.app.db.admin(sql, &[]).await.unwrap();
         }
@@ -2495,7 +2508,14 @@ both!(a_check_runs_on_a_copy_while_writes_go_on, s, {
     let more = &mut n;
     more.tables.get_mut("photos").unwrap().fields.insert("credit".into(), toml::from_str("type = 'text'").unwrap());
     let r = check(json!({ "schema": n })).await;
-    assert!(r.get("error").is_none(), "{r}");
+    assert!(r.get("error").is_none() && r["took_ms"].is_number(), "{r}");
+
+    // A table of the schema that is not what the schema says leaves nothing to copy: that says nothing of the change.
+    if !matches!(s.app.db.dialect(), crate::sql::Dialect::Sqlite) {
+        s.app.db.admin("drop table photos cascade", &[]).await.unwrap();
+        let r = check(json!({ "schema": n })).await;
+        assert!(r.get("error").is_none() && r["unmeasured"].as_str().unwrap().contains("by hand"), "{r}");
+    }
     if s.app.db.dialect() == crate::sql::Dialect::Postgres {
         assert_eq!(s.count("select count(*) from pg_namespace where nspname = '_velesdb_copy'").await, 0);
     } else {

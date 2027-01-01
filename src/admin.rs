@@ -339,8 +339,8 @@ async fn schema_check(State(app): St, c: Caller, Body2(s): Body2<Step>) -> Out {
             Ok((sql, took)) => {
                 r["sql"] = json!(sql);
                 match took {
-                    Some(ms) => r["took_ms"] = ms.into(),
-                    None => r["unmeasured"] = "SQL of your own is not tried on Postgres".into(),
+                    Ok(ms) => r["took_ms"] = ms.into(),
+                    Err(why) => r["unmeasured"] = why.into(),
                 }
             }
             Err(e) => r["error"] = format!("{e:#}").into(),

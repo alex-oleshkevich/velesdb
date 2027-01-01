@@ -144,7 +144,7 @@ enum MigrationCmd {
     },
     /// Show which migrations the server has
     List,
-    /// Run new migrations on the server and roll them back
+    /// Try new migrations on a copy of the data: errors, how long writes wait, who loses access
     Check,
     /// Apply new migrations on the server
     Apply {
