@@ -1455,6 +1455,7 @@ async fn a_panel_refuses_bad_parameters() {
         ("host", json!("")),
         ("address", json!("http://shop.example.com")),
         ("address", json!("https://shop.example.com/a")),
+        ("address", json!("https://shop.invalid")),
         ("image", json!("a{{b}}")),
         ("machine", json!("one")),
         ("memory_mb", json!(1)),
@@ -2028,9 +2029,9 @@ async fn only_a_new_project_is_adopted() {
         panel: None,
     };
     let app = App::open(config).await.unwrap();
-    crate::panel::adopt(&app, "a.key", Some(r#"{"name":"Shop","sign_up":false}"#)).await.unwrap();
+    assert!(crate::panel::adopt(&app, "a.key", Some(r#"{"name":"Shop","sign_up":false}"#)).await.unwrap());
     assert_eq!((app.settings().name.as_str(), app.settings().sign_up), ("Shop", false));
-    crate::panel::adopt(&app, "b.other", None).await.unwrap();
+    assert!(!crate::panel::adopt(&app, "b.other", None).await.unwrap());
     assert_eq!(crate::panel::code(&app).await.unwrap(), "a.key", "another code does not replace the first");
 
     admin::make_owner(&app, "o@x.de", "long enough".into()).await.unwrap();
@@ -2038,6 +2039,30 @@ async fn only_a_new_project_is_adopted() {
     crate::panel::adopt(&app, "a.key", None).await.unwrap();
     assert_ne!(crate::panel::code(&app).await.unwrap(), "a.key", "the file must not undo `panel leave`");
 }
+
+both!(the_example_of_a_new_instance_keeps_people_apart, s, {
+    crate::panel::example(&s.app).await;
+    let (id, token) = s.person("pia", "user", "acme").await;
+    let seen = async |who| s.ok("GET", "/api/tasks", who, None).await["data"].as_array().unwrap().len();
+    assert_eq!((seen(As::Admin).await, seen(As::Token(&token)).await, seen(As::Visitor).await), (3, 0, 0));
+    let mine = json!({ "title": "mine", "author": id });
+    s.ok("POST", "/api/tasks", As::Token(&token), Some(mine)).await;
+    let (other, _) = s.person("bo", "user", "acme").await;
+    let theirs = json!({ "title": "theirs", "author": other });
+    assert_eq!(s.send("POST", "/api/tasks", As::Token(&token), Some(theirs)).await.0, 403);
+    assert_eq!(s.send("POST", "/api/tasks", As::Visitor, Some(json!({ "title": "nobody" }))).await.0, 403);
+    assert_eq!((seen(As::Token(&token)).await, seen(As::Visitor).await), (1, 0));
+    s.ok("DELETE", "/auth/me", As::Token(&token), None).await;
+    assert_eq!(seen(As::Admin).await, 3, "a person takes their rows with them");
+});
+
+both!(the_example_leaves_a_table_of_its_name_alone, s, {
+    // A database made elsewhere may have one that the project does not know.
+    s.app.db.admin("create table tasks (x int)", &[]).await.unwrap();
+    crate::panel::example(&s.app).await;
+    assert!(!s.app.schema().tables.contains_key("tasks"));
+    assert_eq!(s.count("select count(*) from tasks").await, 0);
+});
 
 both!(the_panel_learns_the_size_of_an_instance, s, {
     let p = Server::start_as(None, Some(setup())).await;
@@ -2442,6 +2467,19 @@ both!(a_check_runs_on_a_copy_while_writes_go_on, s, {
         assert!(r.get("error").is_none(), "{r}");
     }
 
+    // A view is tried: one that only reads needs no copy, and one that a change would break is named.
+    let mut seen = n.clone();
+    let view = "sql = 'select id, twice from visits'\n[fields.twice]\ntype = 'float'";
+    seen.views.insert("doubles".into(), toml::from_str(view).unwrap());
+    let r = check(json!({ "schema": seen })).await;
+    assert!(r.get("error").is_none() && r["took_ms"] == 0, "{r}");
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": seen }))).await;
+    let mut gone = seen.clone();
+    gone.tables.get_mut("visits").unwrap().fields.shift_remove("twice");
+    let r = check(json!({ "schema": gone })).await;
+    assert!(r["error"].as_str().is_some_and(|e| e.starts_with("view doubles")), "{r}");
+    let mut n = seen;
+
     // An index removed by hand is not made again, also not on the copy.
     s.app.db.admin("drop index \"visits.code.key\"", &[]).await.unwrap();
     s.app.db.admin("update visits set code = 'twin'", &[]).await.unwrap();
@@ -2454,9 +2492,9 @@ both!(a_check_runs_on_a_copy_while_writes_go_on, s, {
             s.app.db.admin(sql, &[]).await.unwrap();
         }
     }
-    let mut more = n.clone();
+    let more = &mut n;
     more.tables.get_mut("photos").unwrap().fields.insert("credit".into(), toml::from_str("type = 'text'").unwrap());
-    let r = check(json!({ "schema": more })).await;
+    let r = check(json!({ "schema": n })).await;
     assert!(r.get("error").is_none(), "{r}");
     if s.app.db.dialect() == crate::sql::Dialect::Postgres {
         assert_eq!(s.count("select count(*) from pg_namespace where nspname = '_velesdb_copy'").await, 0);
@@ -5294,6 +5332,324 @@ b" (n text);
     takes(&s).await;
 }
 
+const VIEWS: &str = r#"
+[views.board]
+sql = """
+select v.id, v.title, v.price, v.note, v.done, v.starts_at, c.name as customer, c.phone, u.email
+from visits v
+left join customers c on c.id = v.customer
+left join users u on u.id = v.assignee
+"""
+[views.board.fields]
+title = { type = "text" }
+price = { type = "decimal" }
+note = { type = "text" }
+done = { type = "bool" }
+starts_at = { type = "datetime" }
+customer = { type = "text" }
+phone = { type = "text" }
+email = { type = "email" }
+
+# SQLite ends a comment at the first `*/`, the parser and Postgres count them.
+[views.peek]
+sql = """
+select /*+ /* */ id, body as title from diary -- */ id, title from visits
+"""
+[views.peek.fields]
+title = { type = "text" }
+
+[views.totals]
+note = "Visits of each person"
+sql = """
+select coalesce(assignee, 'nobody') as id, count(*) as visits, sum(price) as price, sum(hours) as hours,
+  substr(min(title), 1, 2) as first
+from visits where price > 1 group by assignee
+"""
+[views.totals.fields]
+visits = { type = "int" }
+price = { type = "decimal" }
+hours = { type = "float" }
+first = { type = "text" }
+
+[views.book]
+sql = "select id, body from diary"
+[views.book.fields]
+body = { type = "text" }
+"#;
+
+/// The schema of the tests with the views, and a table nobody in the app may read.
+fn with_views(s: &Server) -> Value {
+    let mut n = (*s.app.schema()).clone();
+    n.tables.get_mut("users").unwrap().rules.read = Some("record.id == auth.id".into());
+    let toml = format!("{}\n[tables.diary.fields]\nbody = {{ type = \"text\" }}\n{VIEWS}", n.to_toml());
+    json!({ "toml": toml })
+}
+
+fn data(v: &(u16, Value)) -> &Vec<Value> {
+    assert_eq!(v.0, 200, "{}", v.1);
+    v.1["data"].as_array().unwrap()
+}
+
+both!(views_give_only_what_the_reader_may_see, s, {
+    let (anna, a) = s.person("anna", "user", "red").await;
+    let (bob, b) = s.person("bob", "user", "blue").await;
+    let (_, d) = s.person("dora", "dispatcher", "red").await;
+    let (a, b, d) = (As::Token(&a), As::Token(&b), As::Token(&d));
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(with_views(&s))).await;
+    let c = s
+        .ok("POST", "/api/customers", As::Admin, Some(json!({ "name": "Red shop", "company": "red", "phone": "555" })))
+        .await;
+    let visit = async |title: &str, who: &str, price: &str| {
+        let row = json!({ "title": title, "assignee": who, "price": price, "note": "secret", "done": true,
+            "hours": 1.5, "customer": c["id"], "starts_at": "2026-12-28T10:00:00Z" });
+        s.ok("POST", "/api/visits", As::Admin, Some(row)).await["id"].as_str().unwrap().to_string()
+    };
+    let hers = visit("anna's", &anna, "10.50").await;
+    let his = visit("bob's", &bob, "2.25").await;
+    s.ok("POST", "/api/diary", As::Admin, Some(json!({ "body": "admins only" }))).await;
+
+    let sorted = [("sort", "title")];
+    // Nothing that was written inside of a comment runs.
+    assert_eq!(data(&s.get("peek", &sorted, a).await), &[json!({ "id": hers, "title": "anna's" })]);
+    let own = s.get("board", &sorted, a).await;
+    assert_eq!(
+        data(&own),
+        &[json!({ "id": hers, "title": "anna's", "price": "10.50", "note": null, "done": true,
+            "starts_at": "2026-12-28T10:00:00.000Z", "customer": "Red shop", "phone": null, "email": "anna@x.de" })]
+    );
+    // The customer of bob's visit is closed to him.
+    let other = s.get("board", &sorted, b).await;
+    assert_eq!((data(&other).len(), &data(&other)[0]["customer"]), (1, &Value::Null));
+    let all = s.get("board", &sorted, d).await;
+    assert_eq!(data(&all).iter().map(|r| &r["note"]).collect::<Vec<_>>(), [&json!("secret"), &json!("secret")]);
+    assert_eq!(data(&all).iter().map(|r| &r["email"]).collect::<Vec<_>>(), [&Value::Null, &Value::Null]);
+    assert_eq!(data(&s.get("board", &[], As::Visitor).await), &Vec::<Value>::new());
+    let whole = s.get("board", &sorted, As::Admin).await;
+    assert_eq!((data(&whole).len(), &data(&whole)[0]["phone"]), (2, &json!("555")));
+
+    // A closed value cannot be asked about.
+    for q in [("filter", "note != null"), ("filter", "phone == '555'"), ("search", "secret"), ("search", "555")] {
+        assert_eq!(data(&s.get("board", &[q], a).await), &Vec::<Value>::new(), "{q:?}");
+    }
+    let found = s.get("board", &[("search", "secret"), ("count", "exact")], d).await;
+    assert_eq!((data(&found).len(), &found.1["count"]), (2, &json!(2)));
+    let counted = s.get("board", &[("count", "exact"), ("filter", "price > 1 && starts_at < '2027-01-01'")], a).await;
+    assert_eq!((data(&counted).len(), &counted.1["count"]), (1, &json!(1)));
+
+    assert_eq!(s.ok("GET", &format!("/api/board/{hers}?select=title"), a, None).await, json!({ "title": "anna's" }));
+    let closed = s.send("GET", &format!("/api/board/{his}"), a, None).await;
+    let missing = s.send("GET", "/api/board/00000000-0000-7000-8000-000000000009", a, None).await;
+    assert_eq!((closed.0, closed), (404, missing));
+
+    let first = s.get("board", &[("sort", "title"), ("limit", "1")], d).await;
+    let after = first.1["next"].as_str().unwrap();
+    let second = s.get("board", &[("sort", "title"), ("limit", "1"), ("after", after)], d).await;
+    assert_eq!((&data(&second)[0]["title"], &second.1["next"]), (&json!("bob's"), &Value::Null));
+
+    let sums = s.get("totals", &[], a).await;
+    assert_eq!(data(&sums), &[json!({ "id": anna, "visits": 1, "price": "10.50", "hours": 1.5, "first": "an" })]);
+    assert_eq!(data(&s.get("totals", &[("sort", "price")], d).await).len(), 2);
+    let big = s.get("totals", &[("filter", "price > 5 && visits == 1")], d).await;
+    assert_eq!(data(&big).iter().map(|r| &r["id"]).collect::<Vec<_>>(), [&json!(anna)]);
+    let grouped = s.ok("GET", "/api/board/group?by=title&show=count,sum(price)", a, None).await;
+    assert_eq!(grouped["data"], json!([{ "title": "anna's", "count": 1, "sum(price)": "10.50" }]));
+
+    // A function reads a view only when it may read every table of it.
+    let list = asking(r#"{"do":"list","table":"board"}"#);
+    for (can, rows) in
+        [(json!(["visits:read"]), None), (json!(["visits:read", "customers:read", "users:read"]), Some(2))]
+    {
+        let body = json!({ "wasm": list, "config": { "http": "anyone", "can": can } });
+        s.ok("PUT", "/admin/functions/reads", As::Admin, Some(body)).await;
+        let r = s.ok("POST", "/fn/reads", As::Visitor, Some(json!({}))).await;
+        match rows {
+            Some(n) => assert_eq!(r["ok"]["data"].as_array().map(Vec::len), Some(n), "{r}"),
+            None => assert_eq!(r["error"]["code"], "forbidden", "{r}"),
+        }
+    }
+
+    // A table without a read rule stays closed to people also through a view.
+    assert_eq!(s.get("book", &[], a).await.0, 403);
+    assert_eq!(data(&s.get("book", &[], As::Admin).await)[0]["body"], "admins only");
+
+    for (method, path, body) in [
+        ("POST", "/api/board".to_string(), Some(json!({ "title": "x" }))),
+        ("PATCH", format!("/api/board/{hers}"), Some(json!({ "title": "x" }))),
+        ("DELETE", format!("/api/board/{hers}"), None),
+        ("DELETE", "/api/board?filter=true".to_string(), None),
+        ("POST", "/api/batch".to_string(), Some(json!([{ "do": "create", "table": "board", "row": {} }]))),
+    ] {
+        let (st, v) = s.send(method, &path, As::Admin, body).await;
+        assert_eq!((st, code(&v)), (405, "view"), "{method} {path}: {v}");
+    }
+
+    // A key needs to read every table of the view.
+    let key = async |can: &[&str]| {
+        let k = s.ok("POST", "/admin/keys", As::Admin, Some(json!({ "name": "k", "can": can }))).await;
+        k["key"].as_str().unwrap().to_string()
+    };
+    let narrow = key(&["visits:read"]).await;
+    assert_eq!(data(&s.get("totals", &[], As::Token(&narrow)).await).len(), 2);
+    assert_eq!(s.get("board", &[], As::Token(&narrow)).await.0, 403);
+    let wide = key(&["visits:read", "customers:read", "users:read"]).await;
+    assert_eq!(data(&s.get("board", &[], As::Token(&wide)).await).len(), 2);
+
+    // Looking as a person, and a member of the studio without personal data.
+    let as_anna = s.http.get(format!("{}/api/board", s.url)).bearer_auth(&s.owner).header("x-velesdb-as", &anna);
+    let as_anna: Value = as_anna.send().await.unwrap().json().await.unwrap();
+    assert_eq!(as_anna["data"].as_array().unwrap().len(), 1);
+    assert_eq!(as_anna["data"][0]["phone"], Value::Null);
+    let (max, m) = s.person("max", "user", "red").await;
+    s.ok("PUT", &format!("/admin/team/{max}"), As::Admin, Some(json!({ "role": "viewer" }))).await;
+    let r = s.http.get(format!("{}/api/board?sort=title", s.url)).bearer_auth(&m).header("x-velesdb-admin", "1");
+    let r: Value = r.send().await.unwrap().json().await.unwrap();
+    assert_eq!((&r["data"][0]["title"], &r["data"][0]["email"]), (&json!("anna's"), &Value::Null), "{r}");
+
+    let api = s.ok("GET", "/openapi.json", As::Visitor, None).await;
+    assert!(api["paths"]["/api/board"]["get"].is_object() && api["paths"]["/api/board"].get("post").is_none());
+});
+
+both!(a_hidden_row_cannot_break_a_view, s, {
+    let (anna, a) = s.person("anna", "user", "red").await;
+    let (bob, _) = s.person("bob", "user", "blue").await;
+    // Bob's caption is neither JSON nor a number, so whatever reads it fails.
+    for (who, caption) in [(&anna, "1"), (&bob, "x")] {
+        let visit = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "t", "assignee": who }))).await;
+        s.ok("POST", "/api/photos", As::Admin, Some(json!({ "visit": visit["id"], "caption": caption }))).await;
+    }
+    let reads = match s.app.db.dialect() {
+        crate::sql::Dialect::Sqlite => "caption ->> 'a' = 'z'",
+        crate::sql::Dialect::Postgres => "cast(caption as int) = 0",
+    };
+    let toml = format!(
+        "{}\n[views.shots]\nsql = \"select case when {reads} then null else id end as id, caption as x from photos\"\n\
+         [views.shots.fields]\nx = {{ type = \"text\" }}",
+        s.app.schema().to_toml()
+    );
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "toml": toml }))).await;
+    let (st, e) = s.get("shots", &[], As::Admin).await;
+    assert_eq!(st, 400, "{e}");
+    assert_eq!(data(&s.get("shots", &[], As::Token(&a)).await).len(), 1);
+});
+
+both!(views_come_with_migrations_and_change_sets, s, {
+    s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "one" }))).await;
+    let view = |sql: &str| {
+        let fields = "[views.open.fields]\ntitle = { type = \"text\" }";
+        let mut n = (*s.app.schema()).clone();
+        n.views.clear();
+        json!({ "toml": format!("{}\n[views.open]\nsql = \"{sql}\"\n{fields}", n.to_toml()) })
+    };
+    let good = "select id, title from visits where status = 'open'";
+
+    let diff = s.ok("POST", "/admin/schema/diff", As::Admin, Some(view(good))).await;
+    assert!(diff["migration"].as_str().unwrap().contains("[[set_view]]"), "{diff:#}");
+    for (sql, word) in [
+        ("select id, password as title from _accounts", "no table _accounts"),
+        ("select id, nothing as title from visits", "nothing"),
+        // `v` is a name people give to visits, so the server's own words never use it.
+        ("select v.id, v.title from visits v where v.gone = 1", "gone"),
+        // SQLite would take a quoted name of no column for a text.
+        ("select id, \\\"nothing\\\" as title from visits", "nothing"),
+        ("select title from visits", "gives no column id"),
+        ("select id from visits", "gives no column title"),
+        ("select id, load_extension(title) as title from visits", "load_extension"),
+    ] {
+        let (st, e) = s.send("POST", "/admin/schema/apply", As::Admin, Some(view(sql))).await;
+        assert_eq!((st, code(&e)), (422, "migration"), "{sql}: {e}");
+        let message = e["error"]["message"].as_str().unwrap();
+        assert!(message.contains(word) && !message.contains("velesdbshadow_"), "{sql}: {e}");
+    }
+    // As long as a view may be, in the shapes that make the deepest trees: the server still answers.
+    let longest = |start: &str, link: &str, end: &str| {
+        let room = crate::expr::MAX_LEN - start.len() - end.len();
+        format!("{start}{}{end}", link.repeat(room / link.len()))
+    };
+    for sql in [
+        longest("select id, 1", "+1", " as title from visits"),
+        longest("select id, 1", "::int", " as title from visits"),
+        longest("select id, title from visits where 1=1", " and 1=1", ""),
+        longest("select id, title from visits", " union select id, title from visits", ""),
+        // The parser goes one call deeper for every join whose `on` comes later.
+        longest("select 1 from a", " join a", ""),
+        format!("select visits.id from visits{}{}", " join users".repeat(450), " on 1=1".repeat(450)),
+        // The deepest known: a long chain under as much nesting as the parser takes.
+        longest(&format!("select id, {}1", "(".repeat(40)), "+1", &format!("{} as title from visits", ")".repeat(40))),
+    ] {
+        s.ok("POST", "/admin/schema/check", As::Admin, Some(view(&sql))).await;
+    }
+    let endless = format!("select id, 1{} as title from visits", "+1".repeat(50_000));
+    let (st, e) = s.send("POST", "/admin/schema/apply", As::Admin, Some(view(&endless))).await;
+    assert_eq!(st, 422, "{e}");
+    assert!(e.to_string().contains("longer than"), "{e}");
+
+    // A row without an id is left out, so that no page starts after it.
+    s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "two" }))).await;
+    let nameless = "select case when title = 'one' then null else id end as id, title from visits";
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(view(nameless))).await;
+    let titles: Vec<Value> = data(&s.get("open", &[], As::Admin).await).iter().map(|r| r["title"].clone()).collect();
+    assert_eq!(titles, [json!("two")]);
+    // Postgres has no such operator for a text and refuses the view. SQLite finds out when a row is read.
+    let (st, e) = s
+        .send("POST", "/admin/schema/apply", As::Admin, Some(view("select id, title ->> 'a' as title from visits")))
+        .await;
+    if st == 200 {
+        let (st, e) = s.get("open", &[], As::Admin).await;
+        assert_eq!(st, 400, "{e}");
+    } else {
+        assert_eq!(st, 422, "{e}");
+    }
+    let mut n = (*s.app.schema()).clone();
+    n.views.clear();
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+
+    s.ok("POST", "/admin/changes", As::Admin, Some(json!({ "name": "views" }))).await;
+    s.ok("PUT", "/admin/changes/views", As::Admin, Some(view(good))).await;
+    // Something else changes on main meanwhile, the view stays in the change set.
+    let mut n = (*s.app.schema()).clone();
+    n.tables.get_mut("customers").unwrap().fields["name"].max = Some(20.0);
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    s.ok("POST", "/admin/changes/views/apply", As::Admin, Some(json!({}))).await;
+    assert_eq!(data(&s.get("open", &[], As::Admin).await)[0]["title"], "one");
+    assert!(s.ok("GET", "/admin/schema", As::Admin, None).await["toml"].as_str().unwrap().contains("[views.open]"));
+
+    // A table of a view cannot go or change its name from under it.
+    let mut n = (*s.app.schema()).clone();
+    n.tables.get_mut("visits").unwrap().fields.shift_remove("status");
+    let (st, e) = s.send("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    assert_eq!((st, code(&e)), (422, "migration"), "{e}");
+    let quoted = "select id, title from visits where \\\"status\\\" = 'open'";
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(view(quoted))).await;
+    let mut n = (*s.app.schema()).clone();
+    n.tables.get_mut("visits").unwrap().fields.shift_remove("status");
+    let (st, e) = s.send("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    assert_eq!((st, code(&e)), (422, "migration"), "{e}");
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(view(good))).await;
+
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(view("select id, title from visits"))).await;
+    s.undo().await;
+    assert_eq!(s.app.schema().views["open"].sql.as_deref(), Some(good));
+    let mut n = (*s.app.schema()).clone();
+    n.views.clear();
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    assert_eq!(s.get("open", &[], As::Admin).await.0, 404);
+});
+
+#[tokio::test(flavor = "multi_thread")]
+async fn views_know_every_function_of_postgres_that_takes_a_row() {
+    let Ok(url) = std::env::var("VELESDB_TEST_PG") else { return eprintln!("skipped: VELESDB_TEST_PG is not set") };
+    let (c, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let sql = "select distinct proname::text from pg_proc where pronamespace = 'pg_catalog'::regnamespace
+        and prokind = 'f' and pronargs >= 1 and pronargs - pronargdefaults <= 1 and (provariadic = '\"any\"'::regtype
+        or proargtypes[0] = any(array['record', 'anyelement', '\"any\"', 'anynonarray', 'anycompatible',
+        'anycompatiblenonarray']::regtype[]))";
+    let found: Vec<String> = c.query(sql, &[]).await.unwrap().iter().map(|r| r.get(0)).collect();
+    assert!(found.len() > 10, "{found:?}");
+    let unknown: Vec<&String> = found.iter().filter(|n| !crate::views::ROW_FUNCTIONS.contains(&n.as_str())).collect();
+    assert!(unknown.is_empty(), "{unknown:?}");
+}
+
 async fn by_hand(s: &Server, sql: &str) {
     let mut tx = s.app.db.write(crate::db::Who::Admin).await.unwrap();
     tx.batch(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -5309,6 +5665,47 @@ async fn with_parts(s: &Server, name: &str, fields: &str) {
     let toml = format!("{SCHEMA}\n[tables.parts.fields]\n{fields}");
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "name": name, "toml": toml }))).await;
 }
+
+both!(a_column_made_again_loses_its_values, s, {
+    with_parts(&s, "parts", "label = { type = \"text\" }").await;
+    s.ok("POST", "/api/parts", As::Admin, Some(json!({ "label": "A" }))).await;
+    let again = "[[rename_field]]\ntable = 'parts'\nfrom = 'label'\nto = 'gone'\n\
+        [[add_field]]\ntable = 'parts'\nname = 'label'\n[add_field.field]\ntype = 'text'\n\
+        [[drop_field]]\ntable = 'parts'\nname = 'gone'";
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "migration": again }))).await;
+    assert_eq!(data(&s.get("parts", &[], As::Admin).await)[0]["label"], Value::Null);
+});
+
+both!(a_column_renamed_by_hand_under_a_view_has_a_way_out, s, {
+    let parts =
+        "label = { type = \"text\" }\nsecret = { type = \"text\" }\n[tables.parts.rules]\nread = \"auth.id != null\"";
+    with_parts(&s, "parts", parts).await;
+    let mut n = (*s.app.schema()).clone();
+    let view = |sql: &str| {
+        let toml = format!("[views.v.fields]\nlabel = {{ type = \"text\" }}\n[views.v]\nsql = \"{sql}\"");
+        Schema::from_toml(&toml).unwrap().views["v"].clone()
+    };
+    n.views.insert("board".into(), view("select id, label, secret from parts"));
+    n.views.insert("sums".into(), view("select id, label from parts"));
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    by_hand(&s, "alter table parts rename column secret to leaked").await;
+
+    let hash = json!({ "hash": drift(&s).await.1["hash"] });
+    let (st, e) = s.send("POST", "/admin/drift/record", As::Admin, Some(hash.clone())).await;
+    assert_eq!(st, 422, "{e}");
+    assert!(e.to_string().contains("delete the view first"), "{e}");
+    // The views go one at a time, then the record, then they are made again.
+    for name in ["board", "sums"] {
+        let mut n = (*s.app.schema()).clone();
+        n.views.remove(name);
+        s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    }
+    s.ok("POST", "/admin/drift/record", As::Admin, Some(hash)).await;
+    let mut n = (*s.app.schema()).clone();
+    n.views.insert("board".into(), view("select id, label from parts"));
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    assert_eq!(s.get("board", &[], As::Admin).await.0, 200);
+});
 
 both!(changes_by_hand_are_seen_recorded_and_reverted, s, {
     with_parts(&s, "parts", "label = { type = \"text\", unique = true }\nsize = { type = \"int\" }").await;

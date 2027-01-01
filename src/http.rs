@@ -114,6 +114,12 @@ impl Caller {
             },
         }
     }
+    pub fn allows_read(&self, schema: &crate::schema::Schema, name: &str) -> Result<()> {
+        match self {
+            Caller::Key { can, .. } => can.need_read(schema, name),
+            _ => Ok(()),
+        }
+    }
     /// A server key works only on the tables it was given.
     pub fn allows(&self, table: &str, action: &str) -> Result<()> {
         match self {
@@ -524,8 +530,8 @@ async fn keep_answer(app: &App, key: String, res: Response) -> Result<Response> 
 }
 
 async fn list(State(app): St, c: Caller, Path(table): Path<String>, Query(q): Query<ListQuery>) -> Result<Json<Value>> {
-    c.allows(&table, "read")?;
     let schema = app.schema();
+    c.allows_read(&schema, &table)?;
     c.scope(&app, &schema).list(&table, &q).await.map(Json)
 }
 
@@ -540,8 +546,8 @@ async fn one(
     Path((table, id)): Path<(String, String)>,
     Query(q): Query<SelectOnly>,
 ) -> Result<Json<Row>> {
-    c.allows(&table, "read")?;
     let schema = app.schema();
+    c.allows_read(&schema, &table)?;
     c.scope(&app, &schema).get(&table, &id, q.select.as_deref()).await.map(Json)
 }
 
@@ -560,8 +566,8 @@ async fn group(
     Path(table): Path<String>,
     Query(g): Query<GroupQuery>,
 ) -> Result<Json<Value>> {
-    c.allows(&table, "read")?;
     let schema = app.schema();
+    c.allows_read(&schema, &table)?;
     let q = ListQuery { filter: g.filter, search: g.search, ..ListQuery::default() };
     c.scope(&app, &schema).group(&table, &g.by, g.show.as_deref().unwrap_or("count"), &q).await.map(Json)
 }

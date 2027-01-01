@@ -1,5 +1,6 @@
 use crate::db::{Db, Tx, Who};
 use crate::ddl;
+use crate::records::Scope;
 use crate::schema::{Channel, Field, Index, Kind, Options, Role, Rules, Schema, Table};
 use crate::sql::{Dialect, columns, ident, quote};
 use crate::value::{Val, decode, encode, now_ms};
@@ -46,6 +47,10 @@ pub struct Migration {
     pub options: Vec<SetOptions>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub describe: Vec<Describe>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub set_view: Vec<SetView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub drop_view: Vec<Name>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -147,6 +152,14 @@ pub struct SetOptions {
 pub struct Describe {
     pub table: String,
     pub note: String,
+}
+
+/// A new view, or one with another query.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetView {
+    pub name: String,
+    pub view: Table,
 }
 
 type Res<T> = anyhow::Result<T>;
@@ -266,6 +279,12 @@ impl Migration {
         for d in &self.describe {
             s.tables.get_mut(&d.table).with_context(|| format!("no table {}", d.table))?.note.clone_from(&d.note);
         }
+        for v in &self.set_view {
+            s.views.insert(v.name.clone(), v.view.clone());
+        }
+        for v in &self.drop_view {
+            s.views.remove(&v.name).with_context(|| format!("no view {}", v.name))?;
+        }
         Ok(s)
     }
 
@@ -318,6 +337,12 @@ impl Migration {
         }
         for n in old.tables.keys().filter(|n| !new.tables.contains_key(*n)) {
             m.drop_table.push(Name { name: n.clone() });
+        }
+        for (n, v) in new.views.iter().filter(|(n, v)| old.views.get(*n) != Some(v)) {
+            m.set_view.push(SetView { name: n.clone(), view: v.clone() });
+        }
+        for n in old.views.keys().filter(|n| !new.views.contains_key(*n)) {
+            m.drop_view.push(Name { name: n.clone() });
         }
         Ok(m)
     }
@@ -764,6 +789,39 @@ async fn need_pgvector(tx: &mut Tx) -> Res<()> {
     })
 }
 
+fn views_only(m: &Migration) -> bool {
+    !(m.set_view.is_empty() && m.drop_view.is_empty())
+        && Migration { set_view: vec![], drop_view: vec![], ..m.clone() }.is_empty()
+}
+
+/// The database takes each view the migration may have broken, tried on no rows.
+async fn try_views(tx: &mut Tx, db: &Db, old: &Schema, s: &Schema, m: &Migration) -> Res<()> {
+    let scope = Scope { schema: s, db, person: None, staff: false, me: None, veil: false, can: None };
+    for (name, view) in &s.views {
+        let src = view.sql.as_deref().unwrap_or_default();
+        let reads = crate::views::parse(s, src, db.dialect()).map_err(|e| anyhow::anyhow!("view {name}: {e}"))?.tables;
+        let touched = m.set_view.iter().any(|v| v.name == *name)
+            || !m.raw.is_empty()
+            || reads.iter().any(|t| old.tables.get(t) != s.tables.get(t));
+        if !touched {
+            continue;
+        }
+        let mut params = Vec::new();
+        let from = scope.source(name, &mut params).map_err(|e| anyhow::anyhow!("view {name}: {e}"))?;
+        tx.query(&format!("select * from {from} t limit 0"), &params).await.map_err(|e| {
+            // The database names a missing column by the server's own alias of the view's query.
+            let e = e.to_string();
+            let v = crate::views::OUTER;
+            let gone = s.views[name].all_fields().map(|(f, _)| f).find(|f| {
+                e == format!("no such column: {v}.{f}") || e.starts_with(&format!("column {v}.{f} does not exist"))
+            });
+            let why = gone.map_or(e, |f| format!("the query gives no column {f}"));
+            anyhow::anyhow!("view {name}: {why}")
+        })?;
+    }
+    Ok(())
+}
+
 /// Makes way for changes to the tables. `guard` puts back what is taken away here.
 pub async fn unguard(tx: &mut Tx, db: &Db) -> Res<()> {
     tx.without_links().await?;
@@ -810,6 +868,13 @@ async fn step(db: &Db, old: &Schema, name: &str, m: &Migration, given: Option<(V
         Some((sql, seen)) => (sql, Some(seen)),
         None => (plan(old, m, &new, db.dialect())?, None),
     };
+    // Views are no objects of the database, so a change of views alone leaves it be. That is also the way out when a
+    // table was changed by hand under a view, as its indexes and policies could not be made again until it is recorded.
+    // Asked of the migration, not of the schemas: a column dropped and made again ends at the same schema.
+    let views_only = seen.is_none() && views_only(m);
+    if views_only {
+        sql.clear();
+    }
     let start = now_ms();
     let mut tx = db.write(Who::Admin).await?;
     let before = crate::drift::read(&mut tx, db.dialect()).await?;
@@ -820,9 +885,17 @@ async fn step(db: &Db, old: &Schema, name: &str, m: &Migration, given: Option<(V
         }
         None => leave_removed(&mut sql, &hand),
     }
-    unguard(&mut tx, db).await?;
+    if !views_only {
+        unguard(&mut tx, db).await?;
+    }
     change(&mut tx, old, &new, m, &sql, &hand).await?;
-    guard(&mut tx, db, &new).await.map_err(|e| by_hand(&hand, e))?;
+    if !views_only {
+        guard(&mut tx, db, &new).await.map_err(|e| by_hand(&hand, e))?;
+    }
+    try_views(&mut tx, db, old, &new, m).await.map_err(|e| match seen {
+        Some(_) => anyhow::anyhow!("{e}; delete the view first, then record"),
+        None => by_hand(&hand, e),
+    })?;
     save_schema(&mut tx, &new).await?;
     if seen.is_some() {
         crate::drift::check_record(&mut tx, db.dialect(), old, &new).await?;
@@ -921,6 +994,12 @@ fn by_hand(hand: &[crate::drift::Change], e: anyhow::Error) -> anyhow::Error {
 /// The SQL of a migration and how long writes would wait for it: it runs on a copy of the data, and the database in
 /// use stays as it is. No time where it cannot be tried.
 pub async fn measure(db: &Db, old: &Schema, m: &Migration, data: &Path) -> Res<(Vec<String>, Option<i64>)> {
+    // Writes do not wait for views, and a view is tried by reading: no copy is needed.
+    if views_only(m) {
+        let mut tx = db.read(Who::Admin).await?;
+        try_views(&mut tx, db, old, &m.apply_to(old)?, m).await?;
+        return Ok((vec![], Some(0)));
+    }
     let Db::Sqlite(lite) = db else { return measure_postgres(db, old, m).await };
     // Readable data, so it goes with the folder, also after a crash.
     let tmp = crate::backup::Tmp::new(data)?;
@@ -991,6 +1070,7 @@ async fn measure_postgres(db: &Db, old: &Schema, m: &Migration) -> Res<(Vec<Stri
     }
     let start = now_ms();
     change(&mut tx, old, &new, m, &sql, &hand).await?;
+    try_views(&mut tx, db, old, &new, m).await.map_err(|e| by_hand(&hand, e))?;
     Ok((sql, Some(now_ms() - start)))
 }
 

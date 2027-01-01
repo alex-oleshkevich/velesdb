@@ -23,6 +23,7 @@ A function is a WASM module that the server runs. It has no network, no files an
 |---|---|---|
 | `list` | `table`, `query`: `{"filter","sort","limit"}` as in the API | `visits:read` |
 | `get` | `table`, `id` | `visits:read` |
+| `list`, `get` of a [view](views.md) | the view as `table` | `read` of every table it reads |
 | `create`, `update`, `delete` | `table`, `id`, `row` | `visits:write` |
 | `send` | `channel` (`mail`), `to`, `template`, `params` | `mail:send` |
 | `ask` | `prompt` | `ai:use` |

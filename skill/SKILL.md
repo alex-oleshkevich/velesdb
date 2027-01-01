@@ -5,7 +5,7 @@ description: Work with a velesdb project. Use when changing its schema, access r
 
 # velesdb
 
-`schema.toml` is the schema: tables, fields, links, rules. The server makes tables and Postgres policies from it.
+`schema.toml` is the schema: tables, fields, links, rules, views. The server makes tables and Postgres policies from it.
 
 1. Read `schema.toml` first, or `references/schema.md`.
 2. Change `schema.toml`. Never change a file in `migrations/` that was applied.
@@ -19,4 +19,5 @@ A table without a rule is closed. Never write `true` as a rule to make an error 
 - Rules and filters: [references/rules.md](references/rules.md)
 - Migrations: [references/migrations.md](references/migrations.md)
 - API: [references/api.md](references/api.md)
+- Views, a read written in SQL: [references/views.md](references/views.md)
 - Functions on the server: [references/functions.md](references/functions.md)

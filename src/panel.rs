@@ -5,6 +5,8 @@ use crate::db::Who;
 use crate::error::{Error, Result};
 use crate::http::{Body2, Caller, St, redirect, set_cookie};
 use crate::jobs;
+use crate::migrate::Migration;
+use crate::records::Scope;
 use crate::services::{BlobStore, Disk};
 use crate::sql::Dialect;
 use crate::value::{Row, iso, now_ms};
@@ -183,9 +185,10 @@ pub struct Setup {
     pub image: String,
 }
 
+/// Both say how far a start has got: `containers`, then `answer`.
 enum Work {
-    Busy(&'static str),
-    Failed(String),
+    Busy(&'static str, Option<&'static str>),
+    Failed(String, Option<&'static str>),
 }
 
 pub struct Panel {
@@ -269,9 +272,9 @@ pub async fn code(app: &App) -> Result<String> {
 
 /// Takes the code and the first settings that the panel wrote into the compose file. Only a new project does:
 /// the file stays, and an instance that left its panel must not come back to it at the next start.
-pub async fn adopt(app: &App, code: &str, settings: Option<&str>) -> anyhow::Result<()> {
+pub async fn adopt(app: &App, code: &str, settings: Option<&str>) -> anyhow::Result<bool> {
     if app.state("panel").await?.is_some() || crate::admin::setup_token(app).await?.is_none() {
-        return Ok(());
+        return Ok(false);
     }
     let (id, key) = code.split_once('.').context("VELESDB_PANEL_CODE is not a code of a panel")?;
     if let Some(s) = settings {
@@ -279,6 +282,30 @@ pub async fn adopt(app: &App, code: &str, settings: Option<&str>) -> anyhow::Res
     }
     let l = Link { id: id.into(), key: key.into() };
     app.put_state("panel", &seal(app, &serde_json::to_string(&l)?)).await?;
+    Ok(true)
+}
+
+/// A table and a few rows to look around in. Never a reason not to start: a table `tasks` may be there already.
+pub async fn example(app: &App) {
+    if let Err(e) = fill_example(app).await {
+        tracing::warn!("no example: {e:#}");
+    }
+}
+
+/// Each person gets only their own rows, the ones made here have no author.
+async fn fill_example(app: &App) -> anyhow::Result<()> {
+    let m = Migration::from_toml(include_str!("../examples/tasks.toml"))?;
+    crate::admin::apply(app, "panel", "example", &m, "").await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    let schema = app.schema();
+    let scope = Scope { staff: true, ..app.scope(&schema, None) };
+    let mut tx = app.db.write(Who::Admin).await?;
+    for (table, row) in crate::codegen::seed(&schema, 3) {
+        // Rows of the project's own tables are not the example's.
+        if table == "tasks" {
+            scope.create_in(&mut tx, &table, &row).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -611,10 +638,10 @@ async fn list(State(app): St, c: Caller) -> Out {
     let rows = all(&app).await?.into_iter().map(|i| {
         let app = app.clone();
         async move {
-            let (busy, failed) = match p.work.lock().expect("not poisoned").get(&i.id) {
-                Some(Work::Busy(what)) => (Some(*what), None),
-                Some(Work::Failed(why)) => (None, Some(why.clone())),
-                None => (None, None),
+            let (busy, failed, step) = match p.work.lock().expect("not poisoned").get(&i.id) {
+                Some(Work::Busy(what, step)) => (Some(*what), None, *step),
+                Some(Work::Failed(why, step)) => (None, Some(why.clone()), *step),
+                None => (None, None, None),
             };
             let limits =
                 i.host.as_ref().map(|_| read_limits(&p.folder.join(&i.name)).ok().flatten().unwrap_or_default());
@@ -624,10 +651,16 @@ async fn list(State(app): St, c: Caller) -> Out {
                 Some(Err(e)) => (Value::Null, Some(e.to_string())),
                 None => (Value::Null, None),
             };
+            // A step that failed is old news once the instance answers, the error stays until the next action.
+            if !state.is_null()
+                && let Some(Work::Failed(_, step)) = p.work.lock().expect("not poisoned").get_mut(&i.id)
+            {
+                *step = None;
+            }
             json!({
                 "id": i.id, "name": i.name, "url": i.url, "port": i.port, "host": i.host.as_ref().map(Host::to_string),
                 "wanted": i.wanted, "database": i.database, "created_at": iso(i.created_at), "state": state,
-                "busy": busy, "error": if trusted { failed.or(silent) } else { silent },
+                "busy": busy, "step": step, "error": if trusted { failed.or(silent) } else { silent },
                 "limits": limits,
             })
         }
@@ -662,6 +695,8 @@ struct New {
     cpus: Option<f64>,
     disk_mb: Option<u64>,
     settings: Row,
+    /// Starts with the table of `examples/tasks.toml`.
+    example: bool,
 }
 
 /// What an instance may use. Containers are held to the memory and the CPU, the disk limit is only shown.
@@ -925,6 +960,16 @@ async fn join(app: &App, n: &New) -> Result<Instance> {
     Ok(i)
 }
 
+/// A test server asks no resolver: only names under `.invalid` are unknown to it.
+/// A resolver too slow to answer says nothing about the record.
+async fn resolves(app: &App, name: &str) -> bool {
+    if app.config.test_services {
+        return !name.ends_with(".invalid");
+    }
+    let found = tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((name, 443)));
+    !matches!(found.await, Ok(Err(_)))
+}
+
 /// Writes the compose file of a new instance, and makes its database on a shared server.
 async fn make(app: &App, p: &Panel, known: &[Instance], mut n: New) -> Result<(Instance, Made)> {
     let host = p.setup.hosts.iter().find(|h| h.to_string() == n.host);
@@ -947,6 +992,12 @@ async fn make(app: &App, p: &Panel, known: &[Instance], mut n: New) -> Result<(I
     }
     if known.iter().any(|i| i.url == url) {
         return Err(Error::field("address", "is already taken"));
+    }
+    // Nothing is made yet: a name without a record would fail only after the image is pulled.
+    if let Some(name) = at.domain().filter(|d| d.rsplit('.').next() != Some("localhost"))
+        && !resolves(app, name).await
+    {
+        return Err(Error::field("address", "does not resolve, check its DNS record"));
     }
 
     let image = if n.image.trim().is_empty() { p.setup.image.as_str() } else { n.image.trim() };
@@ -1284,6 +1335,9 @@ fn compose(i: &Instance, domain: &str, image: &str, settings: &str, n: &New) -> 
         ("VELESDB_PANEL_CODE", format!("{}.{}", i.id, i.key)),
         ("VELESDB_SETTINGS", settings.into()),
     ];
+    if n.example {
+        env.push(("VELESDB_EXAMPLE", "true".into()));
+    }
     match i.database.as_str() {
         // The network between the two is private: one project on Docker, WireGuard on Uncloud.
         "Postgres" => env.push((
@@ -1297,6 +1351,8 @@ fn compose(i: &Instance, domain: &str, image: &str, settings: &str, n: &New) -> 
     let mut same = String::from("    init: true\n");
     if docker {
         same += "    restart: unless-stopped\n    security_opt: [\"no-new-privileges:true\"]\n    logging: { driver: local }\n";
+        // Threads count too, and Tokio alone may start 512. Uncloud has no such limit.
+        same += "    pids_limit: 1024\n";
     }
     if !n.machine.is_empty() {
         same += &format!("    x-machines: [{}]\n", quoted(&n.machine));
@@ -1334,10 +1390,10 @@ fn compose(i: &Instance, domain: &str, image: &str, settings: &str, n: &New) -> 
 fn begin(app: &Arc<App>, i: &Instance, act: &'static str, new: Limits) -> Result<()> {
     {
         let mut work = panel(app)?.work.lock().expect("not poisoned");
-        if matches!(work.get(&i.id), Some(Work::Busy(_))) {
+        if matches!(work.get(&i.id), Some(Work::Busy(..))) {
             return Err(Error::conflict("busy", format!("{} is still working, wait until it is done", i.name)));
         }
-        work.insert(i.id.clone(), Work::Busy(act));
+        work.insert(i.id.clone(), Work::Busy(act, None));
     }
     let (app, i) = (app.clone(), i.clone());
     tokio::spawn(async move {
@@ -1348,7 +1404,11 @@ fn begin(app: &Arc<App>, i: &Instance, act: &'static str, new: Limits) -> Result
             Ok(()) => drop(work.remove(&i.id)),
             Err(e) => {
                 tracing::error!("instance {}, {act}: {e:#}", i.name);
-                work.insert(i.id, Work::Failed(format!("{e:#}")));
+                let step = match work.get(&i.id) {
+                    Some(Work::Busy(_, step)) => *step,
+                    _ => None,
+                };
+                work.insert(i.id, Work::Failed(format!("{e:#}"), step));
             }
         }
     });
@@ -1376,13 +1436,22 @@ async fn carry_out(app: &App, i: &Instance, act: &str, new: Limits) -> anyhow::R
     }
 }
 
+fn at_step(app: &App, i: &Instance, step: &'static str) {
+    let Some(p) = &app.panel else { return };
+    if let Some(Work::Busy(_, at)) = p.work.lock().expect("not poisoned").get_mut(&i.id) {
+        *at = Some(step);
+    }
+}
+
 /// Starts the instance and waits until it answers.
 async fn start_up(app: &App, i: &Instance, host: &Host, dir: &File, again: bool) -> anyhow::Result<()> {
     // `compose.yaml` may have lost or got back a service since the limits were written.
     if let Some(limits) = read_limits(dir)? {
         write_limits(dir, i, limits)?;
     }
+    at_step(app, i, "containers");
     host.up(dir, &i.base(), again).await?;
+    at_step(app, i, "answer");
     let mut last = None;
     for _ in 0..60 {
         match send(app, i, i.ask("state", "")).await {
@@ -1607,12 +1676,13 @@ mod tests {
         ] {
             assert!(cloud.contains(part), "{part}\n{cloud}");
         }
-        for part in ["\n    ports:", "security_opt", "restart", "extra_hosts"] {
+        for part in ["\n    ports:", "security_opt", "restart", "extra_hosts", "pids_limit"] {
             assert!(!cloud.contains(part), "{part}\n{cloud}");
         }
         let near = compose(&instance(Some(18_100), "SQLite"), "", "velesdb:1", "{}", &New::default());
         assert!(near.contains("ports: [\"127.0.0.1:18100:8090\"]"), "{near}");
         assert!(!near.contains("postgres") && !near.contains("x-ports"), "{near}");
+        assert!(near.contains("\n    pids_limit: 1024\n"), "{near}");
     }
 
     #[test]

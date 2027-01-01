@@ -535,12 +535,17 @@ async fn serve(s: Run, panel: Option<crate::panel::Setup>) -> Result<()> {
     let app = App::open(config(&s, panel)).await?;
     backup::clean(&app.config.data);
     if app.panel.is_none() {
+        let mut new = false;
         if let Ok(code) = std::env::var("VELESDB_PANEL_CODE") {
             let settings = std::env::var("VELESDB_SETTINGS").ok();
-            crate::panel::adopt(&app, &code, settings.as_deref()).await?;
+            new = crate::panel::adopt(&app, &code, settings.as_deref()).await?;
         }
         for m in admin::apply_folder(&app, &s.migrations).await? {
             tracing::info!("applied {m}");
+        }
+        // After the project's own migrations, so its own `tasks` wins.
+        if new && std::env::var("VELESDB_EXAMPLE").is_ok_and(|v| v == "true") {
+            crate::panel::example(&app).await;
         }
     }
     crate::jobs::start(&app);
@@ -1256,11 +1261,12 @@ fn generate(what: &str, out: Option<PathBuf>, check: bool, schema: &Path) -> Res
     Ok(())
 }
 
-pub const SKILL: [(&str, &str); 5] = [
+pub const SKILL: [(&str, &str); 6] = [
     ("SKILL.md", include_str!("../skill/SKILL.md")),
     ("references/rules.md", include_str!("../skill/references/rules.md")),
     ("references/migrations.md", include_str!("../skill/references/migrations.md")),
     ("references/api.md", include_str!("../skill/references/api.md")),
+    ("references/views.md", include_str!("../skill/references/views.md")),
     ("references/functions.md", include_str!("../skill/references/functions.md")),
 ];
 

@@ -47,6 +47,8 @@ uuid = { version = "1.30.0", features = ["v7", "v4"] }
 wasmi = "1.1"
 yaml-rust2 = { version = "0.13.2", default-features = false }
 zstd = "0.14.6"
+sqlparser = { version = "0.64", features = ["visitor"] }
+stacker = "0.1"
 
 [profile.dev]
 debug = "line-tables-only"
