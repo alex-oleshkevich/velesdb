@@ -70,6 +70,11 @@ pub async fn hash_password(p: String) -> anyhow::Result<String> {
     .await?
 }
 
+/// A hash of PocketBase or Supabase, kept until its person signs in.
+pub fn is_bcrypt(hash: &str) -> bool {
+    hash.len() == 60 && ["$2a$", "$2b$", "$2y$"].iter().any(|p| hash.starts_with(p))
+}
+
 /// Takes the same time for an unknown person, so an address cannot be guessed by the clock.
 pub async fn check_password(p: String, hash: Option<String>) -> bool {
     const NOBODY: &str =
@@ -77,8 +82,11 @@ pub async fn check_password(p: String, hash: Option<String>) -> bool {
     tokio::task::spawn_blocking(move || {
         let known = hash.is_some();
         let hash = hash.unwrap_or_else(|| NOBODY.into());
-        let ok =
-            PasswordHash::new(&hash).is_ok_and(|h| argon2::Argon2::default().verify_password(p.as_bytes(), &h).is_ok());
+        let ok = if is_bcrypt(&hash) {
+            bcrypt::verify(p.as_bytes(), &hash).unwrap_or(false)
+        } else {
+            PasswordHash::new(&hash).is_ok_and(|h| argon2::Argon2::default().verify_password(p.as_bytes(), &h).is_ok())
+        };
         ok && known
     })
     .await

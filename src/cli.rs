@@ -236,6 +236,20 @@ enum BackupCmd {
 /// Look into the database
 #[derive(Subcommand)]
 enum DbCmd {
+    /// Copy rows and people of another database into this project, without a server
+    Copy {
+        /// A Postgres address or a SQLite file, only read
+        #[arg(long, env = "VELESDB_FROM", hide_env_values = true)]
+        from: Option<String>,
+        /// Save the good rows when some are bad
+        #[arg(long)]
+        skip_bad: bool,
+        #[command(flatten)]
+        s: Run,
+        /// Taken only to refuse it: clap would repeat an address with its password
+        #[arg(hide = true)]
+        stray: Option<String>,
+    },
     /// Run SQL past all rules
     Query {
         sql: String,
@@ -866,16 +880,24 @@ async fn take_schema(from: &str, out: &Output) -> Result<()> {
     let file = Path::new("schema.toml");
     let free = !file.exists() || read_schema(file).is_ok_and(|s| s == Schema::base());
     ensure!(free, "schema.toml already describes tables, move it away first");
-    let (schema, notes) = crate::introspect::read(from).await?;
+    let crate::introspect::Made { schema, notes, review, .. } = crate::introspect::read(from).await?;
+    let left = Path::new("review.sql");
+    ensure!(review.is_empty() || !left.exists(), "review.sql is there already, move it away first");
     let head: String = notes.iter().map(|n| format!("# {n}\n")).collect();
     let head = if head.is_empty() { head } else { format!("# Not carried over as it was:\n{head}\n") };
     std::fs::write(file, head + &schema.to_toml())?;
+    if !review.is_empty() {
+        std::fs::write(left, &review)?;
+    }
     for n in &notes {
         eprintln!("{n}");
     }
     let tables = schema.tables.len();
-    out.show(&json!({ "file": "schema.toml", "tables": tables, "notes": notes }), || {
-        format!("schema.toml: {tables} tables, all closed until they have rules\nnext: velesdb migration diff start")
+    let closed = schema.tables.values().filter(|t| t.rules.is_empty()).count();
+    let review = (!review.is_empty()).then_some("review.sql");
+    out.show(&json!({ "file": "schema.toml", "tables": tables, "notes": notes, "review": review }), || {
+        let next = "next: velesdb migration diff start, then velesdb db copy for the rows and the people";
+        format!("schema.toml: {tables} tables, {closed} closed until they have rules\n{next}")
     })
 }
 
@@ -1151,9 +1173,31 @@ fn typed(kind: Option<crate::schema::Kind>, s: &str, comma: bool) -> Value {
     }
 }
 
+async fn copy(from: &str, skip_bad: bool, s: &Run, out: &Output) -> Result<()> {
+    let app = App::open(config(s, None)).await?;
+    let done = crate::transfer::copy(&app, from, skip_bad).await?;
+    for line in done.notes.iter().chain(&done.errors) {
+        eprintln!("{line}");
+    }
+    let v = json!({ "saved": done.saved, "there": done.there, "notes": done.notes, "bad": done.errors });
+    out.show(&v, || {
+        let mut lines: Vec<String> = done.saved.iter().map(|(t, n)| format!("{t}: {n} rows")).collect();
+        if done.there > 0 {
+            lines.push(format!("{} rows were here already", done.there));
+        }
+        lines.join("\n")
+    })
+}
+
 async fn database(c: DbCmd, out: &Output) -> Result<()> {
+    if let DbCmd::Copy { from, skip_bad, s, stray } = &c {
+        ensure!(stray.is_none(), "give the address of the other database with --from");
+        let from = from.as_deref().context("say which database with --from")?;
+        return copy(from, *skip_bad, s, out).await;
+    }
     let s = Server::saved()?;
     match c {
+        DbCmd::Copy { .. } => unreachable!("done above"),
         DbCmd::Query { sql, write } => {
             let v = s.call("POST", "/admin/sql", Some(json!({ "sql": sql, "write": write }))).await?;
             let names: Vec<&str> = v["columns"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();

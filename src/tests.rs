@@ -5117,7 +5117,7 @@ async fn the_schema_of_another_sqlite_file_is_read() {
     .unwrap();
     drop(c);
     let before = std::fs::read(&file).unwrap();
-    let (s, notes) = crate::introspect::read(at).await.unwrap();
+    let crate::introspect::Made { schema: s, notes, .. } = crate::introspect::read(at).await.unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), before, "nothing is changed there");
 
     use crate::schema::{Index, Kind, OnDelete};
@@ -5217,7 +5217,7 @@ async fn the_schema_of_another_postgres_database_is_read() {
     )
     .await
     .unwrap();
-    let (s, notes) = crate::introspect::read(&url).await.unwrap();
+    let crate::introspect::Made { schema: s, notes, .. } = crate::introspect::read(&url).await.unwrap();
 
     use crate::schema::{Auto, Index, Kind, OnDelete};
     let names: Vec<&str> = s.tables.keys().map(String::as_str).collect();
@@ -5309,7 +5309,8 @@ b" (n text);
     )
     .unwrap();
     drop(c);
-    let (s, notes) = crate::introspect::read(file.to_str().unwrap()).await.unwrap();
+    let crate::introspect::Made { schema: s, notes, .. } =
+        crate::introspect::read(file.to_str().unwrap()).await.unwrap();
     assert!(notes.iter().all(|n| !n.contains(char::is_control)), "{notes:?}");
 
     use crate::schema::Kind;
@@ -6111,4 +6112,214 @@ both!(a_revert_gives_a_required_column_back_to_the_rows_there_are, s, {
     s.ok("POST", "/admin/drift/revert", As::Admin, Some(json!({ "hash": v["hash"] }))).await;
     let rows = s.ok("GET", "/api/parts", As::Admin, None).await;
     assert_eq!(rows["data"][0]["on"], true, "{rows:#}");
+});
+
+/// Gives the server the schema that was pulled, as `migration diff start` and a start would.
+async fn move_to(s: &Server, from: &str) -> crate::introspect::Made {
+    let made = crate::introspect::read(from).await.unwrap();
+    let body = json!({ "name": "pulled", "toml": made.schema.to_toml(), "reason": "the move" });
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(body)).await;
+    made
+}
+
+async fn with_password(s: &Server, email: &str, password: &str) -> (u16, Value) {
+    let body = json!({ "email": email, "password": password });
+    s.send("POST", "/auth/sign-in", As::Visitor, Some(body)).await
+}
+
+async fn stored_password(s: &Server, email: &str) -> String {
+    let sql = "select a.password from _accounts a join users u on u.id = a.user_id where u.email = $1";
+    s.app.db.admin_read(sql, &[email.into()]).await.unwrap()[0][0].text()
+}
+
+both!(a_pocketbase_project_moves_over, s, {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("data.db");
+    let from = file.to_str().unwrap();
+    let old = bcrypt::hash("old secret word", 4).unwrap();
+    let c = rusqlite::Connection::open(&file).unwrap();
+    c.execute_batch(
+        r#"create table _collections (id text primary key, name text, type text, fields json,
+            listRule text, viewRule text, createRule text, updateRule text, deleteRule text);
+        create table _superusers (id text primary key, email text, password text);
+        create table users (id text primary key, password text not null default '', tokenKey text,
+            email text not null default '', verified boolean not null default false, name text default '',
+            role text default '', created text default '', updated text default '');
+        create table posts (id text primary key, title text default '', author text default '', parent text default '',
+            published boolean default false, views numeric default 0, due text default '', kind text default '',
+            tags json default '[]', cover text default '', created text default '', updated text default '');
+        insert into _collections values ('_pb_users_auth_', 'users', 'auth',
+            '[{"name":"id","type":"text"},{"name":"name","type":"text"},{"name":"created","type":"autodate"},{"name":"updated","type":"autodate"}]',
+            null, null, '', null, null);
+        insert into _collections values ('pbc_posts', 'posts', 'base',
+            '[{"name":"id","type":"text"},{"name":"title","type":"text","required":true},
+              {"name":"author","type":"relation","collectionId":"_pb_users_auth_","maxSelect":1},
+              {"name":"parent","type":"relation","collectionId":"pbc_posts","maxSelect":1},
+              {"name":"published","type":"bool"},{"name":"views","type":"number","onlyInt":true},
+              {"name":"due","type":"date"},{"name":"kind","type":"select","values":["news","note"],"maxSelect":1},
+              {"name":"tags","type":"select","values":["a","b"],"maxSelect":2},{"name":"cover","type":"file","maxSelect":1},
+              {"name":"created","type":"autodate"},{"name":"updated","type":"autodate"}]',
+            '@request.auth.id != ""', null, null, 'author = @request.auth.id', null);"#,
+    )
+    .unwrap();
+    let person = "insert into users (id, password, email, verified, name, role, created, updated)
+        values ($1, $2, $3, $4, $5, $6, '2024-03-01 10:00:00.000Z', '2024-03-02 10:00:00.000Z')";
+    for (id, email, name, role) in [
+        ("annannannann000", "Ann@X.de", "Ann", ""),
+        ("bobbobbobbob000", "bob@x.de", "Bob", "owner"),
+        ("ownerownerown00", "owner@x.de", "Old owner", ""),
+    ] {
+        c.execute(person, rusqlite::params![id, old, email, true, name, role]).unwrap();
+    }
+    c.execute_batch(
+        r#"insert into posts values ('post00000000001', 'one', 'annannannann000', '', 1, 7, '2024-05-05 00:00:00.000Z',
+            'news', '["a","b"]', 'pic.png', '2024-04-01 12:30:00.000Z', '2024-04-02 12:30:00.000Z');
+        insert into posts values ('post00000000002', 'two', 'ownerownerown00', 'post00000000003', 0, 0, '', '', '[]', '', '', '');
+        insert into posts values ('post00000000003', 'three', 'nobodynobody000', '', 0, 0, '', '', '[]', '', '', '');"#,
+    )
+    .unwrap();
+    drop(c);
+
+    let made = move_to(&s, from).await;
+    let posts = &made.schema.tables["posts"].fields;
+    assert_eq!(posts["author"].to.as_deref(), Some("users"));
+    assert_eq!(posts["parent"].to.as_deref(), Some("posts"));
+    assert_eq!(posts["published"].kind, crate::schema::Kind::Bool);
+    assert_eq!(posts["due"].kind, crate::schema::Kind::Datetime);
+    assert_eq!(posts["tags"].kind, crate::schema::Kind::Choices);
+    assert!(!posts.contains_key("created") && made.schema.tables["posts"].rules.is_empty());
+    says(&made.notes, &["posts.cover", "not copied"]);
+    assert!(made.review.contains(r#"posts.listRule: @request.auth.id != """#), "{}", made.review);
+    assert!(made.review.contains("posts.updateRule: author = @request.auth.id"), "{}", made.review);
+    let owner = stored_password(&s, "owner@x.de").await;
+
+    let done = crate::transfer::copy(&s.app, from, false).await.unwrap();
+    assert_eq!((done.saved["users"], done.saved["posts"], done.there), (2, 3, 1), "{done:?}");
+    says(&done.notes, &["owner@x.de", "stays"]);
+    says(&done.notes, &["posts.author", "not here"]);
+    says(&done.notes, &["2 people keep their passwords"]);
+    assert_eq!(stored_password(&s, "owner@x.de").await, owner, "an account that was here keeps its password");
+    assert_eq!(with_password(&s, "owner@x.de", "old secret word").await.0, 401);
+
+    // The same rows again change nothing.
+    let again = crate::transfer::copy(&s.app, from, false).await.unwrap();
+    assert!(again.saved.is_empty(), "{again:?}");
+    assert_eq!(again.there, 6);
+
+    assert_eq!(with_password(&s, "ann@x.de", "not the old word").await.0, 401);
+    assert!(stored_password(&s, "ann@x.de").await.starts_with("$2"));
+    let (st, ann) = with_password(&s, "ann@x.de", "old secret word").await;
+    assert_eq!(st, 200, "{ann}");
+    assert!(stored_password(&s, "ann@x.de").await.starts_with("$argon2id$"));
+    assert_eq!(with_password(&s, "ann@x.de", "old secret word").await.0, 200);
+    // A role over there gives no right here.
+    let (_, bob) = with_password(&s, "bob@x.de", "old secret word").await;
+    let bob = bob["token"].as_str().unwrap();
+    assert_eq!(s.send("GET", "/admin/overview", As::Token(bob), None).await.0, 403);
+
+    let (st, rows) = s.get("posts", &[("sort", "title")], As::Admin).await;
+    assert_eq!(st, 200, "{rows}");
+    let [one, three, two] = rows["data"].as_array().unwrap().as_slice() else { panic!("{rows}") };
+    assert_eq!(one["author"], ann["user"]["id"]);
+    assert_eq!((&one["published"], &one["views"], &one["tags"]), (&json!(true), &json!(7), &json!(["a", "b"])));
+    assert_eq!((&one["due"], &one["kind"]), (&json!("2024-05-05T00:00:00.000Z"), &json!("news")));
+    assert_eq!(one["created_at"], "2024-04-01T12:30:00.000Z");
+    assert_eq!(one["updated_at"], "2024-04-02T12:30:00.000Z");
+    assert_eq!(two["parent"], three["id"]);
+    assert_eq!((&two["due"], &two["published"]), (&Value::Null, &json!(false)));
+    assert_eq!(three["author"], Value::Null);
+});
+
+both!(a_supabase_project_moves_over, s, {
+    let Ok(pg) = std::env::var("VELESDB_TEST_PG") else {
+        return eprintln!("skipped: VELESDB_TEST_PG is not set");
+    };
+    let from = fresh_database(&pg).await;
+    let (c, conn) = tokio_postgres::connect(&from, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let old = bcrypt::hash("old secret word", 4).unwrap();
+    let (ann, bob) = ("00000000-0000-4000-8000-00000000000a", "00000000-0000-4000-8000-00000000000b");
+    // Roles belong to the whole server, another run may have made them.
+    for role in ["anon", "authenticated"] {
+        let sql = format!(
+            "do $$ begin create role {role}; exception when duplicate_object or unique_violation then null; end $$"
+        );
+        c.batch_execute(&sql).await.unwrap();
+    }
+    c.batch_execute(&format!(
+        r#"create schema auth;
+        create table auth.users (id uuid primary key, email text, encrypted_password text, email_confirmed_at timestamptz,
+            raw_user_meta_data jsonb, created_at timestamptz, updated_at timestamptz, banned_until timestamptz,
+            deleted_at timestamptz);
+        create function auth.uid() returns uuid language sql as 'select null::uuid';
+        create table users (id uuid primary key references auth.users, motto text);
+        create table profiles (id uuid primary key references auth.users, nickname text);
+        create table notes (id bigserial primary key, owner uuid not null references auth.users, body text,
+            shared boolean not null default false, price numeric(20,4), at timestamp);
+        create table teams (id int primary key, name text);
+        create table posts (id int primary key, author uuid references profiles);
+        alter table posts enable row level security;
+        grant select on posts to anon, authenticated;
+        create policy "own posts" on posts for select using (auth.uid() = author);
+        create table secrets (id int primary key, body text);
+        alter table profiles enable row level security;
+        alter table notes enable row level security;
+        alter table teams enable row level security;
+        grant select, insert, update, delete on profiles, notes to anon, authenticated;
+        grant select on teams, secrets to anon, authenticated;
+        create policy "own notes" on notes to authenticated using ((( select auth.uid()) = owner));
+        create policy "shared notes" on notes for select using (shared);
+        create policy "team notes" on notes for select using (exists (select 1 from teams t where t.name = body));
+        create policy "me" on profiles for select using (auth.uid() = id);
+        create policy "members" on teams for select using (exists (select 1 from profiles p where p.id = auth.uid()));
+        insert into auth.users (id, email, encrypted_password, email_confirmed_at, raw_user_meta_data, created_at) values
+            ('{ann}', 'ann@x.de', '{old}', now(), '{{"full_name":"Ann"}}', '2024-03-01T10:00:00Z'),
+            ('{bob}', 'bob@x.de', '{old}', now(), '{{}}', '2024-03-01T10:00:00Z'),
+            (gen_random_uuid(), null, '{old}', null, null, now());
+        insert into users values ('{ann}', 'onward');
+        insert into profiles values ('{ann}', 'annie');
+        insert into notes (owner, body, shared, price, at) values
+            ('{ann}', 'hers', false, 1234567890123.4567, '2024-05-05 11:22:33'),
+            ('{bob}', 'his', false, null, null), ('{bob}', 'for all', true, null, null);"#
+    ))
+    .await
+    .unwrap();
+
+    let made = move_to(&s, &from).await;
+    let rules = &made.schema.tables["notes"].rules;
+    assert_eq!(
+        rules.read.as_deref(),
+        Some("auth.id != null && record.owner == auth.id || record.shared == true"),
+        "{rules:?}"
+    );
+    assert_eq!(rules.create.as_deref(), Some("auth.id != null && record.owner == auth.id"));
+    assert_eq!(rules.update.as_deref(), Some("auth.id != null && record.owner == auth.id && next.owner == auth.id"));
+    assert_eq!(made.schema.tables["profiles"].rules.read.as_deref(), Some("record.id == auth.id"));
+    assert_eq!(made.schema.tables["posts"].rules.read.as_deref(), Some("record.author == auth.id"));
+    assert!(made.schema.tables["teams"].rules.is_empty() && made.schema.tables["secrets"].rules.is_empty());
+    assert!(made.review.contains(r#"create policy "team notes" on public."notes""#), "{}", made.review);
+    assert!(made.review.contains(r#"create policy "members""#), "{}", made.review);
+    assert!(!made.review.contains("own notes"), "{}", made.review);
+    says(&made.notes, &["2 policies wait"]);
+    says(&made.notes, &["secrets", "is off"]);
+
+    let done = crate::transfer::copy(&s.app, &from, false).await.unwrap();
+    assert_eq!((done.saved["users"], done.saved["profiles"], done.saved["notes"]), (2, 1, 3), "{done:?}");
+    says(&done.notes, &["1 accounts without an email"]);
+
+    let (st, me) = with_password(&s, "ann@x.de", "old secret word").await;
+    assert_eq!(st, 200, "{me}");
+    assert_eq!((&me["user"]["id"], &me["user"]["name"]), (&json!(ann), &json!("Ann")));
+    let t = me["token"].as_str().unwrap();
+    // The rules hold what the policies held.
+    let seen = async |who: As<'_>| {
+        let (_, v) = s.get("notes", &[("sort", "body")], who).await;
+        v["data"].as_array().into_iter().flatten().map(|r| r["body"].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(seen(As::Token(t)).await, ["for all", "hers"]);
+    assert_eq!(seen(As::Visitor).await, ["for all"]);
+    let (_, v) = s.get("notes", &[("filter", "body == \"hers\"")], As::Admin).await;
+    assert_eq!(v["data"][0]["price"], "1234567890123.4567", "{v}");
+    assert_eq!(v["data"][0]["at"], "2024-05-05T11:22:33.000Z");
+    assert_eq!(s.get("teams", &[], As::Token(t)).await.1["data"], Value::Null);
 });

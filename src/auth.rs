@@ -282,7 +282,7 @@ pub async fn sign_in(app: &App, email: &str, password: String, c: &Client) -> Re
         None => None,
     };
     let hash = acc.and_then(|a| a[0].opt());
-    let ok = crypto::check_password(password, hash.clone()).await;
+    let ok = crypto::check_password(password.clone(), hash.clone()).await;
     let (Some(id), Some(hash), true) = (id, hash, ok) else { return Err(wrong()) };
     if app.settings().verify_email && !is_verified(app, &id).await? {
         send_code(app, "verify", Some(&id), &email, "", DAY).await?;
@@ -292,7 +292,14 @@ pub async fn sign_in(app: &App, email: &str, password: String, c: &Client) -> Re
             "confirm the address first, a letter is sent",
         ));
     }
-    enter(app, &id, c, "password", false, &[Way::Password(&hash)]).await
+    let entry = enter(app, &id, c, "password", false, &[Way::Password(&hash)]).await?;
+    // A password that came from another database is hashed our way the first time it is shown.
+    if crypto::is_bcrypt(&hash) {
+        let new = crypto::hash_password(password).await?;
+        let sql = "update _accounts set password = $1 where user_id = $2 and password = $3";
+        app.db.admin(sql, &[new.into(), id.into(), hash.into()]).await?;
+    }
+    Ok(entry)
 }
 
 async fn is_verified(app: &App, id: &str) -> Result<bool> {

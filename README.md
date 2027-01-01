@@ -11,6 +11,7 @@ velesdb migration diff first      записать миграцию из schema.
 velesdb migration apply
 velesdb migration pull            забрать в папку то, что применили в студии
 velesdb migration pull --from <база>   начать schema.toml со схемы чужой базы
+velesdb db copy --from <база>          перенести строки, людей и пароли из неё
 velesdb gen ts --out types.ts
 velesdb gen client --out client.ts
 ```
