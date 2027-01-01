@@ -1,6 +1,6 @@
 //! Takes the place and the camera out of uploaded pictures and videos.
-//! Only a file known to be a picture or a movie is rewritten. It keeps what is needed to show it,
-//! so a new kind of metadata goes too.
+//! Only a file known to be a picture or a movie is rewritten. What its format lets a reader ignore goes,
+//! so a new kind of metadata goes too. Content that is not understood is refused, never destroyed.
 
 use crate::error::{Error, Result};
 use axum::http::StatusCode;
@@ -10,7 +10,7 @@ pub fn clean(b: Vec<u8>) -> Result<Vec<u8>> {
     let at = |n: usize, s: &[u8]| b.get(n..n + s.len()) == Some(s);
     Ok(match () {
         _ if at(0, b"\xff\xd8") => jpeg(&b),
-        _ if at(0, b"\x89PNG\r\n\x1a\n") => png(&b),
+        _ if at(0, b"\x89PNG\r\n\x1a\n") => return png(&b),
         _ if at(0, b"RIFF") && at(8, b"WEBP") => webp(&b),
         _ if at(0, b"\x1aE\xdf\xa3") => webm(b),
         // MP4, MOV, HEIC and AVIF. Old MOV files start without `ftyp`.
@@ -105,10 +105,12 @@ fn crc(b: &[u8]) -> u32 {
     !b.iter().fold(!0, |c, x| (0..8).fold(c ^ u32::from(*x), |c, _| c >> 1 ^ (0xedb8_8320 & 0u32.wrapping_sub(c & 1))))
 }
 
-fn png(b: &[u8]) -> Vec<u8> {
+fn png(b: &[u8]) -> Result<Vec<u8>> {
     const SHOWN: &[&[u8]] = &[
         b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS", b"cHRM", b"gAMA", b"iCCP", b"sBIT", b"sRGB", b"cICP", b"mDCv",
         b"cLLi", b"bKGD", b"hIST", b"pHYs", b"sPLT", b"acTL", b"fcTL", b"fdAT",
+        // Without it the pixels of a PNG made for iOS cannot be read.
+        b"CgBI",
     ];
     let mut out = b[..8].to_vec();
     let mut at = 8;
@@ -126,14 +128,17 @@ fn png(b: &[u8]) -> Vec<u8> {
             out.extend((chunk.len() as u32 - 4).to_be_bytes());
             out.extend(&chunk);
             out.extend(crc(&chunk).to_be_bytes());
+        } else if kind[0].is_ascii_uppercase() {
+            // A capital first letter: the picture cannot be shown without this chunk.
+            return Err(dirty());
         }
         at = end;
         if kind == b"IEND" {
-            return out;
+            return Ok(out);
         }
     }
     // A cut file holds no whole chunk past this point, and half of one may be metadata.
-    out
+    Ok(out)
 }
 
 fn webp(b: &[u8]) -> Vec<u8> {
@@ -180,14 +185,18 @@ fn vint(b: &[u8], at: usize) -> Option<(u64, u64, usize)> {
 /// Blanks the tags of WebM and MKV, where a place is written. The one that makes a video a sphere stays.
 fn webm(mut b: Vec<u8>) -> Vec<u8> {
     const SEGMENT: u64 = 0x1853_8067;
+    const SEEK_HEAD: u64 = 0x114d_9b74;
+    const SEEK: u64 = 0x4dbb;
     const TAGS: u64 = 0x1254_c367;
     const TAG: u64 = 0x7373;
     const CRC: u64 = 0xbf;
+    let holds = |b: &[u8], part: &[u8]| b.windows(part.len()).any(|w| w == part);
+    let sphere = holds(&b, b"SPHERICAL");
     let mut at = 0;
     while let Some((id, _, i)) = vint(&b, at) {
         let Some((_, size, s)) = vint(&b, at + i) else { break };
-        // The segment and its tags are entered: their children follow the head.
-        if id == SEGMENT || id == TAGS {
+        // The segment is entered: its children follow its head.
+        if id == SEGMENT {
             at += i + s;
             continue;
         }
@@ -199,8 +208,17 @@ fn webm(mut b: Vec<u8>) -> Vec<u8> {
         else {
             break;
         };
-        // A checksum of the tags would not match what is left of them.
-        if id == CRC || id == TAG && !b[at..end].windows(9).any(|w| w == b"SPHERICAL") {
+        let element = &b[at..end];
+        // An entry of the index that points at tags which go.
+        let to_tags = !sphere && matches!(id, SEEK_HEAD | SEEK) && holds(element, &(TAGS as u32).to_be_bytes());
+        // Tags go whole, as an empty list of them is not allowed, unless one of them stays.
+        let kept = matches!(id, TAGS | TAG) && holds(element, b"SPHERICAL");
+        if kept && id == TAGS || to_tags && id == SEEK_HEAD {
+            at += i + s;
+            continue;
+        }
+        // A checksum of an entered element would not match what is left of it.
+        if id == CRC || to_tags || matches!(id, TAGS | TAG) && !kept {
             void(&mut b[at..end]);
         }
         at = end;
@@ -327,13 +345,15 @@ fn viewable(b: &[u8], top: &[Atom]) -> bool {
         })
 }
 
-/// Keeps the tracks a player shows. Any other one carries data, such as the place of each frame,
-/// and is blanked with its samples; its id is returned.
+/// Keeps the tracks a player shows. One of data, such as the place of each frame, is blanked with its
+/// samples and its id is returned. Any other is refused: it may be content.
 fn track(b: &mut [u8], trak: Atom) -> Result<Option<usize>> {
     let Some(mdia) = child(b, trak, b"mdia") else { return Ok(None) };
     let Some(handler) = child(b, mdia, b"hdlr").and_then(|h| b.get(h.body + 8..h.body + 12)) else { return Ok(None) };
     const PLAYED: &[&[u8]] =
-        &[b"vide", b"soun", b"text", b"subt", b"sbtl", b"clcp", b"hint", b"tmcd", b"pict", b"auxv"];
+        &[b"vide", b"soun", b"text", b"subt", b"sbtl", b"clcp", b"hint", b"tmcd", b"pict", b"auxv", b"odsm", b"sdsm"];
+    // Timed metadata, camera motion and the repair data of GoPro.
+    const DATA: &[&[u8]] = &[b"meta", b"camm", b"fdsc"];
     if PLAYED.contains(&handler) {
         // The one `uuid` a player needs: it says that a video is a sphere.
         const SPHERICAL: &[u8] = b"\xff\xcc\x82\x63\xf8\x55\x4a\x93\x88\x14\x58\x7a\x02\x52\x1f\xdd";
@@ -345,12 +365,28 @@ fn track(b: &mut [u8], trak: Atom) -> Result<Option<usize>> {
         }
         return Ok(None);
     }
+    if !DATA.contains(&handler) {
+        return Err(dirty());
+    }
     let id = child(b, trak, b"tkhd").map(|h| number(b, h.body + if b.get(h.body) == Some(&1) { 20 } else { 12 }, 4));
-    if let Some(table) = child(b, mdia, b"minf").and_then(|m| child(b, m, b"stbl")) {
-        wipe(b, table)?;
+    if let Some(minf) = child(b, mdia, b"minf") {
+        // Offsets of samples that stand in another file would wipe the wrong bytes of this one.
+        if elsewhere(b, minf) {
+            return Err(dirty());
+        }
+        if let Some(table) = child(b, minf, b"stbl") {
+            wipe(b, table)?;
+        }
     }
     blank(b, trak);
     Ok(id)
+}
+
+/// Whether a track names samples that are not in this file.
+fn elsewhere(b: &[u8], minf: Atom) -> bool {
+    let Some(names) = child(b, minf, b"dinf").and_then(|d| child(b, d, b"dref")) else { return false };
+    // A version, flags and a count come first, and the lowest flag of an entry says "in this file".
+    atoms(b, (names.body + 8).min(names.end), names.end).iter().any(|e| number(b, e.body, 4) & 1 == 0)
 }
 
 /// Zeroes every sample the table of a track names.
@@ -688,6 +724,46 @@ mod tests {
         let sphere = movie(b"isom", &trak(uuid));
         assert_eq!(cleaned(&sphere), sphere);
         assert!(!has(&cleaned(&movie(b"isom", &trak(&[0; 16]))), b"equirectangular"));
+    }
+
+    #[test]
+    fn tags_go_whole_with_their_entry_in_the_index() {
+        let seek = |to: &[u8]| element(b"\x4d\xbb", &element(b"\x53\xab", to));
+        let index = [element(b"\xbf", b"sums"), seek(b"\x16\x54\xae\x6b"), seek(b"\x12\x54\xc3\x67")].concat();
+        let tags = element(b"\x12\x54\xc3\x67", &element(b"\x73\x73", PLACE));
+        let file = [
+            element(b"\x1a\x45\xdf\xa3", b"webm"),
+            element(b"\x18\x53\x80\x67", &[element(b"\x11\x4d\x9b\x74", &index), tags].concat()),
+        ]
+        .concat();
+        let out = cleaned(&file);
+        assert!(!has(&out, PLACE) && !has(&out, b"\x12\x54\xc3\x67") && !has(&out, b"sums"));
+        assert!(has(&out, b"\x16\x54\xae\x6b"));
+        assert_eq!(out.len(), file.len());
+    }
+
+    #[test]
+    fn content_that_is_not_understood_is_refused_not_destroyed() {
+        let refused = |file: Vec<u8>| clean(file).unwrap_err().status == StatusCode::UNSUPPORTED_MEDIA_TYPE;
+        let movie = |handler: &[u8], flag: u32| {
+            let hdlr = atom(b"hdlr", &[&words(&[0, 0]), handler]);
+            let dref = atom(b"dref", &[&words(&[0, 1]), &atom(b"url ", &[&words(&[flag])])]);
+            let minf = atom(b"minf", &[&atom(b"dinf", &[&dref])]);
+            let trak = atom(b"trak", &[&atom(b"mdia", &[&hdlr, &minf])]);
+            [atom(b"ftyp", &[b"qt  "]), atom(b"moov", &[&atom(b"mvhd", &[]), &trak])].concat()
+        };
+        assert!(clean(movie(b"meta", 1)).is_ok());
+        // Samples in another file, and a track of music.
+        assert!(refused(movie(b"meta", 0)));
+        assert!(refused(movie(b"musi", 1)));
+        assert_eq!(cleaned(&movie(b"vide", 0)), movie(b"vide", 0));
+
+        let png = |kind: &[u8]| {
+            let head = b"\x89PNG\r\n\x1a\n".to_vec();
+            [head, chunk(kind, b"ios!"), chunk(b"IHDR", &[0; 13]), chunk(b"IEND", b"")].concat()
+        };
+        assert_eq!(cleaned(&png(b"CgBI")), png(b"CgBI"));
+        assert!(refused(png(b"ZzZz")));
     }
 
     #[test]
