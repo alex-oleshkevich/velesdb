@@ -5436,6 +5436,8 @@ both!(views_come_with_migrations_and_change_sets, s, {
         // The parser goes one call deeper for every join whose `on` comes later.
         longest("select 1 from a", " join a", ""),
         format!("select visits.id from visits{}{}", " join users".repeat(450), " on 1=1".repeat(450)),
+        // The deepest known: a long chain under as much nesting as the parser takes.
+        longest(&format!("select id, {}1", "(".repeat(40)), "+1", &format!("{} as title from visits", ")".repeat(40))),
     ] {
         s.ok("POST", "/admin/schema/check", As::Admin, Some(view(&sql))).await;
     }

@@ -31,6 +31,8 @@ total = { type = "decimal", scale = 2 }
 
 The query runs over the tables as the caller sees them: a row that a `read` rule refuses is not there, so totals differ between people. A field that is `hidden`, or that its `read` rule refuses, is `null` inside the query, in conditions and joins too.
 
+On SQLite, each table whose rows a `read` rule filters for the person is copied whole on every request, so a view over a large table is several times slower for them than for the admin.
+
 A table without a `read` rule closes the view for people with `403`. A server key needs `{table}:read` for every table the view reads. The studio and keys see all rows.
 
 ## Reading
