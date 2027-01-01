@@ -268,10 +268,12 @@ case " $* " in
   *" up "* | *" deploy "*)
     if grep -q 'image: "broken"' compose.yaml; then echo "no such image" >&2; exit 1; fi
     if grep -qs 'cpus: 64$' limits.yaml; then echo "range of CPUs is from 0.01 to 20.00" >&2; exit 1; fi
+    if [ -f "$FAKE/stuck" ]; then echo "the host is stuck" >&2; exit 1; fi
     off; mkdir -p "$at"
     port=$(sed -n 's/.*127.0.0.1:\([0-9]*\):8090.*/\1/p' compose.yaml)
+    # Like `up -d`, which returns before the server inside listens.
     VELESDB_URL=$(value VELESDB_URL) VELESDB_PANEL_CODE=$(value VELESDB_PANEL_CODE) VELESDB_SETTINGS=$(value VELESDB_SETTINGS) VELESDB_EXAMPLE=$(value VELESDB_EXAMPLE) \
-      "$SERVER" serve --data "$at/data" --listen "127.0.0.1:$port" > "$at/log" 2>&1 &
+      sh -c 'sleep 1; exec "$SERVER" serve --data "$0" --listen "$1"' "$at/data" "127.0.0.1:$port" > "$at/log" 2>&1 &
     echo $! > "$at/pid" ;;
   *" stop "* | *" down "* | *" rm "*) off ;;
 esac
@@ -419,6 +421,13 @@ async fn a_panel_makes_and_runs_instances() {
     assert_eq!((&it["limits"], &it["state"]["name"]), (&all, &json!("My $hop")), "{it}");
     assert!(it["error"].as_str().unwrap().contains("range of CPUs"), "{it}");
     assert!(file().contains("cpus: 0.5"), "{}", file());
+
+    // Going back may fail too, and the error says both.
+    std::fs::write(p.path("fake/stuck"), "").unwrap();
+    assert_eq!(call("POST", &set, json!({ "cpus": 64 })).await.0, 204);
+    let why = idle(id).await["error"].as_str().unwrap().to_string();
+    assert!(why.contains("range of CPUs") && why.contains("the host is stuck"), "{why}");
+    std::fs::remove_file(p.path("fake/stuck")).unwrap();
 
     // What Compose refuses is not kept, and costs no restart.
     let made_again = calls().matches(" up ").count();
