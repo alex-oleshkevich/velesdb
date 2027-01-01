@@ -1760,7 +1760,7 @@ async fn a_panel_copy_keeps_the_compose_files(database: Option<&str>) {
     use std::os::unix::fs::PermissionsExt;
     let p = Server::start_as(database, Some(setup())).await;
     for name in ["shop", "gone", "blog"] {
-        let new = json!({ "name": name, "host": "docker", "database": "sqlite", "image": "velesdb.invalid/none:1" });
+        let new = json!({ "name": name, "host": "docker", "database": "sqlite", "image": "velesdb.invalid/none:1", "memory_mb": 256 });
         p.ok("POST", "/panel/instances", As::Admin, Some(new)).await;
     }
     let file = |data: &std::path::Path, name: &str| data.join("instances").join(name).join("compose.yaml");
@@ -1797,6 +1797,8 @@ async fn a_panel_copy_keeps_the_compose_files(database: Option<&str>) {
     let mode = std::fs::metadata(file(empty.path(), "shop")).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
     assert!(!file(empty.path(), "gone").exists());
+    let limits = |data: &std::path::Path| std::fs::read_to_string(file(data, "shop").with_file_name("limits.yaml"));
+    assert_eq!(limits(empty.path()).unwrap(), limits(&made).unwrap());
 
     let used = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(file(used.path(), "shop").parent().unwrap()).unwrap();
@@ -2112,6 +2114,12 @@ async fn a_panel_opens_its_instances() {
         .await
         .unwrap();
     let url = r.json::<Value>().await.unwrap()["url"].as_str().unwrap().to_string();
+
+    // Limits are for the owner, and only for instances the panel made.
+    let limits = format!("/panel/instances/{id}/limits");
+    let r = p.http.post(format!("{}{limits}", p.url)).bearer_auth(&token).header("x-velesdb-admin", "1");
+    assert_eq!(r.json(&json!({ "cpus": 1 })).send().await.unwrap().status(), 403);
+    assert_eq!(p.send("POST", &limits, As::Admin, Some(json!({ "cpus": 1 }))).await.0, 400);
 
     let r = a.http.get(&url).send().await.unwrap();
     assert_eq!(r.status(), 303);
