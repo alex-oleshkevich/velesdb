@@ -1494,7 +1494,7 @@ const newInstance = (l) => [
 ];
 const limitsOf = ({ memory_mb, cpus, disk_mb }) => Object.fromEntries(Object.entries({ memory_mb, cpus, disk_mb }).map(([k, v]) => [k, v ? Number(v) : null]));
 // `now` has what the panel set: `compose.yaml` rules the rest, and 0 is no limit.
-const limitFields = (now) => [['memory_mb', 'Memory limit, MB'], ['cpus', 'CPU limit'], ['disk_mb', 'Disk limit, MB']].map(([name, label]) => ({ name, label, type: 'number', ph: now && now[name] == null && name !== 'disk_mb' ? 'as in compose.yaml' : 'none', value: now?.[name] || '', ...(name === 'cpus' && { step: '0.1' }) }));
+const limitFields = (now) => [['memory_mb', 'Memory limit, MB'], ['cpus', 'CPU limit'], ['disk_mb', 'Disk limit, MB']].map(([name, label]) => ({ name, label, type: 'number', ph: now && now[name] == null && name !== 'disk_mb' ? 'as in compose.yaml' : 'none', value: now?.[name] || '', ...(name === 'cpus' && { step: 'any' }) }));
 const limit = (label, n, say) => (n == null ? [] : [[label, n ? say(n) : 'none']]);
 const makeInstance = ({ memory_mb, cpus, disk_mb, origins, file_limit_mb, sign_up, analytics, ...v }) =>
     post('/panel/instances', {

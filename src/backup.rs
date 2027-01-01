@@ -395,8 +395,7 @@ pub async fn restore(
     let raw: Vec<u8> =
         (0..m.secret.len() / 2).filter_map(|k| u8::from_str_radix(m.secret.get(k * 2..k * 2 + 2)?, 16).ok()).collect();
     ensure!(raw.len() == 32, "the backup holds a damaged secret");
-    crate::panel::compose_folders(data, &m.compose)?;
-    crate::panel::compose_folders(data, &m.limits)?;
+    crate::panel::compose_folders(data, [&m.compose, &m.limits])?;
     let db = Db::open(database, &raw).await?;
     load(&db, store, name, key, &m).await?;
     let files = crate::services::Disk(data.join("files"));
