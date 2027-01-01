@@ -1502,24 +1502,26 @@ const newInstance = (l) => [
     { name: 'address', label: 'Address', ph: l.address },
     { name: 'database', label: 'Database', type: 'select', options: [['sqlite', 'SQLite'], ['postgres', 'New Postgres'], ...(l.postgres ? [['shared', `New database on ${l.postgres}`]] : []), ['existing', 'Existing Postgres']] },
     { name: 'database_url', label: 'Postgres address', ph: 'postgres://user:password@host/name', when: 'database=existing' },
-    { name: 'memory_mb', label: 'Memory limit, MB', type: 'number', ph: 'none' },
-    { name: 'cpus', label: 'CPU limit', type: 'number', step: '0.1', ph: 'none' },
+    ...limitFields(),
     { name: 'image', label: 'Image', ph: l.image },
     { name: 'origins', label: 'Allowed origins', ph: 'https://app.example.com' },
     { name: 'file_limit_mb', label: 'File limit, MB', type: 'number', value: 50 },
     { name: 'sign_up', label: 'Sign-up', type: 'bool', value: true },
     { name: 'analytics', label: 'Analytics', type: 'bool', value: false },
 ];
-const makeInstance = ({ memory_mb, cpus, origins, file_limit_mb, sign_up, analytics, ...v }) =>
+const limitsOf = ({ memory_mb, cpus, disk_mb }) => Object.fromEntries(Object.entries({ memory_mb, cpus, disk_mb }).map(([k, v]) => [k, v ? Number(v) : null]));
+// `now` has what the panel set: `compose.yaml` rules the rest, and 0 is no limit.
+const limitFields = (now) => [['memory_mb', 'Memory limit, MB'], ['cpus', 'CPU limit'], ['disk_mb', 'Disk limit, MB']].map(([name, label]) => ({ name, label, type: 'number', ph: now && now[name] == null && name !== 'disk_mb' ? 'as in compose.yaml' : 'none', value: now?.[name] || '', ...(name === 'cpus' && { step: 'any' }) }));
+const limit = (label, n, say) => (n == null ? [] : [[label, n ? say(n) : 'none']]);
+const makeInstance = ({ memory_mb, cpus, disk_mb, origins, file_limit_mb, sign_up, analytics, ...v }) =>
     post('/panel/instances', {
         ...v,
-        memory_mb: memory_mb ? Number(memory_mb) : null,
-        cpus: cpus ? Number(cpus) : null,
+        ...limitsOf({ memory_mb, cpus, disk_mb }),
         settings: { origins: list(origins), file_limit_mb: Number(file_limit_mb), sign_up, analytics },
     });
 /** The proxy of Uncloud drops requests while a service comes or goes. */
 const instances = () => get('/panel/instances').catch((e) => (e.status ? Promise.reject(e) : new Promise((ok) => setTimeout(ok, 1500)).then(() => get('/panel/instances'))));
-const DOING = { start: 'Starting', restart: 'Restarting', stop: 'Stopping', remove: 'Removing' };
+const DOING = { start: 'Starting', restart: 'Restarting', stop: 'Stopping', remove: 'Removing', limits: 'Applying' };
 const lack = (text) => html`<div class="note">${icon('circle-alert')}<span>${text}</span></div>`;
 screens.instances = async ([id]) => {
     const l = await instances();
@@ -1529,6 +1531,11 @@ screens.instances = async ([id]) => {
     const state = (r) => (r.busy ? st(DOING[r.busy], 'light') : r.state ? st('Running', 'blue') : r.error ? st(r.wanted ? 'No answer' : 'Failed', 'bad') : r.wanted ? st('No answer', 'bad') : st('Stopped'));
     const back = (r) => r.state && (r.state.backup ? when(r.state.backup.at) : html`<span class="attn">None</span>`);
     const run = (act) => async () => (await post(`/panel/instances/${id}/${act}`), draw());
+    // The disk limit holds nothing back: the panel only says that it is passed.
+    const taken = (r) => {
+        const most = r.limits?.disk_mb;
+        return most ? html`<span class="${r.state.size > most * 1e6 ? 'bad' : ''}">${size(r.state.size)} of ${size(most * 1e6)}</span>` : size(r.state.size);
+    };
     return {
         title: 'Instances', at: 'instances', detail: !!it, back: it && 'instances', w: 360,
         acts: [can('owner') && btn('Postgres server', { i: 'database', do: 'postgres' }), can('owner') && btn('Add a server', { i: 'link', do: 'join' }), can('owner') && btn('New instance', { i: 'plus', k: 'p', do: 'new' })],
@@ -1555,6 +1562,12 @@ screens.instances = async ([id]) => {
             start: run('start'),
             stop: () => sure(`Stop ${it.name}`, 'Stop', () => post(`/panel/instances/${id}/stop`)).then((ok) => ok && draw()),
             restart: run('restart'),
+            limits: () => {
+                // Only what was changed goes out: another owner may have set the rest meanwhile.
+                const changed = (v) => Object.fromEntries(Object.entries(v).filter(([k, x]) => x !== String(it.limits[k] || '')).map(([k, x]) => [k, Number(x || 0)]));
+                const note = it.wanted ? [lack('A change of memory or CPU restarts it')] : [];
+                return ask(`Limits of ${it.name}`, [...note, ...limitFields(it.limits)], 'Apply', (v) => post(`/panel/instances/${id}/limits`, changed(v))).then((ok) => ok && draw());
+            },
             drop: () => sure(`Remove ${it.name}`, 'Remove', () => api('DELETE', `/panel/instances/${id}`)).then(async (r) => {
                     if (!r) return;
                     if (r.folder) await new Promise((ok) => show('Data kept', kv([...(r.database ? [['Database', mono(r.database)]] : []), ['Volumes', mono(r.volumes.join('\n'))], ['Folder', mono(r.folder)]])).addEventListener('close', ok));
@@ -1567,10 +1580,10 @@ screens.instances = async ([id]) => {
                 { h: 'State', m: 'e', v: state },
                 { h: 'Host', v: (r) => r.host && HOSTS(r.host) },
                 { h: 'Database', v: (r) => r.database },
-                { h: 'Address', m: 's', v: (r) => mono(r.url.replace(/^https?:\/\//, '')), small: (r) => html`${r.state?.size != null && `${size(r.state.size)}, `}${mono(r.url.replace(/^https?:\/\//, ''))}` },
+                { h: 'Address', m: 's', v: (r) => mono(r.url.replace(/^https?:\/\//, '')), small: (r) => html`${r.state?.size != null && html`${taken(r)}, `}${mono(r.url.replace(/^https?:\/\//, ''))}` },
                 { h: 'Requests', r: true, v: (r) => r.state && num(r.state.requests) },
                 { h: 'Failed', r: true, v: (r) => r.state && html`<span class="${r.state.errors ? 'bad' : ''}">${num(r.state.errors)}</span>` },
-                { h: 'Size', r: true, v: (r) => r.state?.size != null && size(r.state.size) },
+                { h: 'Size', r: true, v: (r) => r.state?.size != null && taken(r) },
                 { h: 'Backup', v: back },
                 { h: 'Version', v: (r) => r.state && html`<span class="${r.state.version === l.version ? '' : 'attn'}">${r.state.version}</span>` },
                 { h: '', r: true, v: (r) => r.state && btn('Open', { i: 'external-link', do: 'open', v: r.id }) },
@@ -1578,12 +1591,15 @@ screens.instances = async ([id]) => {
             l.data,
             { href: (r) => `#instances/${r.id}`, id: (r) => r.id, at: id, none: none('No instances yet', can('owner') && btn('New instance', { i: 'plus', do: 'new' })) },
         ),
-        side: it && html`${sec(it.name, ib('x', 'Close', { href: '#instances' }))}<div class="row wrap" style="padding:10px 14px">${it.state && btn('Open', { i: 'external-link', k: 'p', do: 'open', v: it.id })}${it.host && !it.busy && can('developer') && (it.wanted ? html`${btn('Restart', { i: 'rotate-cw', do: 'restart' })}${btn('Stop', { i: 'square', do: 'stop' })}` : btn('Start', { i: 'play', do: 'start' }))}</div>${kv([
+        side: it && html`${sec(it.name, ib('x', 'Close', { href: '#instances' }))}<div class="row wrap" style="padding:10px 14px">${it.state && btn('Open', { i: 'external-link', k: 'p', do: 'open', v: it.id })}${it.host && !it.busy && can('developer') && (it.wanted ? html`${btn('Restart', { i: 'rotate-cw', do: 'restart' })}${btn('Stop', { i: 'square', do: 'stop' })}` : btn('Start', { i: 'play', do: 'start' }))}${it.limits && !it.busy && can('owner') && btn('Limits', { do: 'limits' })}</div>${kv([
             ['State', state(it)],
             ['Address', it.url],
             ...(it.host ? [['Host', HOSTS(it.host)], ['Database', it.database]] : []),
             ...(it.port ? [['Port', it.port]] : []),
-            ...(it.state ? [['Project', it.state.name], ['Version', it.state.version], ['Requests, 24 h', num(it.state.requests)], ['Failed, 24 h', num(it.state.errors)], ['Failed jobs', num(it.state.failed_jobs)], ['Users', num(it.state.people)], ...(it.state.size != null ? [['Size', size(it.state.size)]] : []), ['Backup', back(it)]] : []),
+            ...limit('Memory limit', it.limits?.memory_mb, (n) => `${num(n)} MB`),
+            ...limit('CPU limit', it.limits?.cpus, num),
+            ...limit('Disk limit', it.limits?.disk_mb, (n) => size(n * 1e6)),
+            ...(it.state ? [['Project', it.state.name], ['Version', it.state.version], ['Requests, 24 h', num(it.state.requests)], ['Failed, 24 h', num(it.state.errors)], ['Failed jobs', num(it.state.failed_jobs)], ['Users', num(it.state.people)], ...(it.state.size != null ? [['Size', taken(it)]] : []), ['Backup', back(it)]] : []),
             ['Added', when(it.created_at)],
         ])}${it.error && html`${sec('Error')}<div class="pre bad">${it.error}</div>`}${can('owner') && !it.busy && html`<div class="end">${btn('Remove', { k: 'd', do: 'drop' })}</div>`}`,
     };

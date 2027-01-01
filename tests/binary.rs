@@ -263,8 +263,11 @@ base=$(sed -n 's/^  \(velesdb-[a-z0-9-]*\):$/\1/p' compose.yaml | head -1)
 at="$FAKE/$base"
 off() { [ ! -f "$at/pid" ] || kill -9 "$(cat "$at/pid")"; rm -f "$at/pid"; }
 case " $* " in
+  *" config "*)
+    if grep -qs 'cpus: 63$' limits.yaml; then echo "invalid compose project" >&2; exit 1; fi ;;
   *" up "* | *" deploy "*)
     if grep -q 'image: "broken"' compose.yaml; then echo "no such image" >&2; exit 1; fi
+    if grep -qs 'cpus: 64$' limits.yaml; then echo "range of CPUs is from 0.01 to 20.00" >&2; exit 1; fi
     off; mkdir -p "$at"
     port=$(sed -n 's/.*127.0.0.1:\([0-9]*\):8090.*/\1/p' compose.yaml)
     VELESDB_URL=$(value VELESDB_URL) VELESDB_PANEL_CODE=$(value VELESDB_PANEL_CODE) VELESDB_SETTINGS=$(value VELESDB_SETTINGS) \
@@ -385,6 +388,52 @@ async fn a_panel_makes_and_runs_instances() {
     wait(&format!("{at}/health"), false).await;
     assert_eq!(call("POST", &format!("/panel/instances/{id}/start"), json!({})).await.0, 204);
     assert_eq!(idle(id).await["state"]["name"], "My $hop", "the data is still there");
+
+    // The limits go into a file of their own: what a person wrote into compose.yaml stays as it is.
+    let folder = p.path("panel/instances/shop");
+    let own = std::fs::read_to_string(folder.join("compose.yaml")).unwrap() + "x-mine: 1\n";
+    std::fs::write(folder.join("compose.yaml"), &own).unwrap();
+    let set = format!("/panel/instances/{id}/limits");
+    let calls = || std::fs::read_to_string(p.path("fake/calls")).unwrap();
+    let file = || std::fs::read_to_string(folder.join("limits.yaml")).unwrap();
+    assert_eq!(call("POST", &set, json!({ "memory_mb": 1 })).await.0, 422);
+    let (status, said) = call("POST", &set, json!({ "memory_mb": 256, "cpus": 0.5 })).await;
+    assert_eq!(status, 204, "{said}");
+    let it = idle(id).await;
+    assert_eq!((&it["limits"]["memory_mb"], &it["state"]["name"]), (&json!(256), &json!("My $hop")), "{it}");
+    assert!(file().contains("mem_limit: 256m") && file().contains("cpus: 0.5"), "{}", file());
+    assert_eq!(std::fs::metadata(folder.join("limits.yaml")).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(calls().ends_with("-f compose.yaml -f limits.yaml up -d --force-recreate\n"), "{}", calls());
+
+    // The disk limit is only shown: nothing is made again.
+    let made_again = calls().matches(" up ").count();
+    assert_eq!(call("POST", &set, json!({ "disk_mb": 100 })).await.0, 204);
+    let all = json!({ "memory_mb": 256, "cpus": 0.5, "disk_mb": 100 });
+    assert_eq!((idle(id).await["limits"].clone(), calls().matches(" up ").count()), (all.clone(), made_again));
+
+    // Limits that the host does not take are not kept.
+    assert_eq!(call("POST", &set, json!({ "cpus": 64 })).await.0, 204);
+    let it = idle(id).await;
+    assert_eq!((&it["limits"], &it["state"]["name"]), (&all, &json!("My $hop")), "{it}");
+    assert!(it["error"].as_str().unwrap().contains("range of CPUs"), "{it}");
+    assert!(file().contains("cpus: 0.5"), "{}", file());
+
+    // What Compose refuses is not kept, and costs no restart.
+    let made_again = calls().matches(" up ").count();
+    assert_eq!(call("POST", &set, json!({ "cpus": 63 })).await.0, 204);
+    let it = idle(id).await;
+    assert_eq!((&it["limits"], it["error"].as_str()), (&all, Some("docker: invalid compose project")), "{it}");
+    assert_eq!(calls().matches(" up ").count(), made_again);
+
+    assert_eq!(call("POST", &format!("/panel/instances/{id}/stop"), json!({})).await.0, 204);
+    idle(id).await;
+    assert!(calls().ends_with("-f compose.yaml stop\n"), "stop does not load the limits: {}", calls());
+    assert_eq!(call("POST", &set, json!({ "memory_mb": 0 })).await.0, 204);
+    let it = idle(id).await;
+    assert_eq!((&it["wanted"], &it["limits"]["memory_mb"]), (&json!(false), &json!(0)), "stopped stays stopped");
+    assert_eq!(call("POST", &format!("/panel/instances/{id}/start"), json!({})).await.0, 204);
+    idle(id).await;
+    assert_eq!(std::fs::read_to_string(folder.join("compose.yaml")).unwrap(), own);
     let (status, left) = call("DELETE", &format!("/panel/instances/{id}"), json!({})).await;
     assert_eq!(status, 200);
     assert_eq!(idle(id).await, Value::Null);

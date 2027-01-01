@@ -22,12 +22,15 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path as File, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use yaml_rust2::YamlLoader;
 
 type Out = Result<Json<Value>>;
 const FIRST_PORT: i64 = 18_100;
 const TOKEN_MS: i64 = 60_000;
 
 const FILE: &str = "compose.yaml";
+/// The panel's own file over `compose.yaml`, which it never changes once made.
+const LIMITS: &str = "limits.yaml";
 /// Where in its data folder a panel keeps a folder for each instance.
 const FOLDER: &str = "instances";
 const POSTGRES: &str = "pgvector/pgvector:0.8.3-pg18";
@@ -95,23 +98,33 @@ impl Host {
     }
 
     async fn up(&self, dir: &File, base: &str, again: bool) -> anyhow::Result<()> {
-        let args: &[&str] = match self {
-            Host::Docker if again => &["up", "-d", "--force-recreate"],
-            Host::Docker => &["up", "-d"],
-            // Without it a stopped service counts as deployed.
-            Host::Uncloud(_) => &["deploy", "-y", "--no-build", "--recreate", "-f", FILE],
-        };
-        self.run(dir, base, args).await.map(drop)
+        self.run(dir, base, &self.up_args(dir.join(LIMITS).exists(), again)).await.map(drop)
+    }
+
+    /// Only what makes containers loads the limits: stop, logs and remove work whatever they hold.
+    fn up_args(&self, limits: bool, again: bool) -> Vec<&'static str> {
+        let file: &[&str] = if limits { &["-f", LIMITS] } else { &[] };
+        match self {
+            Host::Docker if again => [file, &["up", "-d", "--force-recreate"]].concat(),
+            Host::Docker => [file, &["up", "-d"]].concat(),
+            // Without `--recreate` a stopped service counts as deployed.
+            Host::Uncloud(_) => [&["deploy", "-y", "--no-build", "--recreate", "-f", FILE], file].concat(),
+        }
+    }
+
+    /// Whether the files of the instance make sense together. `uc` can only say it by deploying them.
+    async fn check(&self, dir: &File, base: &str) -> anyhow::Result<()> {
+        if *self == Host::Docker {
+            self.run(dir, base, &["-f", LIMITS, "config", "-q"]).await?;
+        }
+        Ok(())
     }
 
     async fn stop(&self, dir: &File, base: &str, services: &[String]) -> anyhow::Result<()> {
         if *self == Host::Docker {
             return self.run(dir, base, &["stop"]).await.map(drop);
         }
-        for s in services {
-            self.run(dir, base, &["stop", s]).await?;
-        }
-        Ok(())
+        self.each(dir, base, "stop", services).await
     }
 
     /// Volumes stay on both kinds of hosts.
@@ -119,10 +132,15 @@ impl Host {
         if *self == Host::Docker {
             return self.run(dir, base, &["down"]).await.map(drop);
         }
+        self.each(dir, base, "rm", services).await
+    }
+
+    /// `uc` takes one service at a time. A person may have taken one out, or a deploy that failed half way left only
+    /// some of them.
+    async fn each(&self, dir: &File, base: &str, what: &str, services: &[String]) -> anyhow::Result<()> {
         for s in services {
-            match self.run(dir, base, &["rm", s]).await {
-                // A deploy that failed half way left only some of them.
-                Err(e) if e.to_string().contains("not found") => {}
+            match self.run(dir, base, &[what, s]).await {
+                Err(e) if gone(&e.to_string()) => {}
                 r => drop(r?),
             }
         }
@@ -136,6 +154,11 @@ impl Host {
         };
         self.run(dir, base, args).await.map_or_else(|e| e.to_string(), |t| tail(&t))
     }
+}
+
+/// A service that is not there, not a cluster that `uc` does not know: that error says "not found" too.
+fn gone(error: &str) -> bool {
+    error.contains("not found") && !error.contains("connect to cluster")
 }
 
 /// `uc` colours its output even without a terminal, and `NO_COLOR` does not stop it.
@@ -474,6 +497,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/panel/postgres", post(set_server))
         .route("/panel/instances/{id}", delete(remove))
         .route("/panel/instances/{id}/open", post(open))
+        .route("/panel/instances/{id}/limits", post(set_limits))
         .route("/panel/instances/{id}/{act}", post(act))
 }
 
@@ -592,6 +616,8 @@ async fn list(State(app): St, c: Caller) -> Out {
                 Some(Work::Failed(why)) => (None, Some(why.clone())),
                 None => (None, None),
             };
+            let limits =
+                i.host.as_ref().map(|_| read_limits(&p.folder.join(&i.name)).ok().flatten().unwrap_or_default());
             let seen = if i.wanted && busy.is_none() { Some(send(&app, &i, i.ask("state", "")).await) } else { None };
             let (state, silent) = match seen {
                 Some(Ok(v)) => (v, None),
@@ -602,6 +628,7 @@ async fn list(State(app): St, c: Caller) -> Out {
                 "id": i.id, "name": i.name, "url": i.url, "port": i.port, "host": i.host.as_ref().map(Host::to_string),
                 "wanted": i.wanted, "database": i.database, "created_at": iso(i.created_at), "state": state,
                 "busy": busy, "error": if trusted { failed.or(silent) } else { silent },
+                "limits": limits,
             })
         }
     });
@@ -633,7 +660,129 @@ struct New {
     image: String,
     memory_mb: Option<u64>,
     cpus: Option<f64>,
+    disk_mb: Option<u64>,
     settings: Row,
+}
+
+/// What an instance may use. Containers are held to the memory and the CPU, the disk limit is only shown.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct Limits {
+    memory_mb: Option<u64>,
+    cpus: Option<f64>,
+    disk_mb: Option<u64>,
+}
+
+/// How the lines of `limits.yaml` begin: only the panel writes that file.
+const MEMORY: &str = "    mem_limit: ";
+const CPUS: &str = "    cpus: ";
+const DISK: &str = "x-velesdb-disk-mb: ";
+
+impl Limits {
+    /// `lift` lets `0` through, which takes a limit away, also one that `compose.yaml` sets.
+    fn check(&self, lift: bool) -> Result<()> {
+        if self.memory_mb.is_some_and(|m| !(lift && m == 0 || (64..=1_048_576).contains(&m))) {
+            return Err(Error::field("memory_mb", "is from 64 to 1048576"));
+        }
+        if self.cpus.is_some_and(|c| !(lift && c == 0.0 || (0.1..=256.0).contains(&c))) {
+            return Err(Error::field("cpus", "is from 0.1 to 256"));
+        }
+        if self.disk_mb.is_some_and(|m| !(lift && m == 0 || (64..=1_073_741_824).contains(&m))) {
+            return Err(Error::field("disk_mb", "is from 64 to 1073741824"));
+        }
+        Ok(())
+    }
+
+    /// What is not named stays.
+    fn over(self, old: Limits) -> Limits {
+        Limits {
+            memory_mb: self.memory_mb.or(old.memory_mb),
+            cpus: self.cpus.or(old.cpus),
+            disk_mb: self.disk_mb.or(old.disk_mb),
+        }
+    }
+
+    /// The compose file that goes over `compose.yaml`, for services and whether each has `deploy.resources.limits`.
+    /// Only there the limits are written a second time: Compose wants the two forms to agree, and once that block
+    /// exists it refuses every short limit that the block does not repeat.
+    fn file(&self, services: &[(String, bool)]) -> String {
+        let (mut each, mut deploy) = (String::new(), String::new());
+        if let Some(m) = self.memory_mb {
+            each += &format!("{MEMORY}{m}m\n");
+            deploy += &format!("          memory: {m}m\n");
+        }
+        if let Some(c) = self.cpus {
+            each += &format!("{CPUS}{c}\n");
+            deploy += &format!("          cpus: \"{c}\"\n");
+        }
+        if !deploy.is_empty() {
+            deploy = format!("    deploy:\n      resources:\n        limits:\n{deploy}");
+        }
+        let mut t = String::from("# The panel writes this file over compose.yaml.\n");
+        if !each.is_empty() {
+            t += "services:\n";
+            for (s, long) in services {
+                t += &format!("  {s}:\n{each}{}", if *long { &deploy } else { "" });
+            }
+        }
+        if let Some(d) = self.disk_mb {
+            t += &format!("{DISK}{d}\n");
+        }
+        t
+    }
+
+    fn read(text: &str) -> Limits {
+        let after = |key: &str| text.lines().find_map(|l| l.strip_prefix(key));
+        Limits {
+            memory_mb: after(MEMORY).and_then(|v| v.strip_suffix('m')?.parse().ok()),
+            cpus: after(CPUS).and_then(|v| v.parse().ok()),
+            disk_mb: after(DISK).and_then(|v| v.parse().ok()),
+        }
+    }
+}
+
+/// The services of the instance that `compose.yaml` still has: a person may have taken the database out.
+fn present(dir: &File, i: &Instance) -> anyhow::Result<Vec<(String, bool)>> {
+    let path = dir.join(FILE);
+    let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    let file = YamlLoader::load_from_str(text.trim_start_matches('\u{feff}'))
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let services = file.first().map(|f| &f["services"]);
+    let all: Vec<(String, bool)> = i
+        .services()
+        .into_iter()
+        .filter_map(|s| {
+            let found = services.map(|l| &l[s.as_str()]).filter(|f| !f.is_badvalue())?;
+            let long = !found["deploy"]["resources"]["limits"].is_badvalue();
+            Some((s, long))
+        })
+        .collect();
+    ensure!(all.first().is_some_and(|s| s.0 == i.base()), "compose.yaml has no service {}", i.base());
+    Ok(all)
+}
+
+/// Writes the limits over the services there are now.
+fn write_limits(dir: &File, i: &Instance, limits: Limits) -> anyhow::Result<()> {
+    let path = dir.join(LIMITS);
+    let text = limits.file(&present(dir, i)?);
+    replace(&path, &text).with_context(|| format!("cannot write {}", path.display()))
+}
+
+fn read_limits(dir: &File) -> std::io::Result<Option<Limits>> {
+    match std::fs::read_to_string(dir.join(LIMITS)) {
+        Ok(t) => Ok(Some(Limits::read(&t))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Never half a file: a restart may come at any moment. The new one has mode 0600.
+fn replace(path: &File, text: &str) -> std::io::Result<()> {
+    let mut new = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(path))?;
+    new.write_all(text.as_bytes())?;
+    new.as_file().sync_all()?;
+    new.persist(path)?;
+    Ok(())
 }
 
 async fn add(State(app): St, c: Caller, Body2(n): Body2<New>) -> Out {
@@ -650,47 +799,56 @@ fn good_name(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-/// The compose files of the instances the panel made, by name. They hold passwords and keys: only a sealed copy takes them.
-pub async fn composes(app: &App, tx: &mut crate::db::Tx) -> anyhow::Result<BTreeMap<String, String>> {
-    let mut files = BTreeMap::new();
+/// The compose files of the instances the panel made and the limits over them, by name. The first hold passwords and
+/// keys: only a sealed copy takes them.
+pub async fn composes(app: &App, tx: &mut crate::db::Tx) -> anyhow::Result<[BTreeMap<String, String>; 2]> {
+    let mut files = [BTreeMap::new(), BTreeMap::new()];
     let Some(p) = &app.panel else { return Ok(files) };
     for r in tx.query("select name from _instances where host is not null", &[]).await? {
-        let path = p.folder.join(r[0].text()).join(FILE);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                files.insert(r[0].text(), text);
+        for (file, into) in [FILE, LIMITS].into_iter().zip(&mut files) {
+            let path = p.folder.join(r[0].text()).join(file);
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    into.insert(r[0].text(), text);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if file == FILE {
+                        tracing::warn!("the copy has no {}, it is gone", path.display());
+                    }
+                }
+                Err(e) => return Err(anyhow::Error::from(e).context(format!("cannot read {}", path.display()))),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                tracing::warn!("the copy has no {}, it is gone", path.display());
-            }
-            Err(e) => return Err(anyhow::Error::from(e).context(format!("cannot read {}", path.display()))),
         }
     }
     Ok(files)
 }
 
 /// Comes before the database is filled: a restore that cannot write stops while it can still be run again.
-pub fn compose_folders(data: &File, files: &BTreeMap<String, String>) -> anyhow::Result<()> {
-    for name in files.keys() {
-        ensure!(good_name(name), "the backup names an instance {name:?}");
-        let dir = data.join(FOLDER).join(name);
-        crate::app::private_dir(&dir).with_context(|| format!("cannot make {}", dir.display()))?;
-        if !dir.join(FILE).try_exists()? {
-            tempfile::tempfile_in(&dir).with_context(|| format!("cannot write into {}", dir.display()))?;
+pub fn compose_folders(data: &File, [composes, limits]: [&BTreeMap<String, String>; 2]) -> anyhow::Result<()> {
+    for (file, files) in [(FILE, composes), (LIMITS, limits)] {
+        for name in files.keys() {
+            ensure!(good_name(name), "the backup names an instance {name:?}");
+            let dir = data.join(FOLDER).join(name);
+            crate::app::private_dir(&dir).with_context(|| format!("cannot make {}", dir.display()))?;
+            if !dir.join(file).try_exists()? {
+                tempfile::tempfile_in(&dir).with_context(|| format!("cannot write into {}", dir.display()))?;
+            }
         }
     }
     Ok(())
 }
 
 /// A file that is there stays: it is newer than the copy.
-pub async fn put_composes(data: &File, files: &BTreeMap<String, String>) -> anyhow::Result<()> {
+pub async fn put_composes(data: &File, [composes, limits]: [&BTreeMap<String, String>; 2]) -> anyhow::Result<()> {
     let folder = Disk(data.join(FOLDER));
-    for (name, text) in files {
-        let path = folder.0.join(name).join(FILE);
-        if path.try_exists()? {
-            eprintln!("{} is there, the copy does not replace it", path.display());
-        } else {
-            folder.put(&format!("{name}/{FILE}"), text.clone().into_bytes()).await?;
+    for (file, files) in [(FILE, composes), (LIMITS, limits)] {
+        for (name, text) in files {
+            let path = folder.0.join(name).join(file);
+            if path.try_exists()? {
+                eprintln!("{} is there, the copy does not replace it", path.display());
+            } else {
+                folder.put(&format!("{name}/{file}"), text.clone().into_bytes()).await?;
+            }
         }
     }
     Ok(())
@@ -740,7 +898,7 @@ async fn register(app: &Arc<App>, who: &str, n: New) -> Out {
     let host = i.host.as_ref().map(Host::to_string);
     app.audit(who, "instance.add", &i.name, json!({ "url": i.url, "host": host, "database": i.database })).await?;
     if i.host.is_some() {
-        begin(app, &i, "start")?;
+        begin(app, &i, "start", Limits::default())?;
     }
     Ok(Json(json!({ "id": i.id, "url": i.url })))
 }
@@ -799,12 +957,8 @@ async fn make(app: &App, p: &Panel, known: &[Instance], mut n: New) -> Result<(I
     if !n.machine.is_empty() && (port.is_some() || !plain(&n.machine)) {
         return Err(Error::field("machine", "is the name of a machine of the cluster"));
     }
-    if n.memory_mb.is_some_and(|m| !(64..=1_048_576).contains(&m)) {
-        return Err(Error::field("memory_mb", "is from 64 to 1048576"));
-    }
-    if n.cpus.is_some_and(|c| !(0.1..=256.0).contains(&c)) {
-        return Err(Error::field("cpus", "is from 0.1 to 256"));
-    }
+    let limits = Limits { memory_mb: n.memory_mb, cpus: n.cpus, disk_mb: n.disk_mb };
+    limits.check(false)?;
     crate::admin::changed(&Settings::default(), &n.settings)?;
     let mut settings = n.settings.clone();
     settings.entry("name").or_insert_with(|| n.name.clone().into());
@@ -854,7 +1008,14 @@ async fn make(app: &App, p: &Panel, known: &[Instance], mut n: New) -> Result<(I
         made.undo().await;
         return Err(anyhow::Error::from(e).context(format!("cannot write {}", dir.display())).into());
     }
-    made.folder = Some(dir);
+    made.folder = Some(dir.clone());
+    if limits != Limits::default()
+        && let Err(e) =
+            replace(&dir.join(LIMITS), &limits.file(&i.services().into_iter().map(|s| (s, false)).collect::<Vec<_>>()))
+    {
+        made.undo().await;
+        return Err(anyhow::Error::from(e).context(format!("cannot write {}", dir.display())).into());
+    }
     Ok((i, made))
 }
 
@@ -1137,12 +1298,6 @@ fn compose(i: &Instance, domain: &str, image: &str, settings: &str, n: &New) -> 
     if docker {
         same += "    restart: unless-stopped\n    security_opt: [\"no-new-privileges:true\"]\n    logging: { driver: local }\n";
     }
-    if let Some(m) = n.memory_mb {
-        same += &format!("    mem_limit: {m}m\n");
-    }
-    if let Some(c) = n.cpus {
-        same += &format!("    cpus: {c}\n");
-    }
     if !n.machine.is_empty() {
         same += &format!("    x-machines: [{}]\n", quoted(&n.machine));
     }
@@ -1176,7 +1331,7 @@ fn compose(i: &Instance, domain: &str, image: &str, settings: &str, n: &New) -> 
 }
 
 /// Works behind the answer: a proxy would not wait for an image to be pulled.
-fn begin(app: &Arc<App>, i: &Instance, act: &'static str) -> Result<()> {
+fn begin(app: &Arc<App>, i: &Instance, act: &'static str, new: Limits) -> Result<()> {
     {
         let mut work = panel(app)?.work.lock().expect("not poisoned");
         if matches!(work.get(&i.id), Some(Work::Busy(_))) {
@@ -1186,7 +1341,7 @@ fn begin(app: &Arc<App>, i: &Instance, act: &'static str) -> Result<()> {
     }
     let (app, i) = (app.clone(), i.clone());
     tokio::spawn(async move {
-        let done = carry_out(&app, &i, act).await;
+        let done = carry_out(&app, &i, act, new).await;
         let Some(p) = &app.panel else { return };
         let mut work = p.work.lock().expect("not poisoned");
         match done {
@@ -1200,9 +1355,12 @@ fn begin(app: &Arc<App>, i: &Instance, act: &'static str) -> Result<()> {
     Ok(())
 }
 
-async fn carry_out(app: &App, i: &Instance, act: &str) -> anyhow::Result<()> {
+async fn carry_out(app: &App, i: &Instance, act: &str, new: Limits) -> anyhow::Result<()> {
     let (Some(p), Some(host)) = (&app.panel, &i.host) else { bail!("this instance runs on its own") };
     let (dir, base, services) = (p.folder.join(&i.name), i.base(), i.services());
+    if act == "limits" {
+        return relimit(app, i, host, &dir, new).await;
+    }
     // The row says it before the work: a panel that dies in the middle must not call it running.
     let wanted = i64::from(act == "start" || act == "restart");
     app.db.admin("update _instances set wanted = $1 where id = $2", &[wanted.into(), i.id.clone().into()]).await?;
@@ -1214,20 +1372,53 @@ async fn carry_out(app: &App, i: &Instance, act: &str) -> anyhow::Result<()> {
             app.db.admin("delete from _instances where id = $1", &[i.id.clone().into()]).await?;
             Ok(())
         }
-        _ => {
-            host.up(&dir, &base, act == "restart").await?;
-            let mut last = None;
-            for _ in 0..60 {
-                match send(app, i, i.ask("state", "")).await {
-                    Ok(_) => return Ok(()),
-                    Err(e) => last = Some(e),
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            let log = host.logs(&dir, &base).await;
-            bail!("{}\n{log}", last.map(|e| format!("{e:#}")).unwrap_or_default())
+        _ => start_up(app, i, host, &dir, act == "restart").await,
+    }
+}
+
+/// Starts the instance and waits until it answers.
+async fn start_up(app: &App, i: &Instance, host: &Host, dir: &File, again: bool) -> anyhow::Result<()> {
+    // `compose.yaml` may have lost or got back a service since the limits were written.
+    if let Some(limits) = read_limits(dir)? {
+        write_limits(dir, i, limits)?;
+    }
+    host.up(dir, &i.base(), again).await?;
+    let mut last = None;
+    for _ in 0..60 {
+        match send(app, i, i.ask("state", "")).await {
+            Ok(_) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let log = host.logs(dir, &i.base()).await;
+    bail!("{}\n{log}", last.map(|e| format!("{e:#}")).unwrap_or_default())
+}
+
+/// Writes the panel's limits over `compose.yaml`, and takes them back when the instance does not take them: what the
+/// panel shows is what is in force.
+async fn relimit(app: &App, i: &Instance, host: &Host, dir: &File, new: Limits) -> anyhow::Result<()> {
+    let old = read_limits(dir)?;
+    let now = new.over(old.unwrap_or_default());
+    // Containers take new limits when they are made again, and naming one again repairs a change that was cut short.
+    let again = i.wanted && (new.memory_mb.is_some() || new.cpus.is_some());
+    write_limits(dir, i, now)?;
+    let mut done = host.check(dir, &i.base()).await;
+    // A file that Compose refuses has touched no container.
+    let started = again && done.is_ok();
+    if started {
+        done = start_up(app, i, host, dir, true).await;
+    }
+    if done.is_err() {
+        match old {
+            Some(old) => write_limits(dir, i, old)?,
+            None => std::fs::remove_file(dir.join(LIMITS))?,
+        }
+        if started && let Err(e) = host.up(dir, &i.base(), true).await {
+            tracing::warn!("instance {} does not start with its old limits: {e:#}", i.name);
         }
     }
+    done
 }
 
 fn kept(i: &Instance) -> String {
@@ -1253,8 +1444,29 @@ async fn act(State(app): St, c: Caller, Path((id, act)): Path<(String, String)>)
         return Err(Error::bad("this instance runs on its own"));
     }
     let act = ["start", "stop", "restart"].into_iter().find(|a| *a == act).ok_or_else(Error::not_found)?;
-    begin(&app, &i, act)?;
+    begin(&app, &i, act, Limits::default())?;
     app.audit(&who.user, &format!("instance.{act}"), &i.name, json!({})).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_limits(
+    State(app): St,
+    c: Caller,
+    Path(id): Path<String>,
+    Body2(new): Body2<Limits>,
+) -> Result<StatusCode> {
+    let who = crate::admin::careful(&c, "owner")?;
+    panel(&app)?;
+    new.check(true)?;
+    let i = find(&app, &id).await?;
+    if i.host.is_none() {
+        return Err(Error::bad("this instance runs on its own"));
+    }
+    if new == Limits::default() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    begin(&app, &i, "limits", new)?;
+    app.audit(&who.user, "instance.limits", &i.name, json!(new)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1265,7 +1477,7 @@ async fn remove(State(app): St, c: Caller, Path(id): Path<String>) -> Out {
     let i = find(&app, &id).await?;
     let mut left = json!({ "folder": null, "volumes": [], "database": null });
     if i.host.is_some() {
-        begin(&app, &i, "remove")?;
+        begin(&app, &i, "remove", Limits::default())?;
         left = json!({ "folder": panel(&app)?.folder.join(kept(&i)), "volumes": i.volumes(), "database": i.shared() });
     } else {
         app.db.admin("delete from _instances where id = $1", &[id.into()]).await?;
@@ -1384,13 +1596,11 @@ mod tests {
 
     #[test]
     fn a_compose_file_fits_its_host() {
-        let n = New { memory_mb: Some(512), cpus: Some(0.5), machine: "one".into(), ..New::default() };
+        let n = New { machine: "one".into(), ..New::default() };
         let cloud = compose(&instance(None, "Postgres"), "shop.example.com", "velesdb:1", "{}", &n);
         for part in [
             "x-ports: [\"shop.example.com:8090/https\"]",
             "x-machines: [\"one\"]",
-            "mem_limit: 512m",
-            "cpus: 0.5",
             "  velesdb-shop-abcdef-db:\n    image: pgvector/pgvector:0.8.3-pg18",
             "@velesdb-shop-abcdef-db:5432/velesdb?sslmode=disable",
             "  db: { name: velesdb-shop-abcdef-db }",
@@ -1406,10 +1616,58 @@ mod tests {
     }
 
     #[test]
+    fn the_file_of_limits_names_every_service() {
+        let services: Vec<_> = instance(Some(18_100), "Postgres").services().into_iter().zip([false, true]).collect();
+        let first = Limits { memory_mb: Some(512), cpus: None, disk_mb: Some(1000) };
+        let text = first.file(&services);
+        assert_eq!(Limits::read(&text), first);
+        // The second form only where `compose.yaml` has it already.
+        assert_eq!((text.matches("mem_limit: 512m").count(), text.matches("memory: 512m").count()), (2, 1), "{text}");
+
+        // What is not named stays, and 0 is a value of its own.
+        let now = Limits { memory_mb: Some(0), cpus: Some(1.5), disk_mb: None }.over(first);
+        assert_eq!(now, Limits { memory_mb: Some(0), cpus: Some(1.5), disk_mb: Some(1000) });
+        assert_eq!(Limits::read(&now.file(&services)), now);
+
+        let disk = Limits { disk_mb: Some(100), ..Limits::default() }.file(&services);
+        assert!(!disk.contains("services"), "{disk}");
+        assert!(now.check(true).is_ok() && now.check(false).is_err());
+    }
+
+    #[test]
+    fn the_limits_follow_the_services_of_the_file() {
+        let (i, dir) = (instance(Some(18_100), "Postgres"), tempfile::tempdir().unwrap());
+        let (base, db) = (i.base(), format!("{}-db", i.base()));
+        let file = |text: String| std::fs::write(dir.path().join(FILE), text).unwrap();
+        let long = "    deploy:\n      resources:\n        limits:\n          pids: 1\n";
+        file(format!("\u{feff}services:\n  {base}: # main\n    image: a\n  {db}: &db\n    image: b\n{long}"));
+        assert_eq!(present(dir.path(), &i).unwrap(), [(base.clone(), false), (db.clone(), true)]);
+        // The database moved elsewhere: a limit for it would be a service without an image.
+        file(format!("services:\n  {base}: {{ image: a, environment: {{ DB: {db} }} }}\n"));
+        assert_eq!(present(dir.path(), &i).unwrap(), [(base.clone(), false)]);
+        file("services:\n  other:\n    image: a\n".into());
+        assert!(present(dir.path(), &i).is_err());
+    }
+
+    #[test]
+    fn only_what_makes_containers_loads_the_limits() {
+        let cloud = Host::Uncloud("prod".into()).up_args(true, true);
+        assert!(cloud.ends_with(&["-f", "compose.yaml", "-f", "limits.yaml"]), "{cloud:?}");
+        assert_eq!(Host::Docker.up_args(true, false), ["-f", "limits.yaml", "up", "-d"]);
+        assert!(!Host::Uncloud("prod".into()).up_args(false, false).contains(&"limits.yaml"));
+    }
+
+    #[test]
     fn a_value_cannot_leave_its_place_in_the_file() {
         let n = New { database_url: "postgres://a:p$x\"\n  evil: 1@db/x".into(), ..New::default() };
         let t = compose(&instance(Some(1), "Existing Postgres"), "", "velesdb:1", "{}", &n);
         assert!(t.contains(r#"VELESDB_DATABASE: "postgres://a:p$$x\"\n  evil: 1@db/x""#), "{t}");
+    }
+
+    #[test]
+    fn a_cluster_that_is_not_known_is_no_missing_service() {
+        assert!(gone("uc: Error: service 'shop-db' not found"));
+        assert!(!gone("uc: Error: connect to cluster: cluster context 'gone' not found in the Uncloud config"));
     }
 
     #[test]
