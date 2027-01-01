@@ -375,6 +375,28 @@ async fn a_panel_makes_and_runs_instances() {
     wait(&format!("{at}/health"), false).await;
     assert_eq!(call("POST", &format!("/panel/instances/{id}/start"), json!({})).await.0, 204);
     assert_eq!(idle(id).await["state"]["name"], "My $hop", "the data is still there");
+
+    let file = p.path("panel/instances/shop/compose.yaml");
+    let set = format!("/panel/instances/{id}/limits");
+    assert_eq!(call("POST", &set, json!({ "memory_mb": 1 })).await.0, 422);
+    let new = json!({ "memory_mb": 256, "cpus": 0.5, "disk_mb": 100 });
+    let (status, said) = call("POST", &set, new.clone()).await;
+    assert_eq!(status, 204, "{said}");
+    let it = idle(id).await;
+    assert_eq!((&it["limits"], &it["state"]["name"]), (&new, &json!("My $hop")), "made again with its data");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("mem_limit: 256m") && text.contains("cpus: 0.5"), "{text}");
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    let calls = std::fs::read_to_string(p.path("fake/calls")).unwrap();
+    assert!(calls.lines().last().unwrap().ends_with("up -d --force-recreate"), "{calls}");
+
+    assert_eq!(call("POST", &format!("/panel/instances/{id}/stop"), json!({})).await.0, 204);
+    idle(id).await;
+    assert_eq!(call("POST", &set, json!({ "memory_mb": 512 })).await.0, 204);
+    let it = idle(id).await;
+    assert_eq!((&it["wanted"], &it["limits"]["memory_mb"]), (&json!(false), &json!(512)), "stopped stays stopped");
+    assert_eq!(call("POST", &format!("/panel/instances/{id}/start"), json!({})).await.0, 204);
+    idle(id).await;
     let (status, left) = call("DELETE", &format!("/panel/instances/{id}"), json!({})).await;
     assert_eq!(status, 200);
     assert_eq!(idle(id).await, Value::Null);

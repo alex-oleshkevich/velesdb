@@ -474,6 +474,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/panel/postgres", post(set_server))
         .route("/panel/instances/{id}", delete(remove))
         .route("/panel/instances/{id}/open", post(open))
+        .route("/panel/instances/{id}/limits", post(set_limits))
         .route("/panel/instances/{id}/{act}", post(act))
 }
 
@@ -592,6 +593,7 @@ async fn list(State(app): St, c: Caller) -> Out {
                 Some(Work::Failed(why)) => (None, Some(why.clone())),
                 None => (None, None),
             };
+            let file = i.host.as_ref().and_then(|_| std::fs::read_to_string(p.folder.join(&i.name).join(FILE)).ok());
             let seen = if i.wanted && busy.is_none() { Some(send(&app, &i, i.ask("state", "")).await) } else { None };
             let (state, silent) = match seen {
                 Some(Ok(v)) => (v, None),
@@ -602,6 +604,7 @@ async fn list(State(app): St, c: Caller) -> Out {
                 "id": i.id, "name": i.name, "url": i.url, "port": i.port, "host": i.host.as_ref().map(Host::to_string),
                 "wanted": i.wanted, "database": i.database, "created_at": iso(i.created_at), "state": state,
                 "busy": busy, "error": if trusted { failed.or(silent) } else { silent },
+                "limits": file.map(|f| limits(&f)),
             })
         }
     });
@@ -633,7 +636,89 @@ struct New {
     image: String,
     memory_mb: Option<u64>,
     cpus: Option<f64>,
+    disk_mb: Option<u64>,
     settings: Row,
+}
+
+/// What an instance may use. Containers are held to the memory and the CPU, the disk limit is only shown.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct Limits {
+    memory_mb: Option<u64>,
+    cpus: Option<f64>,
+    disk_mb: Option<u64>,
+}
+
+impl Limits {
+    fn check(&self) -> Result<()> {
+        if self.memory_mb.is_some_and(|m| !(64..=1_048_576).contains(&m)) {
+            return Err(Error::field("memory_mb", "is from 64 to 1048576"));
+        }
+        if self.cpus.is_some_and(|c| !(0.1..=256.0).contains(&c)) {
+            return Err(Error::field("cpus", "is from 0.1 to 256"));
+        }
+        if self.disk_mb.is_some_and(|m| !(64..=1_073_741_824).contains(&m)) {
+            return Err(Error::field("disk_mb", "is from 64 to 1073741824"));
+        }
+        Ok(())
+    }
+}
+
+/// The panel reads and replaces only lines that begin like this: the rest of the file may be edited by hand.
+const MEMORY: &str = "    mem_limit: ";
+const CPUS: &str = "    cpus: ";
+const DISK: &str = "x-velesdb-disk-mb: ";
+
+fn limits(text: &str) -> Limits {
+    let after = |key: &str| text.lines().find_map(|l| l.strip_prefix(key));
+    Limits {
+        memory_mb: after(MEMORY).and_then(|v| v.strip_suffix('m')?.parse().ok()),
+        cpus: after(CPUS).and_then(|v| v.parse().ok()),
+        disk_mb: after(DISK).and_then(|v| v.parse().ok()),
+    }
+}
+
+/// Touches only the limits that differ from what the file says, so `mem_limit: 1g` of a hand stays until a number
+/// replaces it. `None` when no service is written the way the panel writes one.
+fn with_limits(text: &str, new: Limits) -> Option<String> {
+    let old = limits(text);
+    let (memory, cpus, disk) = (old.memory_mb != new.memory_mb, old.cpus != new.cpus, old.disk_mb != new.disk_mb);
+    let (mut out, mut services, mut found) = (String::new(), false, false);
+    for line in text.lines() {
+        if (memory && line.starts_with(MEMORY)) || (cpus && line.starts_with(CPUS)) || (disk && line.starts_with(DISK))
+        {
+            continue;
+        }
+        out += line;
+        out.push('\n');
+        if !line.is_empty() && !line.starts_with([' ', '#']) {
+            services = line.trim_end() == "services:";
+        } else if services
+            && line.trim_end().ends_with(':')
+            && line.strip_prefix("  ").is_some_and(|name| !name.starts_with([' ', '#']))
+        {
+            found = true;
+            if memory && let Some(m) = new.memory_mb {
+                out += &format!("{MEMORY}{m}m\n");
+            }
+            if cpus && let Some(c) = new.cpus {
+                out += &format!("{CPUS}{c}\n");
+            }
+        }
+    }
+    if disk && let Some(d) = new.disk_mb {
+        out += &format!("{DISK}{d}\n");
+    }
+    (found || !(memory || cpus)).then_some(out)
+}
+
+/// Never half a file: a restart may come at any moment. The new one has mode 0600.
+fn replace(path: &File, text: &str) -> std::io::Result<()> {
+    let mut new = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(path))?;
+    new.write_all(text.as_bytes())?;
+    new.as_file().sync_all()?;
+    new.persist(path)?;
+    Ok(())
 }
 
 async fn add(State(app): St, c: Caller, Body2(n): Body2<New>) -> Out {
@@ -799,12 +884,7 @@ async fn make(app: &App, p: &Panel, known: &[Instance], mut n: New) -> Result<(I
     if !n.machine.is_empty() && (port.is_some() || !plain(&n.machine)) {
         return Err(Error::field("machine", "is the name of a machine of the cluster"));
     }
-    if n.memory_mb.is_some_and(|m| !(64..=1_048_576).contains(&m)) {
-        return Err(Error::field("memory_mb", "is from 64 to 1048576"));
-    }
-    if n.cpus.is_some_and(|c| !(0.1..=256.0).contains(&c)) {
-        return Err(Error::field("cpus", "is from 0.1 to 256"));
-    }
+    Limits { memory_mb: n.memory_mb, cpus: n.cpus, disk_mb: n.disk_mb }.check()?;
     crate::admin::changed(&Settings::default(), &n.settings)?;
     let mut settings = n.settings.clone();
     settings.entry("name").or_insert_with(|| n.name.clone().into());
@@ -1138,10 +1218,10 @@ fn compose(i: &Instance, domain: &str, image: &str, settings: &str, n: &New) -> 
         same += "    restart: unless-stopped\n    security_opt: [\"no-new-privileges:true\"]\n    logging: { driver: local }\n";
     }
     if let Some(m) = n.memory_mb {
-        same += &format!("    mem_limit: {m}m\n");
+        same += &format!("{MEMORY}{m}m\n");
     }
     if let Some(c) = n.cpus {
-        same += &format!("    cpus: {c}\n");
+        same += &format!("{CPUS}{c}\n");
     }
     if !n.machine.is_empty() {
         same += &format!("    x-machines: [{}]\n", quoted(&n.machine));
@@ -1172,7 +1252,14 @@ fn compose(i: &Instance, domain: &str, image: &str, settings: &str, n: &New) -> 
     for (key, name) in ["data", "db"].into_iter().zip(i.volumes()) {
         t += &format!("  {key}: {{ name: {name} }}\n");
     }
+    if let Some(d) = n.disk_mb {
+        t += &format!("{DISK}{d}\n");
+    }
     t
+}
+
+fn still_working(i: &Instance) -> Error {
+    Error::conflict("busy", format!("{} is still working, wait until it is done", i.name))
 }
 
 /// Works behind the answer: a proxy would not wait for an image to be pulled.
@@ -1180,7 +1267,7 @@ fn begin(app: &Arc<App>, i: &Instance, act: &'static str) -> Result<()> {
     {
         let mut work = panel(app)?.work.lock().expect("not poisoned");
         if matches!(work.get(&i.id), Some(Work::Busy(_))) {
-            return Err(Error::conflict("busy", format!("{} is still working, wait until it is done", i.name)));
+            return Err(still_working(i));
         }
         work.insert(i.id.clone(), Work::Busy(act));
     }
@@ -1255,6 +1342,41 @@ async fn act(State(app): St, c: Caller, Path((id, act)): Path<(String, String)>)
     let act = ["start", "stop", "restart"].into_iter().find(|a| *a == act).ok_or_else(Error::not_found)?;
     begin(&app, &i, act)?;
     app.audit(&who.user, &format!("instance.{act}"), &i.name, json!({})).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_limits(
+    State(app): St,
+    c: Caller,
+    Path(id): Path<String>,
+    Body2(new): Body2<Limits>,
+) -> Result<StatusCode> {
+    let who = crate::admin::careful(&c, "owner")?.user.clone();
+    let p = panel(&app)?;
+    new.check()?;
+    // One writer of the file at a time.
+    let _one = app.migrating.lock().await;
+    let i = find(&app, &id).await?;
+    if i.host.is_none() {
+        return Err(Error::bad("this instance runs on its own"));
+    }
+    if matches!(p.work.lock().expect("not poisoned").get(&i.id), Some(Work::Busy(_))) {
+        return Err(still_working(&i));
+    }
+    let path = p.folder.join(&i.name).join(FILE);
+    let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    let old = limits(&text);
+    if old == new {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let text = with_limits(&text, new)
+        .ok_or_else(|| Error::bad("compose.yaml was rewritten by hand, set the limits in the file"))?;
+    replace(&path, &text).with_context(|| format!("cannot write {}", path.display()))?;
+    app.audit(&who, "instance.limits", &i.name, json!(new)).await?;
+    // Containers take new limits when they are made again.
+    if i.wanted && (old.memory_mb, old.cpus) != (new.memory_mb, new.cpus) {
+        begin(&app, &i, "restart")?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1403,6 +1525,34 @@ mod tests {
         let near = compose(&instance(Some(18_100), "SQLite"), "", "velesdb:1", "{}", &New::default());
         assert!(near.contains("ports: [\"127.0.0.1:18100:8090\"]"), "{near}");
         assert!(!near.contains("postgres") && !near.contains("x-ports"), "{near}");
+    }
+
+    #[test]
+    fn limits_change_and_the_rest_of_the_file_stays() {
+        let n = New { memory_mb: Some(512), disk_mb: Some(1000), ..New::default() };
+        let made = compose(&instance(Some(18_100), "Postgres"), "", "velesdb:1", "{}", &n);
+        let old = Limits { memory_mb: Some(512), cpus: None, disk_mb: Some(1000) };
+        assert_eq!(limits(&made), old);
+        let edited = made.replace("    init: true\n", "    init: true\n    labels: [mine]\n");
+
+        let new = Limits { memory_mb: None, cpus: Some(1.5), disk_mb: Some(2000) };
+        let t = with_limits(&edited, new).unwrap();
+        assert_eq!(limits(&t), new);
+        assert_eq!((t.matches("cpus: 1.5").count(), t.matches("mem_limit").count()), (2, 0), "{t}");
+        assert_eq!(t.matches("labels: [mine]").count(), 2);
+        assert_eq!(t.matches("x-velesdb-disk-mb").count(), 1);
+        assert_eq!(with_limits(&t, Limits::default()).unwrap().matches("cpus").count(), 0);
+
+        // A size the panel does not write stays until a number replaces it.
+        let own = made.replace("mem_limit: 512m", "mem_limit: 1g");
+        let t = with_limits(&own, Limits { cpus: Some(2.0), ..limits(&own) }).unwrap();
+        assert_eq!(t.matches("mem_limit: 1g").count(), 2, "{t}");
+        let t = with_limits(&own, Limits { memory_mb: Some(256), ..limits(&own) }).unwrap();
+        assert_eq!((t.matches("mem_limit: 256m").count(), t.matches("1g").count()), (2, 0), "{t}");
+
+        let far = "services: {}\n";
+        assert_eq!(with_limits(far, Limits { cpus: Some(1.0), ..Limits::default() }), None);
+        assert!(with_limits(far, Limits { disk_mb: Some(100), ..Limits::default() }).is_some());
     }
 
     #[test]
