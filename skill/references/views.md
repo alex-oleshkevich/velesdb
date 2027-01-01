@@ -26,6 +26,7 @@ total = { type = "decimal", scale = 2 }
 - Functions: `count`, `sum`, `avg`, `min`, `max`, `coalesce`, `nullif`, `abs`, `round`, `lower`, `upper`, `length`, `trim`, `ltrim`, `rtrim`, `replace`, `substr`, `date`, `row_number`, `rank`, `dense_rank`, `lag`, `lead`, `first_value`. `case` works too, and `cast` to text or a number. SQLite has no other types to cast to: for a day write `date(x)`, and leave the rest to the type of the field.
 - Write what both databases read the same way. The migration tries the query with no rows, on the database it runs on: it finds a table or a column that is not there, not a field of a wrong type. Give a field the type of its column, or cast it: a wrong type fails or gives odd values when read.
 - A view and a table cannot have the same name. A view has no rules, indexes or options.
+- A column changed by hand under a view cannot be recorded while the view stands: delete the view, record, then make it again.
 
 ## Who sees what
 

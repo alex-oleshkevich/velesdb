@@ -584,7 +584,10 @@ pub struct Answer {
 /// While rows are read, SQLite's general error is about what is in them: bad JSON, an overflow, a bad frame.
 fn reading(e: rusqlite::Error) -> DbError {
     match e {
-        rusqlite::Error::SqliteFailure(c, Some(msg)) if c.extended_code.get() == 1 => DbError::Bad(msg),
+        // A table or a column that is gone is no fault of the data.
+        rusqlite::Error::SqliteFailure(c, Some(msg)) if c.extended_code.get() == 1 && !msg.starts_with("no such ") => {
+            DbError::Bad(msg)
+        }
         e => e.into(),
     }
 }

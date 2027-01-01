@@ -5529,6 +5529,37 @@ async fn with_parts(s: &Server, name: &str, fields: &str) {
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "name": name, "toml": toml }))).await;
 }
 
+both!(a_column_renamed_by_hand_under_a_view_has_a_way_out, s, {
+    let parts =
+        "label = { type = \"text\" }\nsecret = { type = \"text\" }\n[tables.parts.rules]\nread = \"auth.id != null\"";
+    with_parts(&s, "parts", parts).await;
+    let mut n = (*s.app.schema()).clone();
+    let view = |sql: &str| {
+        let toml = format!("[views.v.fields]\nlabel = {{ type = \"text\" }}\n[views.v]\nsql = \"{sql}\"");
+        Schema::from_toml(&toml).unwrap().views["v"].clone()
+    };
+    n.views.insert("board".into(), view("select id, label, secret from parts"));
+    n.views.insert("sums".into(), view("select id, label from parts"));
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    by_hand(&s, "alter table parts rename column secret to leaked").await;
+
+    let hash = json!({ "hash": drift(&s).await.1["hash"] });
+    let (st, e) = s.send("POST", "/admin/drift/record", As::Admin, Some(hash.clone())).await;
+    assert_eq!(st, 422, "{e}");
+    assert!(e.to_string().contains("delete the view first"), "{e}");
+    // The views go one at a time, then the record, then they are made again.
+    for name in ["board", "sums"] {
+        let mut n = (*s.app.schema()).clone();
+        n.views.remove(name);
+        s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    }
+    s.ok("POST", "/admin/drift/record", As::Admin, Some(hash)).await;
+    let mut n = (*s.app.schema()).clone();
+    n.views.insert("board".into(), view("select id, label from parts"));
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
+    assert_eq!(s.get("board", &[], As::Admin).await.0, 200);
+});
+
 both!(changes_by_hand_are_seen_recorded_and_reverted, s, {
     with_parts(&s, "parts", "label = { type = \"text\", unique = true }\nsize = { type = \"int\" }").await;
     with_parts(&s, "wider", "label = { type = \"text\" }\nsize = { type = \"float\" }\nold = { type = \"text\" }")

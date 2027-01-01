@@ -788,10 +788,18 @@ async fn need_pgvector(tx: &mut Tx) -> Res<()> {
     })
 }
 
-/// The database takes every view of the new schema, tried on no rows.
-async fn try_views(tx: &mut Tx, db: &Db, s: &Schema) -> Res<()> {
+/// The database takes each view the migration may have broken, tried on no rows.
+async fn try_views(tx: &mut Tx, db: &Db, old: &Schema, s: &Schema, m: &Migration) -> Res<()> {
     let scope = Scope { schema: s, db, person: None, staff: false, me: None, veil: false, can: None };
-    for name in s.views.keys() {
+    for (name, view) in &s.views {
+        let src = view.sql.as_deref().unwrap_or_default();
+        let reads = crate::views::parse(s, src, db.dialect()).map_err(|e| anyhow::anyhow!("view {name}: {e}"))?.tables;
+        let touched = m.set_view.iter().any(|v| v.name == *name)
+            || !m.raw.is_empty()
+            || reads.iter().any(|t| old.tables.get(t) != s.tables.get(t));
+        if !touched {
+            continue;
+        }
         let mut params = Vec::new();
         let from = scope.source(name, &mut params).map_err(|e| anyhow::anyhow!("view {name}: {e}"))?;
         tx.query(&format!("select * from {from} t limit 0"), &params).await.map_err(|e| {
@@ -861,6 +869,12 @@ async fn step(
         Some((sql, seen)) => (sql, Some(seen)),
         None => (plan(old, m, &new, db.dialect())?, None),
     };
+    // Views are no objects of the database, so a change of views alone leaves it be. That is also the way out when a
+    // table was changed by hand under a view, as its indexes and policies could not be made again until it is recorded.
+    let views_only = seen.is_none() && m.raw.is_empty() && Schema { views: old.views.clone(), ..new.clone() } == *old;
+    if views_only {
+        sql.clear();
+    }
     let start = now_ms();
     let mut tx = db.write(Who::Admin).await?;
     let before = crate::drift::read(&mut tx, db.dialect()).await?;
@@ -891,7 +905,9 @@ async fn step(
             what.join(", ")
         )
     };
-    unguard(&mut tx, db).await?;
+    if !views_only {
+        unguard(&mut tx, db).await?;
+    }
     if db.dialect() == Dialect::Postgres && new.has_vectors() {
         need_pgvector(&mut tx).await?;
     }
@@ -927,8 +943,13 @@ async fn step(
     if db.dialect() == Dialect::Postgres {
         check_text(&mut tx, old, m).await?;
     }
-    guard(&mut tx, db, &new).await.map_err(why)?;
-    try_views(&mut tx, db, &new).await.map_err(why)?;
+    if !views_only {
+        guard(&mut tx, db, &new).await.map_err(why)?;
+    }
+    try_views(&mut tx, db, old, &new, m).await.map_err(|e| match seen {
+        Some(_) => anyhow::anyhow!("{e}; delete the view first, then record"),
+        None => why(e),
+    })?;
     save_schema(&mut tx, &new).await?;
     if seen.is_some() {
         crate::drift::check_record(&mut tx, db.dialect(), old, &new).await?;
