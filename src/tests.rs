@@ -6147,7 +6147,8 @@ both!(a_pocketbase_project_moves_over, s, {
             role text default '', likes json default '[]', created text default '', updated text default '');
         create table posts (id text primary key, title text default '', author text default '', parent text default '',
             published boolean default false, views numeric default 0, due text default '', kind text default '',
-            tags json default '[]', cover text default '', secret text default '', created text default '',
+            tags json default '[]', cover text default '', secret text default '', moderator text default '',
+            created text default '',
             updated text default '');
         insert into _collections values ('_pb_users_auth_', 'users', 'auth',
             '[{"name":"id","type":"text"},{"name":"name","type":"text"},{"name":"created","type":"autodate"},{"name":"updated","type":"autodate"},
@@ -6161,6 +6162,7 @@ both!(a_pocketbase_project_moves_over, s, {
               {"name":"due","type":"date"},{"name":"kind","type":"select","values":["news","note"],"maxSelect":1},
               {"name":"tags","type":"select","values":["a","b"],"maxSelect":2},{"name":"cover","type":"file","maxSelect":1},
               {"name":"secret","type":"text","hidden":true},
+              {"name":"moderator","type":"relation","collectionId":"_pb_users_auth_","maxSelect":1,"hidden":true},
               {"name":"created","type":"autodate"},{"name":"updated","type":"autodate"}]',
             '@request.auth.id != ""', null, null, 'author = @request.auth.id', null);"#,
     )
@@ -6201,7 +6203,7 @@ both!(a_pocketbase_project_moves_over, s, {
     assert_eq!(posts["due"].kind, crate::schema::Kind::Datetime);
     assert_eq!(posts["tags"].kind, crate::schema::Kind::Choices);
     assert!(!posts.contains_key("created") && made.schema.tables["posts"].rules.is_empty());
-    assert!(posts["secret"].hidden);
+    assert!(posts["secret"].hidden && posts["moderator"].hidden && posts["moderator"].to.is_some());
     says(&made.notes, &["posts.cover", "not copied"]);
     assert!(made.review.contains(r#"posts.listRule: @request.auth.id != """#), "{}", made.review);
     assert!(made.review.contains("posts.updateRule: author = @request.auth.id"), "{}", made.review);
@@ -6289,6 +6291,11 @@ both!(a_supabase_project_moves_over, s, {
         create table ads (id int primary key, title text, listed boolean default true,
             published_at timestamptz default now());
         create table drafts (id int primary key, author uuid references auth.users);
+        create table flags (id int primary key, kind text, open boolean generated always as (kind = 'news') stored);
+        alter table flags enable row level security;
+        grant select, insert on flags to anon, authenticated;
+        create policy "open ones" on flags for select using (open);
+        create policy "add open ones" on flags for insert with check (open);
         alter table users enable row level security;
         alter table settings enable row level security;
         alter table ads enable row level security;
@@ -6355,8 +6362,10 @@ both!(a_supabase_project_moves_over, s, {
     assert_eq!((t["settings"].rules.read.as_deref(), t["users"].rules.update.as_deref()), (None, None));
     assert_eq!(t["users"].rules.read.as_deref(), Some("true"));
     assert_eq!(t["users"].fields["email"].read.as_deref(), Some("record.id == auth.id"));
+    // A generated column is written by callers here, so no rule leans on it.
+    assert!(t["flags"].rules.is_empty(), "{:?}", t["flags"].rules);
     assert!(!made.review.contains("own notes"), "{}", made.review);
-    says(&made.notes, &["4 policies wait"]);
+    says(&made.notes, &["6 policies wait"]);
     says(&made.notes, &["secrets", "is off"]);
 
     // Anybody may sign up with the address of somebody else. The rows of that person are not for them.
@@ -6382,6 +6391,11 @@ both!(a_supabase_project_moves_over, s, {
     assert!(people["data"].as_array().unwrap().len() > 1, "{people}");
     let shown = people.to_string();
     assert!(!shown.contains("@x.de") && !shown.contains("\"Ann\""), "{shown}");
+    // Without the use of the schema nobody there could read anything.
+    c.batch_execute("revoke usage on schema public from public, anon, authenticated").await.unwrap();
+    let shut = crate::introspect::read(&from).await.unwrap();
+    assert!(shut.schema.tables.iter().all(|(n, t)| n == "users" || t.rules.is_empty()), "{}", shut.schema.to_toml());
+    assert!(shut.schema.tables["users"].rules.is_empty());
     says(&done.notes, &["1 accounts without an email"]);
 
     let (st, me) = with_password(&s, "ann@x.de", "old secret word").await;

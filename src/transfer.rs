@@ -146,10 +146,17 @@ fn fit(f: &Field, v: &Value) -> Option<Value> {
     let v = match (f.kind, v) {
         (_, Value::Null) => return None,
         // PocketBase keeps an empty text where there is no value.
-        (k, Value::String(s)) if s.is_empty() && !matches!(k, Kind::Text | Kind::Markdown) => return None,
+        (k, Value::String(s))
+            if s.is_empty() && !matches!(k, Kind::Text | Kind::Markdown) && !f.choices.iter().any(String::is_empty) =>
+        {
+            return None;
+        }
         (Kind::Bool, Value::Number(n)) => Value::Bool(n.as_i64() != Some(0)),
         (Kind::Int, Value::String(s)) => s.parse::<i64>().map_or_else(|_| v.clone(), Into::into),
-        (Kind::Float, Value::String(s)) => s.parse::<f64>().map_or_else(|_| v.clone(), Into::into),
+        // `NaN` and infinity stay text, which the field refuses: as a number they would be nothing.
+        (Kind::Float, Value::String(s)) => {
+            s.parse::<f64>().ok().filter(|x| x.is_finite()).map_or_else(|| v.clone(), Into::into)
+        }
         (Kind::Json | Kind::Choices | Kind::Vector, Value::String(s)) => {
             serde_json::from_str(s).unwrap_or_else(|_| v.clone())
         }
@@ -446,10 +453,13 @@ pub async fn copy(app: &App, from: &str, skip_bad: bool) -> Result<Copied> {
                     let (mine, proven) = (mine[0].text(), mine[1].truthy());
                     // Only an account that was here before and proved the address is taken for the same person:
                     // anybody may sign up with an address of another.
+                    let shown = body.get("verified").and_then(Value::as_bool) == Some(true);
                     let why = if theirs.contains(&mine) || !claimed.insert(mine.clone()) {
                         "two people there have this address"
                     } else if !proven {
                         "an account here has this address and has not confirmed it: delete it, or confirm it"
+                    } else if !shown {
+                        "an account here has this address, and the one there has not confirmed it"
                     } else {
                         notes.insert(format!("{email} has an account here already, it stays as it is"));
                         known.insert(id, mine);

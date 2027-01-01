@@ -536,7 +536,8 @@ async fn policies(
         from pg_class c join pg_namespace n on n.oid = c.relnamespace
         cross join unnest(array['SELECT', 'INSERT', 'UPDATE', 'DELETE']) p(privilege)
         join pg_roles r on r.rolname in ('anon', 'authenticated')
-        where n.nspname = 'public' and has_table_privilege(r.oid, c.oid, p.privilege)";
+        where n.nspname = 'public' and has_table_privilege(r.oid, c.oid, p.privilege)
+          and has_schema_privilege(r.oid, n.oid, 'USAGE')";
     for r in tx.query(sql, &[]).await? {
         let Some(t) = out.get_mut(r.get::<_, &str>(0)) else { continue };
         let action = match r.get::<_, &str>(1) {
@@ -868,6 +869,7 @@ fn build(
             *f = Field {
                 required,
                 unique: f.unique,
+                hidden: f.hidden,
                 to: Some(to.into()),
                 on_delete: link.on_delete,
                 ..Field::of(Kind::Link)
@@ -981,7 +983,9 @@ fn kept(c: &Column, kind: Kind, field: &str, users: bool) -> Option<crate::polic
     let base = c.kind.split('(').next().unwrap_or("").trim();
     let link = kind == Kind::Link;
     // An id that is not a uuid becomes a new one here. A null of JSON is not a null of SQL there, and here it is.
-    if replaced || filled || (link || field == "id") && base != "uuid" || ["json", "jsonb"].contains(&base) {
+    // What the database computes, people write here.
+    let changed = (link || field == "id") && base != "uuid" || ["json", "jsonb"].contains(&base);
+    if replaced || filled || c.made || changed {
         return None;
     }
     let holds = match base {
@@ -994,7 +998,7 @@ fn kept(c: &Column, kind: Kind, field: &str, users: bool) -> Option<crate::polic
         "numeric" if matches!(kind, Kind::Int | Kind::Decimal) => Holds::Number,
         _ => Holds::Other,
     };
-    Some(crate::policy::Column { field: field.into(), holds, link })
+    Some(crate::policy::Column { field: field.into(), kind: base.into(), holds, link })
 }
 
 /// Writes the policies that can be rules into the schema and keeps the others for a person.
@@ -1029,14 +1033,15 @@ fn rules_of(
             }
         };
         // Without row level security the table keeps what velesdb gives it: nothing, or one's own record for `users`.
-        if t.secured {
-            let table = schema.tables.get_mut(&m.to).expect("built above");
-            // What the copy brings from `auth.users` was never for the readers of `public.users`.
-            if m.to == USERS && rules.read.is_some() {
-                for name in ["email", "verified"] {
-                    table.fields[name].read = Some("record.id == auth.id".into());
-                }
+        let table = schema.tables.get_mut(&m.to).expect("built above");
+        // What the copy brings from `auth.users` was never for the readers of `public.users`, whoever writes their
+        // rule. Supabase grants its roles the tables of `public`, which tells it from other sources.
+        if m.to == USERS && (t.secured || !t.granted.is_empty()) {
+            for name in ["email", "verified"] {
+                table.fields[name].read = Some("record.id == auth.id".into());
             }
+        }
+        if t.secured {
             table.rules = rules;
         }
         // A rule this schema cannot hold is taken back.
