@@ -140,7 +140,7 @@ impl Host {
     async fn each(&self, dir: &File, base: &str, what: &str, services: &[String]) -> anyhow::Result<()> {
         for s in services {
             match self.run(dir, base, &[what, s]).await {
-                Err(e) if e.to_string().contains("not found") => {}
+                Err(e) if gone(&e.to_string()) => {}
                 r => drop(r?),
             }
         }
@@ -154,6 +154,11 @@ impl Host {
         };
         self.run(dir, base, args).await.map_or_else(|e| e.to_string(), |t| tail(&t))
     }
+}
+
+/// A service that is not there, not a cluster that `uc` does not know: that error says "not found" too.
+fn gone(error: &str) -> bool {
+    error.contains("not found") && !error.contains("connect to cluster")
 }
 
 /// `uc` colours its output even without a terminal, and `NO_COLOR` does not stop it.
@@ -1657,6 +1662,12 @@ mod tests {
         let n = New { database_url: "postgres://a:p$x\"\n  evil: 1@db/x".into(), ..New::default() };
         let t = compose(&instance(Some(1), "Existing Postgres"), "", "velesdb:1", "{}", &n);
         assert!(t.contains(r#"VELESDB_DATABASE: "postgres://a:p$$x\"\n  evil: 1@db/x""#), "{t}");
+    }
+
+    #[test]
+    fn a_cluster_that_is_not_known_is_no_missing_service() {
+        assert!(gone("uc: Error: service 'shop-db' not found"));
+        assert!(!gone("uc: Error: connect to cluster: cluster context 'gone' not found in the Uncloud config"));
     }
 
     #[test]
