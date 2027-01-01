@@ -175,7 +175,8 @@ impl<'a> Scope<'a> {
             .collect();
         let with = if with.is_empty() { String::new() } else { format!("with {} ", with.join(", ")) };
         // A line break: a comment cannot be left, but nothing here should depend on that.
-        Ok(format!("({with}select {} from ({}\n) v)", cols.join(", "), parsed.sql))
+        // A row without an id is no record, and a page that starts after it would be empty.
+        Ok(format!("({with}select {} from ({}\n) v where v.\"id\" is not null)", cols.join(", "), parsed.sql))
     }
 
     fn compiler<'p>(&self, params: &'p mut Vec<Val>) -> Compiler<'a, 'p> {

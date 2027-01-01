@@ -136,10 +136,10 @@ screens.tables = async () => {
     const o = await get('/admin/overview');
     setCounts(o.tables);
     const rows = Object.entries(schema().tables);
-    const views = Object.entries(schema().views || {});
+    const views = Object.entries(schema().views);
     const mark = (n) => !project.schema.tables[n] && tag('New', 'b');
     const fresh = (n) => {
-        const live = project.schema.views?.[n];
+        const live = project.schema.views[n];
         if (!live) return tag('New', 'b');
         return JSON.stringify(live) !== JSON.stringify(schema().views[n]) && tag('Changed', 'b');
     };
@@ -196,28 +196,27 @@ function toView(v, old = {}) {
     }
     return { sql: v.sql.trim(), fields, ...(v.note.trim() && { note: v.note.trim() }) };
 }
-/** Puts the view into the change set. The database tries it at once, so that its errors stand under the SQL. */
+/** Puts the view into the change set once the database has tried it, so that its errors stand under their field. */
 async function saveView(old, v) {
     const name = v.name.trim();
     if (!NAME.test(name)) throw { message: '', fields: { name: 'is up to 28 small letters, digits and _' } };
-    const views = schema().views || {};
-    if (name !== old && (Object.hasOwn(views, name) || Object.hasOwn(schema().tables, name))) throw { message: '', fields: { name: 'already exists' } };
-    const was = old ? views[old] : undefined;
-    const next = toView(v, was);
-    const opened = !project.change;
-    const put = (s, from, to, view) => {
-        s.views ??= {};
-        if (from) delete s.views[from];
-        if (to) s.views[to] = view;
+    const { views, tables } = schema();
+    if (name !== old && (views[name] || tables[name])) throw { message: '', fields: { name: 'already exists' } };
+    const next = toView(v, views[old]);
+    const put = (s) => {
+        if (old) delete s.views[old];
+        s.views[name] = next;
     };
-    await edit((s) => put(s, old, name, next), null, { [`views.${name}`]: 'name', [`views.${name}.sql`]: 'sql', ...Object.fromEntries(Object.keys(next.fields).map((f) => [`views.${name}.${f}`, 'fields'])) });
-    const tried = await post('/admin/schema/check', { schema: project.draft, rename_table: project.renames.table, rename_field: project.renames.field });
+    const draft = structuredClone(schema());
+    put(draft);
+    // Without a change set, the renames are those of the last one.
+    const renames = project.change ? { rename_table: project.renames.table, rename_field: project.renames.field } : {};
+    const tried = await post('/admin/schema/check', { schema: draft, ...renames });
     const wrong = tried.error?.split(`view ${name}: `)[1];
-    if (wrong) {
-        if (opened) await api('DELETE', `/admin/changes/${project.change}`).then(() => setChange(''));
-        else await edit((s) => put(s, name, old, was));
-        throw { message: '', fields: { sql: wrong } };
-    }
+    if (wrong) throw { message: '', fields: { [wrong.startsWith('the query gives no column') ? 'fields' : 'sql']: wrong } };
+    await edit(put, null, { [`views.${name}`]: 'name', [`views.${name}.sql`]: 'sql', ...Object.fromEntries(Object.keys(next.fields).map((f) => [`views.${name}.${f}`, 'fields'])) });
+    if (tried.error) toast(tried.error, true);
+    else if (!tried.problems.length) toast('Saved in the change set');
     return name;
 }
 /** A column named like a field of one kind of value is of that kind; SQLite answers a decimal as whole units. */
@@ -238,20 +237,16 @@ const looks = (values) => {
     return /^\d{4}-\d\d-\d\d$/.test(v) ? 'date' : 'text';
 };
 screens.view = async ([n, tab], q) => {
-    const def = schema().views?.[n];
+    const def = schema().views[n];
     if (!def) return { title: n, sec: 'data', back: 'tables', main: none('No such view') };
     const base = `view/${enc(n)}`;
-    const live = project.schema.views?.[n];
+    const live = project.schema.views[n];
     const tabs = [['Records', base, tab !== 'query'], ['Query', `${base}/query`, tab === 'query']];
     const head = { title: n, sec: 'data', at: base, tabs, back: 'tables' };
     if (tab === 'query') {
         if (!can('developer')) return { ...head, main: code(def.sql.trim(), 'sql') };
         const on = {
-            save: async (v) => {
-                const name = await saveView(n, v);
-                toast('Saved in the change set');
-                go(`view/${enc(name)}/query`);
-            },
+            save: async (v) => go(`view/${enc(await saveView(n, v))}/query`),
             drop: () => sure(`Delete ${n}`, 'Delete', () => edit((s) => delete s.views[n])).then((ok) => ok && go('tables')),
         };
         return { ...head, on, main: editor(viewForm(n, def), 'Save', { extra: html`${btn('Delete', { k: 'd', do: 'drop' })}<span class="sp"></span>` }) };

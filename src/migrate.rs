@@ -773,7 +773,15 @@ async fn try_views(tx: &mut Tx, db: &Db, s: &Schema) -> Res<()> {
     for name in s.views.keys() {
         let mut params = Vec::new();
         let from = scope.source(name, &mut params).map_err(|e| anyhow::anyhow!("view {name}: {e}"))?;
-        tx.query(&format!("select * from {from} t limit 0"), &params).await.with_context(|| format!("view {name}"))?;
+        tx.query(&format!("select * from {from} t limit 0"), &params).await.map_err(|e| {
+            // The database names a missing column by the server's own alias of the view's query.
+            let e = e.to_string();
+            let gone = s.views[name].all_fields().map(|(f, _)| f).find(|f| {
+                e == format!("no such column: v.{f}") || e.starts_with(&format!("column v.{f} does not exist"))
+            });
+            let why = gone.map_or(e, |f| format!("the query gives no column {f}"));
+            anyhow::anyhow!("view {name}: {why}")
+        })?;
     }
     Ok(())
 }

@@ -54,7 +54,8 @@ export const me = { user: null, admin: null, personal: false };
 export const closed = (f) => !!f?.personal && !me.personal;
 /** Things by names that people choose. On a usual object `constructor` would always be there. */
 const named = (o) => Object.assign(Object.create(null), o);
-const byName = (s) => ({ ...s, roles: named(s.roles), channels: named(s.channels), tables: named(Object.fromEntries(Object.entries(s.tables).map(([n, t]) => [n, { ...t, fields: named(t.fields) }]))) });
+const shapes = (o = {}) => named(Object.fromEntries(Object.entries(o).map(([n, t]) => [n, { ...t, fields: named(t.fields) }])));
+const byName = (s) => ({ ...s, roles: named(s.roles), channels: named(s.channels), tables: shapes(s.tables), views: shapes(s.views) });
 export const setCounts = (tables) => (project.counts = named(Object.fromEntries(tables.map((t) => [t.name, t.rows]))));
 /** What several screens need: the live schema and the change set being edited. */
 export const project = { name: '', schema: null, change: localStorage.change || '', draft: null, renames: { table: [], field: [] }, counts: named() };
@@ -392,7 +393,7 @@ const dataNav = () => [
     ['', [['tables', 'All tables', 'layers'], ['diagram', 'Diagram', 'waypoints'], ['sql', 'SQL', 'terminal'], ['queries', 'Queries', 'braces'], ['channels', 'Channels', 'radio'], ['changes', 'Changes', 'file-diff']]],
     ...[['Pinned', pins().filter((t) => schema().tables[t]).map(tableLink)]].filter(([, l]) => l.length),
     ['Tables', Object.keys(schema().tables).filter((t) => !pins().includes(t)).map(tableLink)],
-    ...[['Views', Object.keys(schema().views || {}).map(viewLink)]].filter(([, l]) => l.length),
+    ...[['Views', Object.keys(schema().views).map(viewLink)]].filter(([, l]) => l.length),
 ];
 const inside = (n) => (n[3] || dataNav()).map(([h, l]) => [h, l.filter(([k]) => can(NEED[k] || 'viewer') && (k !== 'sql' || me.personal) && (k !== 'logins' || project.postgres))]);
 const dock = () => (project.panel ? PANEL.map((n) => n[0]) : ['overview', 'data', 'people', 'logs']);

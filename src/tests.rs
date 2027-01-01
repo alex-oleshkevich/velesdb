@@ -5383,8 +5383,8 @@ both!(views_come_with_migrations_and_change_sets, s, {
         ("select id, nothing as title from visits", "nothing"),
         // SQLite would take a quoted name of no column for a text.
         ("select id, \\\"nothing\\\" as title from visits", "nothing"),
-        ("select title from visits", "id"),
-        ("select id from visits", "title"),
+        ("select title from visits", "gives no column id"),
+        ("select id from visits", "gives no column title"),
         ("select id, load_extension(title) as title from visits", "load_extension"),
     ] {
         let (st, e) = s.send("POST", "/admin/schema/apply", As::Admin, Some(view(sql))).await;
@@ -5392,7 +5392,43 @@ both!(views_come_with_migrations_and_change_sets, s, {
         let message = e["error"]["message"].as_str().unwrap();
         assert!(message.contains(word) && !message.contains("velesdbshadow_"), "{sql}: {e}");
     }
-    assert!(s.app.schema().views.is_empty());
+    // As long as a view may be, in the shapes that make the deepest trees: the server still answers.
+    let longest = |start: &str, link: &str, end: &str| {
+        let room = crate::expr::MAX_LEN - start.len() - end.len();
+        format!("{start}{}{end}", link.repeat(room / link.len()))
+    };
+    for sql in [
+        longest("select id, 1", "+1", " as title from visits"),
+        longest("select id, 1", "::int", " as title from visits"),
+        longest("select id, title from visits where 1=1", " and 1=1", ""),
+        longest("select id, title from visits", " union select id, title from visits", ""),
+    ] {
+        s.ok("POST", "/admin/schema/check", As::Admin, Some(view(&sql))).await;
+    }
+    let endless = format!("select id, 1{} as title from visits", "+1".repeat(50_000));
+    let (st, e) = s.send("POST", "/admin/schema/apply", As::Admin, Some(view(&endless))).await;
+    assert_eq!(st, 422, "{e}");
+    assert!(e.to_string().contains("longer than"), "{e}");
+
+    // A row without an id is left out, so that no page starts after it.
+    s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "two" }))).await;
+    let nameless = "select case when title = 'one' then null else id end as id, title from visits";
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(view(nameless))).await;
+    let titles: Vec<Value> = data(&s.get("open", &[], As::Admin).await).iter().map(|r| r["title"].clone()).collect();
+    assert_eq!(titles, [json!("two")]);
+    // Postgres has no such operator for a text and refuses the view. SQLite finds out when a row is read.
+    let (st, e) = s
+        .send("POST", "/admin/schema/apply", As::Admin, Some(view("select id, title ->> 'a' as title from visits")))
+        .await;
+    if st == 200 {
+        let (st, e) = s.get("open", &[], As::Admin).await;
+        assert_eq!(st, 400, "{e}");
+    } else {
+        assert_eq!(st, 422, "{e}");
+    }
+    let mut n = (*s.app.schema()).clone();
+    n.views.clear();
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "schema": n }))).await;
 
     s.ok("POST", "/admin/changes", As::Admin, Some(json!({ "name": "views" }))).await;
     s.ok("PUT", "/admin/changes/views", As::Admin, Some(view(good))).await;

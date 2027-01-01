@@ -34,6 +34,10 @@ impl From<rusqlite::Error> for DbError {
                 1555 | 2067 => DbError::Unique(msg.clone().unwrap_or_default()),
                 787 | 1811 => DbError::Link,
                 9 => DbError::Timeout,
+                // What Postgres calls a data exception, and not a fault of the server.
+                _ if msg.as_deref().is_some_and(|m| m == "malformed JSON" || m == "integer overflow") => {
+                    DbError::Bad(msg.clone().unwrap_or_default())
+                }
                 _ => DbError::Other(e.to_string()),
             };
         }

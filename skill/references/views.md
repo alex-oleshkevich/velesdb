@@ -17,7 +17,8 @@ visits = { type = "int" }
 total = { type = "decimal", scale = 2 }
 ```
 
-- The query must give a column `id` that is different in every row, and a column for every field, under the same name. Other columns are not shown.
+- The query must give a column `id` that is different in every row, and a column for every field, under the same name. Other columns are not shown. A row whose `id` is null is left out.
+- The query is at most 8192 bytes.
 - A field takes only `type`, `scale` of a decimal (up to 9) and `note`. The types are those of a table without `choice`, `choices`, `link`, `point`, `files` and `vector`: give a link as `uuid`, a choice as `text`. Give a decimal the `scale` of its source, or it is rounded.
 - One `select`, with joins, subqueries, `group by`, window functions and `union`. No `with`, no schema before a name, no parameters and no `auth`.
 - Only tables of the schema are read, not other views. A table is named as in the schema.

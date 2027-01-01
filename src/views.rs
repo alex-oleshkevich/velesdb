@@ -105,6 +105,10 @@ pub struct Parsed {
 }
 
 pub fn parse(s: &Schema, src: &str, d: Dialect) -> Result<Parsed, String> {
+    // A long chain makes a deep tree, and whoever walks it runs out of stack, which ends the whole server.
+    if src.len() > crate::expr::MAX_LEN {
+        return Err(format!("longer than {} bytes", crate::expr::MAX_LEN));
+    }
     let dialect = PostgreSqlDialect {};
     let mut dot = false;
     for t in Tokenizer::new(&dialect, src).tokenize().map_err(|e| e.to_string())? {

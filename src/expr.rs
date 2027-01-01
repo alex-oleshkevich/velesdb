@@ -38,7 +38,7 @@ pub struct ParseError {
     pub at: usize,
 }
 
-const MAX_LEN: usize = 8192;
+pub(crate) const MAX_LEN: usize = 8192;
 const MAX_DEPTH: usize = 48;
 
 #[derive(Debug, Clone, PartialEq)]
