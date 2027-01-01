@@ -2980,6 +2980,7 @@ dependencies = [
  "regex-automata",
  "reqwest",
  "rusqlite",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "serde",

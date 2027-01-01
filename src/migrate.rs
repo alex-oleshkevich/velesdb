@@ -789,24 +789,17 @@ pub async fn guard(tx: &mut Tx, db: &Db, s: &Schema) -> Res<()> {
     after_tables(tx, db, s).await
 }
 
-pub async fn run(db: &Db, old: &Schema, name: &str, m: &Migration, trial: bool) -> Res<Outcome> {
-    step(db, old, name, m, None, trial).await
+pub async fn run(db: &Db, old: &Schema, name: &str, m: &Migration) -> Res<Outcome> {
+    step(db, old, name, m, None).await
 }
 
 /// A migration for what the database already has: only `sql` runs, and the database is taken as it then is. `seen` is
 /// the mark of the changes by hand that it says.
 pub async fn record(db: &Db, old: &Schema, name: &str, m: &Migration, sql: Vec<String>, seen: String) -> Res<Outcome> {
-    step(db, old, name, m, Some((sql, seen)), false).await
+    step(db, old, name, m, Some((sql, seen))).await
 }
 
-async fn step(
-    db: &Db,
-    old: &Schema,
-    name: &str,
-    m: &Migration,
-    given: Option<(Vec<String>, String)>,
-    trial: bool,
-) -> Res<Outcome> {
+async fn step(db: &Db, old: &Schema, name: &str, m: &Migration, given: Option<(Vec<String>, String)>) -> Res<Outcome> {
     let new = m.apply_to(old)?;
     let problems = new.problems();
     if !problems.is_empty() {
@@ -825,18 +818,10 @@ async fn step(
         Some(seen) => {
             ensure!(crate::drift::mark(&hand) == *seen, "the database changed since you looked at it")
         }
-        // An index removed by hand stays removed: making it again would undo that for a migration about something else.
-        None => {
-            let removed: Vec<String> = hand
-                .iter()
-                .filter(|c| c.item.kind == "index" && c.now.is_none())
-                .map(|c| format!("index if not exists {} on ", ident(&c.item.name)))
-                .collect();
-            sql.retain(|s| !removed.iter().any(|r| s.contains(r)));
-        }
+        None => leave_removed(&mut sql, &hand),
     }
     unguard(&mut tx, db).await?;
-    change(&mut tx, old, &new, m, &sql).await.map_err(|e| by_hand(&hand, e))?;
+    change(&mut tx, old, &new, m, &sql, &hand).await?;
     guard(&mut tx, db, &new).await.map_err(|e| by_hand(&hand, e))?;
     save_schema(&mut tx, &new).await?;
     if seen.is_some() {
@@ -859,21 +844,36 @@ async fn step(
         ],
     )
     .await?;
-    if !trial {
-        tx.commit().await?;
-    }
+    tx.commit().await?;
     Ok(Outcome { took_ms, sql, schema: new })
 }
 
+/// An index removed by hand stays removed: making it again would undo that for a migration about something else.
+fn leave_removed(sql: &mut Vec<String>, hand: &[crate::drift::Change]) {
+    let removed: Vec<String> = hand
+        .iter()
+        .filter(|c| c.item.kind == "index" && c.now.is_none())
+        .map(|c| format!("index if not exists {} on ", ident(&c.item.name)))
+        .collect();
+    sql.retain(|s| !removed.iter().any(|r| s.contains(r)));
+}
+
 /// What a migration does to the data. A trial on a copy runs the same, so it takes as long.
-async fn change(tx: &mut Tx, old: &Schema, new: &Schema, m: &Migration, sql: &[String]) -> Res<()> {
+async fn change(
+    tx: &mut Tx,
+    old: &Schema,
+    new: &Schema,
+    m: &Migration,
+    sql: &[String],
+    hand: &[crate::drift::Change],
+) -> Res<()> {
     if tx.dialect() == Dialect::Postgres && new.has_vectors() {
         need_pgvector(tx).await?;
     }
     let raw: Vec<String> = m.raw.iter().filter_map(|r| r.sql(tx.dialect())).collect();
     for s in sql {
         let done = if raw.contains(s) { tx.raw(s).await } else { tx.batch(s).await };
-        done.with_context(|| s.trim().to_string())?;
+        done.with_context(|| s.trim().to_string()).map_err(|e| by_hand(hand, e))?;
     }
     for r in &m.rename_table {
         tx.query(
@@ -918,50 +918,70 @@ fn by_hand(hand: &[crate::drift::Change], e: anyhow::Error) -> anyhow::Error {
     )
 }
 
-/// How long writes would wait for a migration: it runs on a copy of the data, and the database in use stays as it is.
-pub async fn measure(db: &Db, old: &Schema, m: &Migration, data: &Path) -> Res<Outcome> {
+/// The SQL of a migration and how long writes would wait for it: it runs on a copy of the data, and the database in
+/// use stays as it is. No time where it cannot be tried.
+pub async fn measure(db: &Db, old: &Schema, m: &Migration, data: &Path) -> Res<(Vec<String>, Option<i64>)> {
     let Db::Sqlite(lite) = db else { return measure_postgres(db, old, m).await };
     // Readable data, so it goes with the folder, also after a crash.
     let tmp = crate::backup::Tmp::new(data)?;
+    // A full disk would stop the writes of the database in use as well.
+    let disk = rustix::fs::statvfs(data)?;
+    let (free, need) = (disk.f_bavail * disk.f_frsize, 3 * lite.size()?);
+    ensure!(free > need, "a check needs {} MB of free disk for a copy of the database", need >> 20);
     let path = tmp.0.join("check.db");
     let path = path.to_str().context("the path is not text")?;
     lite.copy_to(path.as_ref())?;
     let copy = Db::open(path, &[]).await?;
     let start = now_ms();
-    let done = run(&copy, old, "check", m, false).await?;
-    Ok(Outcome { took_ms: now_ms() - start, ..done })
+    let done = run(&copy, old, "check", m).await?;
+    Ok((done.sql, Some(now_ms() - start)))
 }
 
 /// The login of a project may not make databases, so the tables are copied into a schema of a transaction that is
-/// never committed: nobody else sees it, and writes go on. Rules and triggers are not made on the copy.
-async fn measure_postgres(db: &Db, old: &Schema, m: &Migration) -> Res<Outcome> {
+/// never committed: nobody else sees it, and writes go on. Rules, triggers and views are not made on the copy.
+async fn measure_postgres(db: &Db, old: &Schema, m: &Migration) -> Res<(Vec<String>, Option<i64>)> {
     let new = m.apply_to(old)?;
-    let sql = plan(old, m, &new, Dialect::Postgres)?;
+    let mut sql = plan(old, m, &new, Dialect::Postgres)?;
+    // The copy is in the database in use, so SQL of your own could reach past it and hold the real tables.
+    if m.raw.iter().any(|r| r.sql(Dialect::Postgres).is_some()) {
+        return Ok((sql, None));
+    }
     let mut tx = db.write(Who::Admin).await?;
-    tx.batch("set local statement_timeout = 0; set local lock_timeout = '10s'").await?;
+    // All tables as of one moment: else the copy can hold a row and miss the one it links to.
+    tx.batch(
+        "set transaction isolation level repeatable read; set local statement_timeout = 0; set local lock_timeout = '10s'",
+    )
+    .await?;
     let hand = crate::drift::now(&mut tx, Dialect::Postgres).await?;
-    // Read while `public` is on the path, so that the definitions name no schema.
-    let tables =
-        "select c.oid::regclass::text, string_agg(quote_ident(a.attname), ', ' order by a.attnum) from pg_class c
-        join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped and a.attgenerated = ''
-        where c.relnamespace = 'public'::regnamespace and c.relkind = 'r' group by c.oid";
+    leave_removed(&mut sql, &hand);
+    // Read while `public` is on the path, so that the definitions name no schema. Of the service tables a migration
+    // writes two, the others are made empty: logs are large, sessions and password hashes need no copy.
+    let tables = "select c.oid::regclass::text, string_agg(quote_ident(a.attname), ', ' order by a.attnum),
+          not starts_with(c.relname, '_') or c.relname in ('_files', '_history')
+        from pg_class c join pg_attribute a
+          on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped and a.attgenerated = ''
+        where c.relnamespace = 'public'::regnamespace and c.relkind = 'r' group by c.oid order by c.oid";
     let tables = tx.query(tables, &[]).await?;
     let indexes = "select pg_get_indexdef(i.indexrelid) from pg_index i join pg_class c on c.oid = i.indrelid
         where c.relnamespace = 'public'::regnamespace and c.relkind = 'r'";
     let indexes = tx.query(indexes, &[]).await?;
-    let links = "select conrelid::regclass::text, quote_ident(conname), pg_get_constraintdef(oid) from pg_constraint
-        where contype = 'f' and connamespace = 'public'::regnamespace";
+    // Only between copied tables: a link of another one would be added to the real table again.
+    let links = "select k.conrelid::regclass::text, quote_ident(k.conname), pg_get_constraintdef(k.oid)
+        from pg_constraint k join pg_class a on a.oid = k.conrelid join pg_class b on b.oid = k.confrelid
+        where k.contype = 'f' and a.relkind = 'r' and b.relkind = 'r'
+          and a.relnamespace = 'public'::regnamespace and b.relnamespace = 'public'::regnamespace";
     let links = tx.query(links, &[]).await?;
     tx.batch("create schema _velesdb_copy; set local search_path = _velesdb_copy, public").await?;
-    // ponytail: every table is copied, with as much disk and log as the database has; copy what the migration
+    // ponytail: every table is copied, with as much disk and log as their rows take; copy what the migration
     // touches when a large database makes a check too slow.
     for r in &tables {
         let (t, columns) = (r[0].text(), r[1].text());
-        let copy = format!(
-            "create table {t} (like public.{t} including all excluding indexes);
-             insert into {t} ({columns}) overriding system value select {columns} from public.{t}"
-        );
-        tx.batch(&copy).await?;
+        tx.batch(&format!("create table {t} (like public.{t} including all excluding indexes)")).await?;
+        if r[2].truthy() {
+            let fill =
+                format!("insert into {t} ({columns}) overriding system value select {columns} from only public.{t}");
+            tx.batch(&fill).await?;
+        }
     }
     for r in &indexes {
         tx.batch(&r[0].text().replacen(" ON public.", " ON ", 1)).await?;
@@ -970,8 +990,8 @@ async fn measure_postgres(db: &Db, old: &Schema, m: &Migration) -> Res<Outcome> 
         tx.batch(&format!("alter table {} add constraint {} {}", r[0].text(), r[1].text(), r[2].text())).await?;
     }
     let start = now_ms();
-    change(&mut tx, old, &new, m, &sql).await.map_err(|e| by_hand(&hand, e))?;
-    Ok(Outcome { took_ms: now_ms() - start, sql, schema: new })
+    change(&mut tx, old, &new, m, &sql, &hand).await?;
+    Ok((sql, Some(now_ms() - start)))
 }
 
 #[cfg(test)]

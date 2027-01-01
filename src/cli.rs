@@ -533,16 +533,16 @@ async fn serve(s: Run, panel: Option<crate::panel::Setup>) -> Result<()> {
     let listener =
         tokio::net::TcpListener::bind(s.listen).await.with_context(|| format!("cannot listen on {}", s.listen))?;
     let app = App::open(config(&s, panel)).await?;
+    backup::clean(&app.config.data);
     if app.panel.is_none() {
         if let Ok(code) = std::env::var("VELESDB_PANEL_CODE") {
             let settings = std::env::var("VELESDB_SETTINGS").ok();
             crate::panel::adopt(&app, &code, settings.as_deref()).await?;
         }
-        for m in admin::apply_folder(&app, &s.migrations, false).await? {
+        for m in admin::apply_folder(&app, &s.migrations).await? {
             tracing::info!("applied {m}");
         }
     }
-    backup::clean(&app.config.data);
     crate::jobs::start(&app);
     crate::events::start(&app);
     crate::logins::start(&app);
@@ -821,7 +821,11 @@ async fn migration(c: MigrationCmd, out: &Output) -> Result<()> {
                 return Ok(());
             };
             let r = s.call("POST", "/admin/schema/check", Some(json!({ "migration": m.to_toml() }))).await?;
-            let wait = r["took_ms"].as_i64().map(|ms| format!("writes wait {ms} ms")).unwrap_or_default();
+            let wait = match (r["took_ms"].as_i64(), r["unmeasured"].as_str()) {
+                (Some(ms), _) => format!("writes wait {ms} ms"),
+                (_, Some(why)) => format!("writes wait: not measured, {why}"),
+                _ => String::new(),
+            };
             out.show(&r, || format!("{n}: {wait}\n{}", access(&r)))?;
             let bad = r["problems"].as_array().is_some_and(|p| !p.is_empty()) || !r["error"].is_null();
             ensure!(!bad, "{n}: {}{}", r["error"].as_str().unwrap_or(""), table(&r["problems"]));
@@ -953,7 +957,7 @@ pub async fn test_rules(schema: &Schema, dir: &Path) -> Result<Vec<Value>> {
         let db = crate::db::Db::open(tmp.join("t.db").to_str().context("the path is not text")?, &[0; 32]).await?;
         let base = crate::migrate::prepare(&db).await?;
         let m = Migration::diff(&base, schema, vec![], vec![])?;
-        crate::migrate::run(&db, &base, "test", &m, false).await?;
+        crate::migrate::run(&db, &base, "test", &m).await?;
         let scope =
             crate::records::Scope { schema, db: &db, person: None, staff: false, me: None, veil: false, can: None };
         let mut files: Vec<PathBuf> = std::fs::read_dir(dir)

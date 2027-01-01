@@ -89,6 +89,13 @@ pub struct Lite {
 }
 
 impl Lite {
+    /// Bytes the database takes, with what is not yet written back into it.
+    pub fn size(&self) -> std::io::Result<u64> {
+        let mut wal = self.path.clone().into_os_string();
+        wal.push("-wal");
+        Ok(std::fs::metadata(&self.path)?.len() + std::fs::metadata(wal).map_or(0, |m| m.len()))
+    }
+
     /// Page for page, so row numbers stay and the search index fits them. The server goes on writing.
     pub fn copy_to(&self, to: &Path) -> rusqlite::Result<()> {
         block_in_place(|| {

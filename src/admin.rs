@@ -336,9 +336,12 @@ async fn schema_check(State(app): St, c: Caller, Body2(s): Body2<Step>) -> Out {
     if r["problems"].as_array().is_some_and(Vec::is_empty) {
         let _one = app.migrating.lock().await;
         match migrate::measure(&app.db, &app.schema(), &m, &app.config.data).await {
-            Ok(o) => {
-                r["sql"] = json!(o.sql);
-                r["took_ms"] = o.took_ms.into();
+            Ok((sql, took)) => {
+                r["sql"] = json!(sql);
+                match took {
+                    Some(ms) => r["took_ms"] = ms.into(),
+                    None => r["unmeasured"] = "SQL of your own is not tried on Postgres".into(),
+                }
             }
             Err(e) => r["error"] = format!("{e:#}").into(),
         }
@@ -420,7 +423,7 @@ pub async fn apply(app: &App, who: &str, name: &str, m: &Migration, reason: &str
             }
         },
     };
-    let o = migrate::run(&app.db, &old, name, m, false).await.map_err(wrong)?;
+    let o = migrate::run(&app.db, &old, name, m).await.map_err(wrong)?;
     app.set_schema(o.schema);
     if !m.rename_table.is_empty() {
         let mut s = (*app.settings()).clone();
@@ -2193,7 +2196,7 @@ async fn import(State(app): St, c: Caller, Path(t): Path<String>, Body2(i): Body
 }
 
 /// Applies migrations from a folder that this database does not have yet, in the order of their names.
-pub async fn apply_folder(app: &App, dir: &std::path::Path, trial: bool) -> anyhow::Result<Vec<String>> {
+pub async fn apply_folder(app: &App, dir: &std::path::Path) -> anyhow::Result<Vec<String>> {
     let mut files: Vec<_> = match std::fs::read_dir(dir) {
         Ok(d) => {
             d.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "toml")).collect()
@@ -2215,11 +2218,6 @@ pub async fn apply_folder(app: &App, dir: &std::path::Path, trial: bool) -> anyh
             continue;
         }
         let _one = app.migrating.lock().await;
-        if trial {
-            migrate::run(&app.db, &app.schema(), &name, &m, true).await.with_context(|| name.clone())?;
-            done.push(name);
-            break;
-        }
         apply(app, "cli", &name, &m, "file").await.map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
         done.push(name);
     }

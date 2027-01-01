@@ -26,6 +26,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json", "m
 p256 = "0.14"
 regex-automata = { version = "0.4.19", default-features = false, features = ["std", "meta", "unicode"] }
 rusqlite = { version = "0.44.0", features = ["bundled", "functions", "backup", "hooks"] }
+rustix = { version = "1", features = ["fs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8"
 serde = { version = "1.0.230", features = ["derive"] }

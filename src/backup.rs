@@ -251,7 +251,7 @@ async fn load(
     let used = db.admin_read("select count(*) from \"users\"", &[]).await?[0][0].int();
     ensure!(base == Schema::base() && used == 0, "this database is not empty");
     let step = Migration::diff(&base, &schema, vec![], vec![])?;
-    migrate::run(db, &base, "restore", &step, false).await?;
+    migrate::run(db, &base, "restore", &step).await?;
     let mut tx = db.write(Who::Admin).await?;
     tx.without_links().await?;
     if d == Dialect::Postgres {
