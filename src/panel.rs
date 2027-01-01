@@ -10,7 +10,7 @@ use crate::records::Scope;
 use crate::services::{BlobStore, Disk};
 use crate::sql::Dialect;
 use crate::value::{Row, iso, now_ms};
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -1495,7 +1495,7 @@ async fn relimit(app: &App, i: &Instance, host: &Host, dir: &File, new: Limits) 
                 answer(app, i, host, dir).await
             };
             if let Err(e) = back.await {
-                tracing::warn!("instance {} does not start with its old limits: {e:#}", i.name);
+                done = done.map_err(|why| anyhow!("{why:#}\nThe old limits do not bring it back either: {e:#}"));
             }
         }
     }
