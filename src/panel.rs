@@ -124,10 +124,7 @@ impl Host {
         if *self == Host::Docker {
             return self.run(dir, base, &["stop"]).await.map(drop);
         }
-        for s in services {
-            self.run(dir, base, &["stop", s]).await?;
-        }
-        Ok(())
+        self.each(dir, base, "stop", services).await
     }
 
     /// Volumes stay on both kinds of hosts.
@@ -135,9 +132,14 @@ impl Host {
         if *self == Host::Docker {
             return self.run(dir, base, &["down"]).await.map(drop);
         }
+        self.each(dir, base, "rm", services).await
+    }
+
+    /// `uc` takes one service at a time. A person may have taken one out, or a deploy that failed half way left only
+    /// some of them.
+    async fn each(&self, dir: &File, base: &str, what: &str, services: &[String]) -> anyhow::Result<()> {
         for s in services {
-            match self.run(dir, base, &["rm", s]).await {
-                // A deploy that failed half way left only some of them.
+            match self.run(dir, base, &[what, s]).await {
                 Err(e) if e.to_string().contains("not found") => {}
                 r => drop(r?),
             }
@@ -695,9 +697,10 @@ impl Limits {
         }
     }
 
-    /// The compose file that goes over `compose.yaml`. Both ways to write a limit get the same value: a file may
-    /// already have the other one, and Compose takes the two only when they agree.
-    fn file(&self, services: &[String]) -> String {
+    /// The compose file that goes over `compose.yaml`, for services and whether each has `deploy.resources.limits`.
+    /// Only there the limits are written a second time: Compose wants the two forms to agree, and once that block
+    /// exists it refuses every short limit that the block does not repeat.
+    fn file(&self, services: &[(String, bool)]) -> String {
         let (mut each, mut deploy) = (String::new(), String::new());
         if let Some(m) = self.memory_mb {
             each += &format!("{MEMORY}{m}m\n");
@@ -708,13 +711,13 @@ impl Limits {
             deploy += &format!("          cpus: \"{c}\"\n");
         }
         if !deploy.is_empty() {
-            each += &format!("    deploy:\n      resources:\n        limits:\n{deploy}");
+            deploy = format!("    deploy:\n      resources:\n        limits:\n{deploy}");
         }
         let mut t = String::from("# The panel writes this file over compose.yaml.\n");
         if !each.is_empty() {
             t += "services:\n";
-            for s in services {
-                t += &format!("  {s}:\n{each}");
+            for (s, long) in services {
+                t += &format!("  {s}:\n{each}{}", if *long { &deploy } else { "" });
             }
         }
         if let Some(d) = self.disk_mb {
@@ -734,14 +737,22 @@ impl Limits {
 }
 
 /// The services of the instance that `compose.yaml` still has: a person may have taken the database out.
-fn present(dir: &File, i: &Instance) -> anyhow::Result<Vec<String>> {
+fn present(dir: &File, i: &Instance) -> anyhow::Result<Vec<(String, bool)>> {
     let path = dir.join(FILE);
     let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
-    let file = YamlLoader::load_from_str(&text).with_context(|| format!("cannot read {}", path.display()))?;
+    let file = YamlLoader::load_from_str(text.trim_start_matches('\u{feff}'))
+        .with_context(|| format!("cannot read {}", path.display()))?;
     let services = file.first().map(|f| &f["services"]);
-    let mut all = i.services();
-    all.retain(|s| services.is_some_and(|l| !l[s.as_str()].is_badvalue()));
-    ensure!(all.first() == Some(&i.base()), "compose.yaml has no service {}", i.base());
+    let all: Vec<(String, bool)> = i
+        .services()
+        .into_iter()
+        .filter_map(|s| {
+            let found = services.map(|l| &l[s.as_str()]).filter(|f| !f.is_badvalue())?;
+            let long = !found["deploy"]["resources"]["limits"].is_badvalue();
+            Some((s, long))
+        })
+        .collect();
+    ensure!(all.first().is_some_and(|s| s.0 == i.base()), "compose.yaml has no service {}", i.base());
     Ok(all)
 }
 
@@ -994,7 +1005,8 @@ async fn make(app: &App, p: &Panel, known: &[Instance], mut n: New) -> Result<(I
     }
     made.folder = Some(dir.clone());
     if limits != Limits::default()
-        && let Err(e) = replace(&dir.join(LIMITS), &limits.file(&i.services()))
+        && let Err(e) =
+            replace(&dir.join(LIMITS), &limits.file(&i.services().into_iter().map(|s| (s, false)).collect::<Vec<_>>()))
     {
         made.undo().await;
         return Err(anyhow::Error::from(e).context(format!("cannot write {}", dir.display())).into());
@@ -1387,7 +1399,9 @@ async fn relimit(app: &App, i: &Instance, host: &Host, dir: &File, new: Limits) 
     let again = i.wanted && (new.memory_mb.is_some() || new.cpus.is_some());
     write_limits(dir, i, now)?;
     let mut done = host.check(dir, &i.base()).await;
-    if done.is_ok() && again {
+    // A file that Compose refuses has touched no container.
+    let started = again && done.is_ok();
+    if started {
         done = start_up(app, i, host, dir, true).await;
     }
     if done.is_err() {
@@ -1395,7 +1409,7 @@ async fn relimit(app: &App, i: &Instance, host: &Host, dir: &File, new: Limits) 
             Some(old) => write_limits(dir, i, old)?,
             None => std::fs::remove_file(dir.join(LIMITS))?,
         }
-        if again && let Err(e) = host.up(dir, &i.base(), true).await {
+        if started && let Err(e) = host.up(dir, &i.base(), true).await {
             tracing::warn!("instance {} does not start with its old limits: {e:#}", i.name);
         }
     }
@@ -1598,11 +1612,12 @@ mod tests {
 
     #[test]
     fn the_file_of_limits_names_every_service() {
-        let services = instance(Some(18_100), "Postgres").services();
+        let services: Vec<_> = instance(Some(18_100), "Postgres").services().into_iter().zip([false, true]).collect();
         let first = Limits { memory_mb: Some(512), cpus: None, disk_mb: Some(1000) };
         let text = first.file(&services);
         assert_eq!(Limits::read(&text), first);
-        assert_eq!((text.matches("mem_limit: 512m").count(), text.matches("memory: 512m").count()), (2, 2), "{text}");
+        // The second form only where `compose.yaml` has it already.
+        assert_eq!((text.matches("mem_limit: 512m").count(), text.matches("memory: 512m").count()), (2, 1), "{text}");
 
         // What is not named stays, and 0 is a value of its own.
         let now = Limits { memory_mb: Some(0), cpus: Some(1.5), disk_mb: None }.over(first);
@@ -1619,11 +1634,12 @@ mod tests {
         let (i, dir) = (instance(Some(18_100), "Postgres"), tempfile::tempdir().unwrap());
         let (base, db) = (i.base(), format!("{}-db", i.base()));
         let file = |text: String| std::fs::write(dir.path().join(FILE), text).unwrap();
-        file(format!("services:\n  {base}: # main\n    image: a\n  {db}: &db\n    image: b\n"));
-        assert_eq!(present(dir.path(), &i).unwrap(), [base.clone(), db.clone()]);
+        let long = "    deploy:\n      resources:\n        limits:\n          pids: 1\n";
+        file(format!("\u{feff}services:\n  {base}: # main\n    image: a\n  {db}: &db\n    image: b\n{long}"));
+        assert_eq!(present(dir.path(), &i).unwrap(), [(base.clone(), false), (db.clone(), true)]);
         // The database moved elsewhere: a limit for it would be a service without an image.
         file(format!("services:\n  {base}: {{ image: a, environment: {{ DB: {db} }} }}\n"));
-        assert_eq!(present(dir.path(), &i).unwrap(), std::slice::from_ref(&base));
+        assert_eq!(present(dir.path(), &i).unwrap(), [(base.clone(), false)]);
         file("services:\n  other:\n    image: a\n".into());
         assert!(present(dir.path(), &i).is_err());
     }

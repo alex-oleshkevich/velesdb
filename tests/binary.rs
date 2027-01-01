@@ -408,13 +408,16 @@ async fn a_panel_makes_and_runs_instances() {
     assert!(it["error"].as_str().unwrap().contains("range of CPUs"), "{it}");
     assert!(file().contains("cpus: 0.5"), "{}", file());
 
-    assert_eq!(call("POST", &format!("/panel/instances/{id}/stop"), json!({})).await.0, 204);
-    idle(id).await;
-    assert!(calls().ends_with("-f compose.yaml stop\n"), "stop does not load the limits: {}", calls());
-    // A stopped instance is not made again, so only Compose can refuse its files.
+    // What Compose refuses is not kept, and costs no restart.
+    let made_again = calls().matches(" up ").count();
     assert_eq!(call("POST", &set, json!({ "cpus": 63 })).await.0, 204);
     let it = idle(id).await;
     assert_eq!((&it["limits"], it["error"].as_str()), (&all, Some("docker: invalid compose project")), "{it}");
+    assert_eq!(calls().matches(" up ").count(), made_again);
+
+    assert_eq!(call("POST", &format!("/panel/instances/{id}/stop"), json!({})).await.0, 204);
+    idle(id).await;
+    assert!(calls().ends_with("-f compose.yaml stop\n"), "stop does not load the limits: {}", calls());
     assert_eq!(call("POST", &set, json!({ "memory_mb": 0 })).await.0, 204);
     let it = idle(id).await;
     assert_eq!((&it["wanted"], &it["limits"]["memory_mb"]), (&json!(false), &json!(0)), "stopped stays stopped");
