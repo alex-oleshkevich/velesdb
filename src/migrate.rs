@@ -776,8 +776,9 @@ async fn try_views(tx: &mut Tx, db: &Db, s: &Schema) -> Res<()> {
         tx.query(&format!("select * from {from} t limit 0"), &params).await.map_err(|e| {
             // The database names a missing column by the server's own alias of the view's query.
             let e = e.to_string();
+            let v = crate::views::OUTER;
             let gone = s.views[name].all_fields().map(|(f, _)| f).find(|f| {
-                e == format!("no such column: v.{f}") || e.starts_with(&format!("column v.{f} does not exist"))
+                e == format!("no such column: {v}.{f}") || e.starts_with(&format!("column {v}.{f} does not exist"))
             });
             let why = gone.map_or(e, |f| format!("the query gives no column {f}"));
             anyhow::anyhow!("view {name}: {why}")

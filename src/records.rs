@@ -161,8 +161,10 @@ impl<'a> Scope<'a> {
                 }
             }
             let wheres: Vec<String> = self.rls(tn, Action::Read, params)?.into_iter().collect();
+            // SQLite would flatten this and may run the view's own expressions on a row before its rule.
+            let fence = if d == Dialect::Sqlite && !wheres.is_empty() { "materialized " } else { "" };
             with.push(format!(
-                "{} as (select {} from {} t{})",
+                "{} as {fence}(select {} from {} t{})",
                 ident(&format!("{}{tn}", views::SHADOW)),
                 cols.join(", "),
                 ident(tn),
@@ -171,12 +173,15 @@ impl<'a> Scope<'a> {
         }
         let cols: Vec<String> = view
             .all_fields()
-            .map(|(n, f)| format!("{} as {}", views::typed(&format!("v.{}", ident(&n)), &f, d), ident(&n)))
+            .map(|(n, f)| {
+                format!("{} as {}", views::typed(&format!("{}.{}", views::OUTER, ident(&n)), &f, d), ident(&n))
+            })
             .collect();
         let with = if with.is_empty() { String::new() } else { format!("with {} ", with.join(", ")) };
         // A line break: a comment cannot be left, but nothing here should depend on that.
         // A row without an id is no record, and a page that starts after it would be empty.
-        Ok(format!("({with}select {} from ({}\n) v where v.\"id\" is not null)", cols.join(", "), parsed.sql))
+        let (cols, sql, v) = (cols.join(", "), parsed.sql, views::OUTER);
+        Ok(format!("({with}select {cols} from ({sql}\n) {v} where {v}.\"id\" is not null)"))
     }
 
     fn compiler<'p>(&self, params: &'p mut Vec<Val>) -> Compiler<'a, 'p> {

@@ -34,10 +34,6 @@ impl From<rusqlite::Error> for DbError {
                 1555 | 2067 => DbError::Unique(msg.clone().unwrap_or_default()),
                 787 | 1811 => DbError::Link,
                 9 => DbError::Timeout,
-                // What Postgres calls a data exception, and not a fault of the server.
-                _ if msg.as_deref().is_some_and(|m| m == "malformed JSON" || m == "integer overflow") => {
-                    DbError::Bad(msg.clone().unwrap_or_default())
-                }
                 _ => DbError::Other(e.to_string()),
             };
         }
@@ -65,7 +61,8 @@ impl From<tokio_postgres::Error> for DbError {
                 };
                 DbError::Unique(d.detail().map_or_else(by_name, str::to_string))
             }
-            c if c.starts_with("22") => DbError::Bad(d.message().to_string()),
+            // 21000: a subquery for one value gave two rows.
+            c if c.starts_with("22") || c == "21000" => DbError::Bad(d.message().to_string()),
             "23503" | "23001" => DbError::Link,
             "42501" => DbError::Denied,
             "57014" => DbError::Timeout,
@@ -576,6 +573,14 @@ pub struct Answer {
     pub rows: Vec<Vec<Val>>,
 }
 
+/// While rows are read, SQLite's general error is about what is in them: bad JSON, an overflow, a bad frame.
+fn reading(e: rusqlite::Error) -> DbError {
+    match e {
+        rusqlite::Error::SqliteFailure(c, Some(msg)) if c.extended_code.get() == 1 => DbError::Bad(msg),
+        e => e.into(),
+    }
+}
+
 fn lite_query(c: &mut rusqlite::Connection, sql: &str, params: &[Val], limit: usize) -> Result<Answer> {
     let until = Instant::now() + QUERY_LIMIT;
     c.progress_handler(10_000, Some(move || Instant::now() > until))?;
@@ -584,7 +589,7 @@ fn lite_query(c: &mut rusqlite::Connection, sql: &str, params: &[Val], limit: us
         let columns: Vec<String> = st.column_names().map(ToString::to_string).collect();
         let mut rows = st.query(rusqlite::params_from_iter(params))?;
         let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
+        while let Some(r) = rows.next().map_err(reading)? {
             if out.len() == limit {
                 break;
             }

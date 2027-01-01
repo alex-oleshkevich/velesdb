@@ -97,6 +97,9 @@ pub const ROW_FUNCTIONS: [&str; 27] = [
 const SESSION: [&str; 7] =
     ["current_catalog", "current_role", "current_schema", "current_user", "session_user", "system_user", "user"];
 
+/// The server's name for the query of a view. It starts like a shadow, so nobody can write it.
+pub const OUTER: &str = "velesdbshadow__view";
+
 #[derive(Debug)]
 pub struct Parsed {
     /// The query as the parser read it, so that no database reads it another way.
@@ -104,11 +107,19 @@ pub struct Parsed {
     pub tables: BTreeSet<String>,
 }
 
+/// What the deepest tree of `MAX_LEN` bytes needs. The parser recurses for each join and guards none of it.
+const STACK: usize = 64 << 20;
+
 pub fn parse(s: &Schema, src: &str, d: Dialect) -> Result<Parsed, String> {
-    // A long chain makes a deep tree, and whoever walks it runs out of stack, which ends the whole server.
+    // A thread that runs out of stack ends the whole server, so the depth is bounded and has room.
     if src.len() > crate::expr::MAX_LEN {
         return Err(format!("longer than {} bytes", crate::expr::MAX_LEN));
     }
+    stacker::grow(STACK, || parse_deep(s, src, d))
+}
+
+/// Everything that walks the tree, its drop too, stays in here.
+fn parse_deep(s: &Schema, src: &str, d: Dialect) -> Result<Parsed, String> {
     let dialect = PostgreSqlDialect {};
     let mut dot = false;
     for t in Tokenizer::new(&dialect, src).tokenize().map_err(|e| e.to_string())? {

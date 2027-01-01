@@ -5366,6 +5366,29 @@ both!(views_give_only_what_the_reader_may_see, s, {
     assert!(api["paths"]["/api/board"]["get"].is_object() && api["paths"]["/api/board"].get("post").is_none());
 });
 
+both!(a_hidden_row_cannot_break_a_view, s, {
+    let (anna, a) = s.person("anna", "user", "red").await;
+    let (bob, _) = s.person("bob", "user", "blue").await;
+    // Bob's caption is neither JSON nor a number, so whatever reads it fails.
+    for (who, caption) in [(&anna, "1"), (&bob, "x")] {
+        let visit = s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "t", "assignee": who }))).await;
+        s.ok("POST", "/api/photos", As::Admin, Some(json!({ "visit": visit["id"], "caption": caption }))).await;
+    }
+    let reads = match s.app.db.dialect() {
+        crate::sql::Dialect::Sqlite => "caption ->> 'a' = 'z'",
+        crate::sql::Dialect::Postgres => "cast(caption as int) = 0",
+    };
+    let toml = format!(
+        "{}\n[views.shots]\nsql = \"select case when {reads} then null else id end as id, caption as x from photos\"\n\
+         [views.shots.fields]\nx = {{ type = \"text\" }}",
+        s.app.schema().to_toml()
+    );
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "toml": toml }))).await;
+    let (st, e) = s.get("shots", &[], As::Admin).await;
+    assert_eq!(st, 400, "{e}");
+    assert_eq!(data(&s.get("shots", &[], As::Token(&a)).await).len(), 1);
+});
+
 both!(views_come_with_migrations_and_change_sets, s, {
     s.ok("POST", "/api/visits", As::Admin, Some(json!({ "title": "one" }))).await;
     let view = |sql: &str| {
@@ -5381,6 +5404,8 @@ both!(views_come_with_migrations_and_change_sets, s, {
     for (sql, word) in [
         ("select id, password as title from _accounts", "no table _accounts"),
         ("select id, nothing as title from visits", "nothing"),
+        // `v` is a name people give to visits, so the server's own words never use it.
+        ("select v.id, v.title from visits v where v.gone = 1", "gone"),
         // SQLite would take a quoted name of no column for a text.
         ("select id, \\\"nothing\\\" as title from visits", "nothing"),
         ("select title from visits", "gives no column id"),
@@ -5402,6 +5427,9 @@ both!(views_come_with_migrations_and_change_sets, s, {
         longest("select id, 1", "::int", " as title from visits"),
         longest("select id, title from visits where 1=1", " and 1=1", ""),
         longest("select id, title from visits", " union select id, title from visits", ""),
+        // The parser goes one call deeper for every join whose `on` comes later.
+        longest("select 1 from a", " join a", ""),
+        format!("select visits.id from visits{}{}", " join users".repeat(450), " on 1=1".repeat(450)),
     ] {
         s.ok("POST", "/admin/schema/check", As::Admin, Some(view(&sql))).await;
     }

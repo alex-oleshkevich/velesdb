@@ -214,7 +214,10 @@ async function saveView(old, v) {
     const tried = await post('/admin/schema/check', { schema: draft, ...renames });
     const wrong = tried.error?.split(`view ${name}: `)[1];
     if (wrong) throw { message: '', fields: { [wrong.startsWith('the query gives no column') ? 'fields' : 'sql']: wrong } };
-    await edit(put, null, { [`views.${name}`]: 'name', [`views.${name}.sql`]: 'sql', ...Object.fromEntries(Object.keys(next.fields).map((f) => [`views.${name}.${f}`, 'fields'])) });
+    const at = { [`views.${name}`]: 'name', [`views.${name}.sql`]: 'sql', ...Object.fromEntries(Object.keys(next.fields).map((f) => [`views.${name}.${f}`, 'fields'])) };
+    const fields = Object.fromEntries(tried.problems.filter((p) => at[p.at]).map((p) => [at[p.at], p.problem]));
+    if (Object.keys(fields).length) throw { message: '', fields };
+    await edit(put);
     if (tried.error) toast(tried.error, true);
     else if (!tried.problems.length) toast('Saved in the change set');
     return name;
