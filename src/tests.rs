@@ -5537,6 +5537,16 @@ async fn with_parts(s: &Server, name: &str, fields: &str) {
     s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "name": name, "toml": toml }))).await;
 }
 
+both!(a_column_made_again_loses_its_values, s, {
+    with_parts(&s, "parts", "label = { type = \"text\" }").await;
+    s.ok("POST", "/api/parts", As::Admin, Some(json!({ "label": "A" }))).await;
+    let again = "[[rename_field]]\ntable = 'parts'\nfrom = 'label'\nto = 'gone'\n\
+        [[add_field]]\ntable = 'parts'\nname = 'label'\n[add_field.field]\ntype = 'text'\n\
+        [[drop_field]]\ntable = 'parts'\nname = 'gone'";
+    s.ok("POST", "/admin/schema/apply", As::Admin, Some(json!({ "migration": again }))).await;
+    assert_eq!(data(&s.get("parts", &[], As::Admin).await)[0]["label"], Value::Null);
+});
+
 both!(a_column_renamed_by_hand_under_a_view_has_a_way_out, s, {
     let parts =
         "label = { type = \"text\" }\nsecret = { type = \"text\" }\n[tables.parts.rules]\nread = \"auth.id != null\"";

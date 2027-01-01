@@ -871,7 +871,10 @@ async fn step(
     };
     // Views are no objects of the database, so a change of views alone leaves it be. That is also the way out when a
     // table was changed by hand under a view, as its indexes and policies could not be made again until it is recorded.
-    let views_only = seen.is_none() && m.raw.is_empty() && Schema { views: old.views.clone(), ..new.clone() } == *old;
+    // Asked of the migration, not of the schemas: a column dropped and made again ends at the same schema.
+    let views_only = seen.is_none()
+        && !(m.set_view.is_empty() && m.drop_view.is_empty())
+        && Migration { set_view: vec![], drop_view: vec![], ..m.clone() }.is_empty();
     if views_only {
         sql.clear();
     }
